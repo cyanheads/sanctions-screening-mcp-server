@@ -5,9 +5,10 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { entityResource } from '@/mcp-server/resources/definitions/entity.resource.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
+import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
 import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
@@ -139,6 +140,37 @@ it('uses the effective limits to page name and LEI results', async () => {
       notice: expect.stringMatching(/clamped.*past the end/),
     });
   }
+
+  // `sanctions_list_designations` shares the same limit-clamping contract (cap 100).
+  const listFirst = await runToolContract(listDesignationsTool, {
+    sources: ['un'],
+    limit: 110,
+  });
+  expect(listFirst.structuredContent).toMatchObject({
+    totalCount: 100,
+    hasMore: true,
+    nextOffset: 100,
+    notice: expect.stringContaining('Requested limit 110 clamped to 100 records.'),
+  });
+  const listPastEnd = await runToolContract(listDesignationsTool, {
+    sources: ['un'],
+    limit: 110,
+    offset: 200,
+  });
+  expect(listPastEnd.structuredContent).toMatchObject({
+    totalCount: 0,
+    hasMore: false,
+    notice: expect.stringMatching(/clamped.*past the end/),
+  });
+  const listEmpty = await runToolContract(listDesignationsTool, {
+    program: 'ZZZ-NONEXISTENT-PROGRAM',
+    limit: 110,
+  });
+  expect(listEmpty.structuredContent).toMatchObject({
+    totalAvailable: 0,
+    hasMore: false,
+    notice: expect.stringMatching(/Requested limit 110 clamped to 100.*NOT a clearance/),
+  });
 });
 
 it('rejects malformed LEIs and non-positive, fractional, or string limits', async () => {
@@ -158,4 +190,189 @@ it('rejects malformed LEIs and non-positive, fractional, or string limits', asyn
     }
     expect(tool.input.safeParse({ name: 'Xerqom Paging Works', limit: '100' }).success).toBe(false);
   }
+  for (const limit of [0, -1, 1.25]) {
+    const result = await runToolContract(listDesignationsTool, { limit });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+  }
+  expect(listDesignationsTool.input.safeParse({ limit: '100' }).success).toBe(false);
+});
+
+describe('matchMode and mode input alias (issue #104)', () => {
+  const TOOL_CASES = [
+    ['sanctions_screen_name', screenNameTool, 'Ivan Testovich Volkov', 101],
+    ['sanctions_resolve_entity', resolveEntityTool, 'Fictional Trading Company LLC', 51],
+  ] as const;
+
+  it.each(TOOL_CASES)(
+    'preserves canonical matchMode (strict, fuzzy, omitted) and advertised inputSchema on %s (characterization)',
+    async (_label, tool, name) => {
+      const schema = z.toJSONSchema(tool.input) as { properties?: Record<string, unknown> };
+      expect(schema.properties).toHaveProperty('matchMode');
+      expect(schema.properties).not.toHaveProperty('mode');
+
+      const omitted = await runToolContract(tool, { name });
+      const strict = await runToolContract(tool, { name, matchMode: 'strict' });
+      const fuzzy = await runToolContract(tool, { name, matchMode: 'fuzzy' });
+
+      expect(omitted.isError).toBeFalsy();
+      expect(strict.isError).toBeFalsy();
+      expect(fuzzy.isError).toBeFalsy();
+      expect(omitted.structuredContent).toEqual(strict.structuredContent);
+      expect(omitted.content).toEqual(strict.content);
+      expect(strict.structuredContent).toMatchObject({ matchModeUsed: 'strict' });
+      expect(fuzzy.structuredContent).toMatchObject({ matchModeUsed: 'fuzzy' });
+    },
+  );
+
+  it.each(TOOL_CASES)(
+    'resolves mode identically to matchMode on both surfaces for %s',
+    async (_label, tool, name) => {
+      for (const value of ['strict', 'fuzzy'] as const) {
+        const canonical = await runToolContract(tool, { name, matchMode: value });
+        const aliased = await runToolContract(tool, { name, mode: value } as never);
+        expect(aliased.isError).toBeFalsy();
+        expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+        expect(aliased.content).toEqual(canonical.content);
+      }
+      // Boundary: empty result and offset past end via alias match canonical behavior.
+      const emptyCanonical = await runToolContract(tool, { name: 'ZZZQXZVQQ', matchMode: 'fuzzy' });
+      const emptyAliased = await runToolContract(tool, {
+        name: 'ZZZQXZVQQ',
+        mode: 'fuzzy',
+      } as never);
+      expect(emptyAliased.structuredContent).toEqual(emptyCanonical.structuredContent);
+      expect(emptyAliased.content).toEqual(emptyCanonical.content);
+
+      const pastCanonical = await runToolContract(tool, { name, matchMode: 'fuzzy', offset: 99 });
+      const pastAliased = await runToolContract(tool, { name, mode: 'fuzzy', offset: 99 } as never);
+      expect(pastAliased.structuredContent).toEqual(pastCanonical.structuredContent);
+      expect(pastAliased.content).toEqual(pastCanonical.content);
+    },
+  );
+
+  it.each(TOOL_CASES)(
+    'rejects invalid mode value through matchMode enum validation on %s',
+    async (_label, tool, name) => {
+      const result = await runToolContract(tool, { name, mode: 'auto' } as never);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'invalid_arguments',
+            input: { aliased: [{ alias: 'mode', target: 'matchMode' }] },
+            recovery: {
+              hint: expect.stringContaining('Validated mode as matchMode.'),
+            },
+          },
+        },
+      });
+      const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(text).toContain('strict');
+      expect(text).toContain('fuzzy');
+      expect(text).toContain('Validated mode as matchMode.');
+    },
+  );
+
+  it.each(TOOL_CASES)(
+    'rejects sending both mode and matchMode with collision recovery hint on %s',
+    async (_label, tool, name) => {
+      const result = await runToolContract(tool, {
+        name,
+        mode: 'fuzzy',
+        matchMode: 'strict',
+      } as never);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'invalid_arguments',
+            recovery: {
+              hint: 'mode is an alias of matchMode; send one of them, not both.',
+            },
+          },
+        },
+      });
+      const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(text).toContain('mode is an alias of matchMode; send one of them, not both.');
+    },
+  );
+
+  it.each(TOOL_CASES)(
+    'rejects uppercase MODE as an unrecognized key on %s',
+    async (_label, tool, name) => {
+      const result = await runToolContract(tool, { name, MODE: 'fuzzy' } as never);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining('MODE'),
+          data: { reason: 'invalid_arguments' },
+        },
+      });
+    },
+  );
+
+  it('keeps mode working and inputSchema unchanged when SANCTIONS_NORMALIZE_INPUTS=false', async () => {
+    const schemaBeforeScreen = JSON.stringify(z.toJSONSchema(screenNameTool.input));
+    const schemaBeforeResolve = JSON.stringify(z.toJSONSchema(resolveEntityTool.input));
+    vi.stubEnv('SANCTIONS_NORMALIZE_INPUTS', 'false');
+    vi.resetModules();
+    let freshSeeded: SeededService | undefined;
+    try {
+      const [
+        { screenNameTool: freshScreen },
+        { resolveEntityTool: freshResolve },
+        { seededGlobalService: freshSeed },
+      ] = await Promise.all([
+        import('@/mcp-server/tools/definitions/screen-name.tool.js'),
+        import('@/mcp-server/tools/definitions/resolve-entity.tool.js'),
+        import('../services/_helpers.js'),
+      ]);
+      freshSeeded = await freshSeed();
+
+      // Advertised schemas omit `mode` in both modes (only `limit` max differs with SANCTIONS_NORMALIZE_INPUTS).
+      const offScreenSchema = z.toJSONSchema(freshScreen.input) as {
+        properties?: Record<string, unknown>;
+      };
+      const offResolveSchema = z.toJSONSchema(freshResolve.input) as {
+        properties?: Record<string, unknown>;
+      };
+      expect(offScreenSchema.properties).not.toHaveProperty('mode');
+      expect(offResolveSchema.properties).not.toHaveProperty('mode');
+      expect(schemaBeforeScreen).not.toContain('"mode"');
+      expect(schemaBeforeResolve).not.toContain('"mode"');
+
+      // Schema-level limit cap is active when SANCTIONS_NORMALIZE_INPUTS=false...
+      const overScreen = await runToolContract(freshScreen, {
+        name: 'Ivan Testovich Volkov',
+        limit: 101,
+      });
+      expect(overScreen.isError).toBe(true);
+      const overResolve = await runToolContract(freshResolve, {
+        name: 'Fictional Trading Company LLC',
+        limit: 51,
+      });
+      expect(overResolve.isError).toBe(true);
+
+      // ...while declared inputAliases (`mode` -> `matchMode`) still apply unconditionally.
+      const aliasedScreen = await runToolContract(freshScreen, {
+        name: 'Ivan Testovich Volkov',
+        mode: 'fuzzy',
+      } as never);
+      expect(aliasedScreen.isError).toBeFalsy();
+      expect(aliasedScreen.structuredContent).toMatchObject({ matchModeUsed: 'fuzzy' });
+
+      const aliasedResolve = await runToolContract(freshResolve, {
+        name: 'Fictional Trading Company LLC',
+        mode: 'fuzzy',
+      } as never);
+      expect(aliasedResolve.isError).toBeFalsy();
+      expect(aliasedResolve.structuredContent).toMatchObject({ matchModeUsed: 'fuzzy' });
+    } finally {
+      await freshSeeded?.cleanup();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
 });

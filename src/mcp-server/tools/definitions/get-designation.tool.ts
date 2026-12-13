@@ -12,14 +12,23 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { clampPageLimit, pageLimitSchema } from '@/mcp-server/normalize-inputs.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { SOURCE_CODES, SOURCE_LABELS, type SourceCode } from '@/services/screening/types.js';
-import { SCREENING_CAVEAT } from './_shared.js';
+import {
+  type DesignationRelationship,
+  isOfacSource,
+  SOURCE_CODES,
+  SOURCE_LABELS,
+  type SourceCode,
+} from '@/services/screening/types.js';
+import { renderNotice, SCREENING_CAVEAT } from './_shared.js';
+
+const RELATIONSHIPS_PAGE_LIMIT = 100;
 
 export const getDesignationTool = tool('sanctions_get_designation', {
   title: 'sanctions-screening-mcp-server: get designation',
   description:
-    "Fetch the full record for one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — the drill-in after sanctions_screen_name or sanctions_screen_identifier surfaces a candidate, or the lookup for a reference a notice cites (UN QDe.004, EU EU.27.28, UK OFSI Group ID, or UN TAe.010 on the UK list). Returns all published aliases, identifiers (passport, national ID, tax and registration numbers, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone numbers, email addresses, websites), addresses, dates and places of birth at the precision the source published, nationalities, descriptive features (a vessel's flag, type, and tonnage; an aircraft's model and operator; a title or gender; sanctions notes; the UK measures imposed and designation source), sanctioning program, legal basis, designation date, and the UN reference number a UK or EU designation implements. The record reflects exactly what the source published; missing fields mean the source omitted them. This is a screening aid — the designation record supports a compliance review, it is not itself a determination.",
+    "Fetch the full record for one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — the drill-in after sanctions_screen_name or sanctions_screen_identifier surfaces a candidate, or the lookup for a reference a notice cites (UN QDe.004, EU EU.27.28, UK OFSI Group ID, or UN TAe.010 on the UK list). Returns all published aliases, identifiers (passport, national ID, tax and registration numbers, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone numbers, email addresses, websites), addresses, dates and places of birth at the precision the source published, nationalities, descriptive features (a vessel's flag, type, and tonnage; an aircraft's model and operator; a title or gender; sanctions notes; the UK measures imposed and designation source), sanctioning program, legal basis, designation date, the UN reference number a UK or EU designation implements, UK last-updated date, statement of reasons, parent companies, and subsidiaries (on uk), and paged bidirectional OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). The record reflects exactly what the source published; missing fields mean the source omitted them. This is a screening aid — the designation record supports a compliance review, it is not itself a determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     source: z.enum(SOURCE_CODES).describe('Which source list the entry belongs to.'),
@@ -28,6 +37,19 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .min(1)
       .describe(
         "The source list's own entry ID (the sourceEntryId from sanctions_screen_name), the reference number the list publishes for the entry (UN QDe.004, EU EU.27.28, UK OFSI Group ID 14196), or, on uk and eu, the UN reference number the entry implements (TAe.010). Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028).",
+      ),
+    relationshipsLimit: pageLimitSchema(
+      RELATIONSHIPS_PAGE_LIMIT,
+      50,
+      'Maximum OFAC relationships to return in one page (ofac_sdn and ofac_consolidated only).',
+    ),
+    relationshipsOffset: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        'Zero-based index of the first OFAC relationship to return (ofac_sdn and ofac_consolidated only). Re-call with the returned nextOffset to page through every relationship when hasMore is true; an offset past the end returns an empty page, not an error.',
       ),
   }),
   output: z.object({
@@ -62,6 +84,12 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .optional()
       .describe(
         "Designation date in YYYY-MM-DD when known to day precision, or published date text otherwise; absent when unpublished. An OFAC party's date can differ between its ofac_sdn and ofac_consolidated records.",
+      ),
+    lastUpdated: z
+      .string()
+      .optional()
+      .describe(
+        'Per-record last-updated date in YYYY-MM-DD when known to day precision, or published date text otherwise (UK Sanctions List only; absent when unpublished or on non-UK lists).',
       ),
     aliases: z
       .array(
@@ -150,6 +178,48 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .describe(
         "Values the source publishes to describe the party rather than identify it, in published order: OFAC's vessel flag, type, and tonnage, aircraft model and operator, title, gender, and sanctions notes; the UK list's designation source and measures imposed (DesignationSource, SanctionsImposed), then its ship details. Empty when the source publishes none. Screening never matches on them.",
       ),
+    parentCompanies: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Published parent companies as trimmed strings in document order (UK Sanctions List only; omitted when absent or on non-UK lists).',
+      ),
+    subsidiaries: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Published subsidiaries as trimmed strings in document order (UK Sanctions List only; omitted when absent or on non-UK lists).',
+      ),
+    relationships: z
+      .array(
+        z
+          .object({
+            direction: z
+              .enum(['from', 'to'])
+              .describe(
+                "Direction relative to this entry: 'from' when this entry is OFAC's From-ProfileID (outgoing), 'to' when this entry is To-ProfileID (incoming).",
+              ),
+            type: z.string().describe("OFAC's published RelationType label verbatim."),
+            entryId: z
+              .string()
+              .describe("The related designation's entry ID on the same OFAC list."),
+            name: z.string().describe("The related designation's primary published name."),
+            former: z
+              .boolean()
+              .describe('True when OFAC flags the relationship as former (Former="true").'),
+          })
+          .describe('One OFAC ProfileRelationship link to another designation on the same list.'),
+      )
+      .optional()
+      .describe(
+        'Published OFAC ProfileRelationship links for this page (ofac_sdn and ofac_consolidated only; empty array when none; omitted on non-OFAC lists). Ordered by direction (from before to), former (false before true), type, entry ID, and relationship ID.',
+      ),
+    statementOfReasons: z
+      .string()
+      .optional()
+      .describe(
+        'Official statement of reasons for designation, distinct from free-text remarks (UK Sanctions List only; omitted when absent or on non-UK lists).',
+      ),
     remarks: z
       .string()
       .optional()
@@ -160,6 +230,31 @@ export const getDesignationTool = tool('sanctions_get_designation', {
         'Decision-support caveat — this is a screening aid, not a compliance determination.',
       ),
   }),
+  enrichment: {
+    relationshipsTotal: z
+      .number()
+      .optional()
+      .describe(
+        'Total OFAC relationships for this designation across all pages (ofac_sdn and ofac_consolidated only; omitted on non-OFAC lists).',
+      ),
+    hasMore: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when more OFAC relationships exist beyond this page — re-call with nextOffset (ofac_sdn and ofac_consolidated only; omitted on non-OFAC lists).',
+      ),
+    nextOffset: z
+      .number()
+      .optional()
+      .describe('The relationshipsOffset to request next. Present only when hasMore is true.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Guidance when relationshipsOffset sits past the end of the relationship list, or when relationshipsLimit was clamped.',
+      ),
+  },
+  enrichmentTrailer: { notice: { render: renderNotice } },
   errors: [
     {
       reason: 'designation_not_found',
@@ -210,6 +305,36 @@ export const getDesignationTool = tool('sanctions_get_designation', {
     }
 
     const d = lookup.designation;
+    let relationships: DesignationRelationship[] | undefined;
+
+    if (isOfacSource(d.source)) {
+      const notices: string[] = [];
+      const limit = clampPageLimit(
+        input.relationshipsLimit,
+        RELATIONSHIPS_PAGE_LIMIT,
+        'sanctions_get_designation',
+        ctx,
+        notices,
+      );
+      const page = await svc.getDesignationRelationships(d.source, d.sourceEntryId, {
+        limit,
+        offset: input.relationshipsOffset,
+      });
+      const hasMore = input.relationshipsOffset + page.relationships.length < page.total;
+      ctx.enrich({
+        relationshipsTotal: page.total,
+        hasMore,
+        ...(hasMore ? { nextOffset: input.relationshipsOffset + page.relationships.length } : {}),
+      });
+      if (input.relationshipsOffset >= page.total && page.total > 0) {
+        notices.push(
+          `Offset ${input.relationshipsOffset} is past the end of this designation's relationships, which holds ${page.total} relationship(s). Re-request from relationshipsOffset 0 and page forward with nextOffset.`,
+        );
+      }
+      if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+      relationships = page.relationships;
+    }
+
     return {
       source: d.source,
       sourceLabel: SOURCE_LABELS[d.source],
@@ -221,6 +346,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       ...(d.program ? { program: d.program } : {}),
       ...(d.legalBasis ? { legalBasis: d.legalBasis } : {}),
       ...(d.designationDate ? { designationDate: d.designationDate } : {}),
+      ...(d.payload.lastUpdated ? { lastUpdated: d.payload.lastUpdated } : {}),
       aliases: d.payload.aliases,
       identifiers: d.payload.identifiers,
       addresses: d.payload.addresses,
@@ -228,6 +354,10 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       nationalities: d.payload.nationalities,
       // A record stored before the group existed carries none.
       features: d.payload.features ?? [],
+      ...(d.payload.parentCompanies?.length ? { parentCompanies: d.payload.parentCompanies } : {}),
+      ...(d.payload.subsidiaries?.length ? { subsidiaries: d.payload.subsidiaries } : {}),
+      ...(relationships !== undefined ? { relationships } : {}),
+      ...(d.payload.statementOfReasons ? { statementOfReasons: d.payload.statementOfReasons } : {}),
       ...(d.payload.remarks ? { remarks: d.payload.remarks } : {}),
       caveat: SCREENING_CAVEAT,
     };
@@ -247,6 +377,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
     if (r.program) lines.push(`**Program:** ${esc(r.program)}`);
     if (r.legalBasis) lines.push(`**Legal basis:** ${esc(r.legalBasis)}`);
     if (r.designationDate) lines.push(`**Designated:** ${esc(r.designationDate)}`);
+    if (r.lastUpdated) lines.push(`**Last updated:** ${esc(r.lastUpdated)}`);
 
     if (r.aliases.length > 0) {
       lines.push('\n## Aliases');
@@ -290,6 +421,25 @@ export const getDesignationTool = tool('sanctions_get_designation', {
         const label = /[:-]$/.test(f.type) ? f.type : `${f.type}:`;
         lines.push(`- **${esc(label)}** ${f.circa ? 'circa ' : ''}${esc(f.value)}`);
       }
+    }
+    if (r.parentCompanies && r.parentCompanies.length > 0) {
+      lines.push('\n## Parent companies');
+      for (const parent of r.parentCompanies) lines.push(`- ${esc(parent)}`);
+    }
+    if (r.subsidiaries && r.subsidiaries.length > 0) {
+      lines.push('\n## Subsidiaries');
+      for (const sub of r.subsidiaries) lines.push(`- ${esc(sub)}`);
+    }
+    if (r.relationships && r.relationships.length > 0) {
+      lines.push('\n## Relationships');
+      for (const rel of r.relationships) {
+        lines.push(
+          `- ${rel.direction}: **${esc(rel.type)}** — ${esc(rel.name)} (entry ${esc(rel.entryId)}${rel.former ? ', former' : ''})`,
+        );
+      }
+    }
+    if (r.statementOfReasons) {
+      lines.push(`\n## Statement of reasons\n\n${esc(r.statementOfReasons)}`);
     }
     if (r.remarks) lines.push(`\n**Remarks:** ${esc(r.remarks)}`);
     lines.push(`\n> ${r.caveat}`);

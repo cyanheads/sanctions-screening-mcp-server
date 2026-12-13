@@ -25,6 +25,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
   description:
     "Resolve a company or organization name (with an optional jurisdiction: a country code, which includes its subdivisions, or an ISO 3166-2 subdivision code) to candidate GLEIF Legal Entity Identifiers (LEIs), ranked. This turns a free-text counterparty name into a stable global identifier that sanctions_get_entity and sanctions_trace_ownership key off. Every name GLEIF publishes takes part: the legal name, previous legal names, trading names, alternative-language legal names, and ASCII transliterations of a legal name in another script — each candidate reports the name it matched on and that name's type, one candidate per LEI. Strict mode (default) matches exact-normalized then all-tokens-present; fuzzy mode (or auto when strict is empty) adds Jaro-Winkler scoring labeled approximate with a raw 0–1 score plus the count of query tokens the matched name covers, which orders candidates that tie on score. Results are paged: totalAvailable and hasMore report candidates beyond the returned page, and nextOffset retrieves them. Returns potential matches to confirm against the GLEIF record — name resolution is a candidate ranking, not an authoritative identification.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  inputAliases: { mode: 'matchMode' },
   input: z.object({
     name: z
       .string()
@@ -113,7 +114,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
                   .number()
                   .int()
                   .describe(
-                    "Query tokens individually matched by one of the matched name's tokens at the applied score floor.",
+                    "Query tokens matched one-to-one by the matched name's tokens (each name token covering at most one query token) at the applied score floor.",
                   ),
                 total: z.number().int().describe('Total tokens in the normalized query.'),
               })

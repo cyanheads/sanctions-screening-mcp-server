@@ -21,6 +21,7 @@ import { entityResource } from '@/mcp-server/resources/definitions/entity.resour
 import { sourcesResource } from '@/mcp-server/resources/definitions/sources.resource.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
+import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity.tool.js';
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
@@ -35,6 +36,7 @@ const tools = [
   ['sanctions_screen_name', screenNameTool],
   ['sanctions_screen_identifier', screenIdentifierTool],
   ['sanctions_get_designation', getDesignationTool],
+  ['sanctions_list_designations', listDesignationsTool],
   ['sanctions_resolve_entity', resolveEntityTool],
   ['sanctions_get_entity', getEntityTool],
   ['sanctions_trace_ownership', traceOwnershipTool],

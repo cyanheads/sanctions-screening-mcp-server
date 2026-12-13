@@ -78,14 +78,14 @@ const HitSchema = z
           .number()
           .int()
           .describe(
-            "Query tokens individually matched by one of this candidate's tokens: by spelling at the applied score floor, or by sound (counted again in phonetic).",
+            "Query tokens matched one-to-one by this candidate's tokens (each candidate token covering at most one query token): by spelling at the applied score floor, or by sound (counted again in phonetic).",
           ),
         phonetic: z
           .number()
           .int()
           .optional()
           .describe(
-            `Of covered, the query tokens matched by sound alone: no candidate token clears the score floor against them, but one shares their primary Double-Metaphone key, at least three characters long (gaddafi and qadhafi, both KTF), and neither word is one of ${UNCOUNTED_WORDS}. A sound match never admits a candidate or raises its score, and in a strict screen's completion it also needs a Jaro-Winkler of 0.65 or more against that word. Absent when zero.`,
+            `Of covered, the query tokens matched by sound alone: paired one-to-one with a candidate token sharing their primary Double-Metaphone key (at least three characters long, e.g. gaddafi and qadhafi, both KTF) at Jaro-Winkler 0.65 or more, with neither word among ${UNCOUNTED_WORDS}. A sound match never admits a candidate or raises its score. Absent when zero.`,
           ),
         total: z.number().int().describe('Total tokens in the normalized query.'),
       })
@@ -134,6 +134,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
   title: 'sanctions-screening-mcp-server: screen name',
   description: `Screen a name (person, company, vessel, aircraft) against loaded sanctions and export-control watchlists — OFAC SDN + Consolidated, EU, UK, UN, and the six BIS/State CSL lists — alias- and fuzzy-aware. Check sanctions_list_sources for coverage before interpreting an empty result; zero-record CSL lists are not loaded. Returns scored potential matches with the source list, sanctioning program, designation date, and the matched alias; an OFAC party both OFAC lists publish under one entry ID is one hit, its sources naming both lists. Strict mode (default) matches exact-normalized then all-tokens-present, a legal form matching any spelling of the same form (Ltd and Limited, LLC and OOO), then runs a fuzzy pass over each selected list strict finds nothing on, and over the UK and UN lists either way for a name holding a letter outside the Latin script: a full pass when strict finds nothing on any list, otherwise one that adds only candidates giving every word of the name other than ${UNCOUNTED_WORDS} a word of their own, by spelling or by a close sound, ranked after the strict hits. For a name in the Russian alphabet, each other list strict found something on is also read for names holding every word of the name's romanization as a whole word, labeled approximate. Fuzzy mode runs the fuzzy pass over every selected list. It adds Jaro-Winkler and phonetic matching and labels hits approximate with a raw 0–1 similarity score plus the count of query tokens the candidate covers, which orders candidates that tie on score; fuzzySources names the lists a fuzzy pass or that read searched. Results are paged: totalAvailable and hasMore report matches beyond the returned page, and nextOffset retrieves them. This is a screening AID for a human/compliance review, NOT a compliance determination: a hit means "review this candidate against the official source," and an empty result never means "cleared."`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  inputAliases: { mode: 'matchMode' },
   input: z.object({
     name: z
       .string()

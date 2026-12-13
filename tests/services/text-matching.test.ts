@@ -421,61 +421,176 @@ const seeded = (seed: number) => () => {
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 };
 
-describe('scoreTokenPairs — one pass equals the separate helpers', () => {
+describe('scoreTokenPairs — exact one-to-one matching over random token lists (issue #102)', () => {
   const random = seeded(71);
   const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)] as T;
-  // Name words, near variants, stoplisted words, short and supplementary-plane tokens.
-  const VOCABULARY = [
-    ...['volkov', 'volkow', 'ivan', 'ivanov', 'mohammed', 'muhammad', 'mohammad', 'nicolas'],
-    ...['nikolas', 'maduro', 'moros', 'rosneft', 'oil', 'bank', 'banco', 'deutsche', 'x', 'ab'],
-    ...['ltd', 'company', 'al', 'de', 'the', 'gmbh', 'uk', '𠀀𠀁𠀂', '𠀀𠀁𠀃', 'ab𠀀'],
+  // Families of spelling neighbours, sound-alikes on both sides of 0.65, stoplisted, 1-letter, and astral words.
+  const FAMILIES = [
+    ['volkov', 'volkow', 'ivan', 'ivanov', 'nikolaj', 'nikolajev', 'burljajev'],
+    ['young', 'yong', 'yung', 'wong', 'ying', 'wang'],
+    ['gaddafi', 'qadhafi', 'kaddafi', 'hannibal', 'oleksiy', 'alexei'],
+    ['qasim', 'kassem', 'naim', 'nasim', 'hassan', 'hasan', 'hussein', 'husayn', 'hossein'],
+    ['ping', 'an', 'bank', 'banca', 'and', 'a', 's', 'sa', 'o', 'of'],
+    ['alfa', 'al', 'ali', 'de', 'la', 'del', 'ltd', 'company', '𠀀𠀁𠀂', '𠀀𠀁𠀃'],
   ];
-  /** A vocabulary word, or a random word over a small alphabet, so near pairs are common. */
-  const token = (): string =>
-    random() < 0.6
-      ? pick(VOCABULARY)
-      : Array.from({ length: 1 + Math.floor(random() * 7) }, () => pick([...'abdeimnorv'])).join(
-          '',
-        );
+  const VOCABULARY = FAMILIES.flat();
+  let family: readonly string[] = VOCABULARY;
   const tokens = (min: number, max: number): string[] =>
-    Array.from({ length: min + Math.floor(random() * (max - min + 1)) }, token);
+    Array.from({ length: min + Math.floor(random() * (max - min + 1)) }, () =>
+      pick(random() < 0.85 ? family : VOCABULARY),
+    );
 
-  it('returns bestTokenScore and both coverages over 20,000 random token lists and thresholds', () => {
+  /** Exhaustive search over all one-to-one assignments: maximizes covered, minimizes phonetic on ties. */
+  const bruteForce = (
+    query: readonly { distinctive: boolean; text: string }[],
+    candidate: readonly string[],
+    threshold: number,
+    withSound: boolean,
+  ): { covered: number; distinctiveCovered: number; phonetic: number } => {
+    const spellPairs = (q: { distinctive: boolean; text: string }, c: string): boolean => {
+      const s = jaroWinkler(q.text, c);
+      return s >= threshold && (!q.distinctive || q.text === c || !isStoplistToken(c));
+    };
+    const soundPairs = (q: { distinctive: boolean; text: string }, c: string): boolean => {
+      if (!withSound || !q.distinctive) return false;
+      const s = jaroWinkler(q.text, c);
+      if (s >= threshold || s < SOUND_MIN_SIMILARITY) return false;
+      const k = doubleMetaphone(q.text);
+      return (
+        !isStoplistToken(q.text) && !isStoplistToken(c) && k.length >= 3 && doubleMetaphone(c) === k
+      );
+    };
+
+    const dist = query.filter((q) => q.distinctive);
+    const takenDist = new Set<number>();
+    const maxDist = (i: number): number => {
+      const q = dist[i];
+      if (!q) return 0;
+      let best = maxDist(i + 1);
+      for (const [j, c] of candidate.entries()) {
+        if (takenDist.has(j) || !spellPairs(q, c)) continue;
+        takenDist.add(j);
+        best = Math.max(best, 1 + maxDist(i + 1));
+        takenDist.delete(j);
+      }
+      return best;
+    };
+    const distinctiveCovered = maxDist(0);
+
+    const taken = new Set<number>();
+    const bestPair = (
+      a: { covered: number; phonetic: number },
+      b: { covered: number; phonetic: number },
+    ) => (b.covered > a.covered || (b.covered === a.covered && b.phonetic < a.phonetic) ? b : a);
+    const maxAll = (i: number): { covered: number; phonetic: number } => {
+      const q = query[i];
+      if (!q) return { covered: 0, phonetic: 0 };
+      let best = maxAll(i + 1);
+      for (const [j, c] of candidate.entries()) {
+        if (taken.has(j)) continue;
+        const sp = spellPairs(q, c);
+        const sn = !sp && soundPairs(q, c);
+        if (!sp && !sn) continue;
+        taken.add(j);
+        const sub = maxAll(i + 1);
+        best = bestPair(best, { covered: sub.covered + 1, phonetic: sub.phonetic + (sn ? 1 : 0) });
+        taken.delete(j);
+      }
+      return best;
+    };
+    const { covered, phonetic } = maxAll(0);
+    return { covered, distinctiveCovered, phonetic };
+  };
+
+  it('matches an exhaustive one-to-one search over 20,000 random token lists, with and without sound, in any order', () => {
     const mismatches: unknown[] = [];
-    const exercised = { allStoplisted: 0, astral: 0, bestOneCoveredMany: 0, distinctiveDiffers: 0 };
+    const exercised = {
+      allStoplisted: 0,
+      astral: 0,
+      distinctiveDiffers: 0,
+      oneForTwo: 0,
+      stoplistRefused: 0,
+      letterRefused: 0,
+      belowFloor: 0,
+      soundCovered: 0,
+      soundReassigned: 0,
+    };
+    const key = soundKeys();
     for (let i = 0; i < 20_000; i++) {
-      const queryTokens = tokens(1, 8);
-      const candidateTokens = tokens(0, 6);
-      // Fixed floors, random ones, and a floor equal to a real pair score, so `>=` meets equality.
-      const threshold =
-        i % 4 === 0
-          ? pick([0, 0.5, 0.85, 0.9, 1])
-          : i % 4 === 1 && candidateTokens.length > 0
-            ? jaroWinkler(pick(queryTokens), pick(candidateTokens))
-            : random();
+      family = pick(FAMILIES);
+      const queryTokens = tokens(0, 5);
+      const candidateTokens = tokens(0, 5);
+      const threshold = pick([0.7, 0.85, 0.85, 0.9, 1]);
+      const withSound = i % 2 === 1;
+      const prepared = scoringQuery(queryTokens);
+      const expectedBest = bestTokenScore(queryTokens, candidateTokens);
       const expected = {
-        best: bestTokenScore(queryTokens, candidateTokens),
-        covered: tokenCoverage(queryTokens, candidateTokens, threshold),
-        distinctiveCovered: tokenCoverage(
-          splitOnStoplist(queryTokens).distinctive,
-          candidateTokens,
-          threshold,
-        ),
+        best: expectedBest,
+        ...bruteForce(prepared, candidateTokens, threshold, withSound),
       };
-      const actual = scoreTokenPairs(scoringQuery(queryTokens), candidateTokens, threshold);
+      const actual = scoreTokenPairs(
+        prepared,
+        candidateTokens,
+        threshold,
+        withSound ? key : undefined,
+      );
+      const reordered = scoreTokenPairs(
+        scoringQuery([...queryTokens].reverse()),
+        [...candidateTokens].reverse(),
+        threshold,
+        withSound ? key : undefined,
+      );
       if (
         !Object.is(actual.best, expected.best) ||
         actual.covered !== expected.covered ||
-        actual.distinctiveCovered !== expected.distinctiveCovered
+        actual.distinctiveCovered !== expected.distinctiveCovered ||
+        actual.phonetic !== expected.phonetic ||
+        !Object.is(reordered.best, expected.best) ||
+        reordered.covered !== expected.covered ||
+        reordered.distinctiveCovered !== expected.distinctiveCovered ||
+        reordered.phonetic !== expected.phonetic
       ) {
-        mismatches.push({ queryTokens, candidateTokens, threshold, expected, actual });
+        mismatches.push({
+          queryTokens,
+          candidateTokens,
+          threshold,
+          withSound,
+          expected,
+          actual,
+          reordered,
+        });
       }
-      if (queryTokens.every(isStoplistToken)) exercised.allStoplisted++;
+      if (queryTokens.length > 0 && queryTokens.every(isStoplistToken)) exercised.allStoplisted++;
       if ([...queryTokens, ...candidateTokens].some((t) => /[\ud800-\udfff]/.test(t))) {
         exercised.astral++;
       }
-      if (expected.best === 1 && expected.covered > 1) exercised.bestOneCoveredMany++;
       if (expected.distinctiveCovered !== expected.covered) exercised.distinctiveDiffers++;
+      if (tokenCoverage(queryTokens, candidateTokens, threshold) > expected.covered) {
+        exercised.oneForTwo++;
+      }
+      if (expected.phonetic > 0) exercised.soundCovered++;
+      if (withSound && expected.covered - expected.phonetic < expected.distinctiveCovered) {
+        exercised.soundReassigned++;
+      }
+      for (const q of prepared) {
+        for (const c of candidateTokens) {
+          const s = jaroWinkler(q.text, c);
+          if (q.distinctive && s >= threshold && q.text !== c && isStoplistToken(c)) {
+            if ([...q.text].length === 1) exercised.letterRefused++;
+            else exercised.stoplistRefused++;
+          }
+          if (
+            withSound &&
+            q.distinctive &&
+            s < threshold &&
+            s < SOUND_MIN_SIMILARITY &&
+            key(q.text) !== undefined &&
+            key(q.text) === key(c)
+          ) {
+            exercised.belowFloor++;
+          }
+        }
+      }
     }
     expect(mismatches.slice(0, 5)).toEqual([]);
     for (const [shape, count] of Object.entries(exercised)) expect(count, shape).toBeGreaterThan(0);
@@ -547,48 +662,40 @@ describe('scoreTokenPairs — words that sound alike (issue #92)', () => {
     ]);
   });
 
-  it('adds only sound-covered words over 20,000 random token lists, leaving best and the spelled counts alone', () => {
+  it('leaves best and distinctiveCovered unchanged when sound keys are supplied over 20,000 random lists', () => {
     const random = seeded(92);
     const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)] as T;
-    // Sound-alike families under the floor, stoplisted and short-key words, and a non-Latin one.
+    // Sound-alike families on both sides of 0.65, stoplisted and short-key words, and a non-Latin one.
     const VOCABULARY = [
       ...['gaddafi', 'qadhafi', 'kaddafi', 'hassan', 'hussein', 'husain', 'zhang', 'xiong'],
+      ...['young', 'yong', 'yung', 'wong', 'ying', 'wang', 'ping', 'bank', 'banca'],
       ...['anita', 'and', 'und', 'jun', 'jin', 'wei', 'yu', 'ali', 'el', 'al', 'ltd', 'company'],
       ...['ivan', 'ivanov', 'mohammed', 'muhammad', 'ромашка', 'x'],
     ];
     const tokens = (min: number, max: number): string[] =>
       Array.from({ length: min + Math.floor(random() * (max - min + 1)) }, () => pick(VOCABULARY));
-    const key = (token: string) => doubleMetaphone(token);
     const mismatches: unknown[] = [];
     let soundCovered = 0;
+    const key = soundKeys();
     for (let i = 0; i < 20_000; i++) {
       const queryTokens = tokens(1, 5);
       const candidateTokens = tokens(0, 5);
       const threshold = pick([0.5, 0.8, 0.85, 0.9, 1]);
-      const spelled = scoreTokenPairs(scoringQuery(queryTokens), candidateTokens, threshold);
-      const sounded = scoreTokenPairs(
-        scoringQuery(queryTokens),
-        candidateTokens,
-        threshold,
-        soundKeys(),
-      );
-      const expectedPhonetic = queryTokens.filter(
-        (q) =>
-          tokenCoverage([q], candidateTokens, threshold) === 0 &&
-          !isStoplistToken(q) &&
-          key(q).length >= 3 &&
-          candidateTokens.some((c) => !isStoplistToken(c) && key(c) === key(q)),
-      ).length;
+      const prepared = scoringQuery(queryTokens);
+      const spelled = scoreTokenPairs(prepared, candidateTokens, threshold);
+      const sounded = scoreTokenPairs(prepared, candidateTokens, threshold, key);
       if (
         !Object.is(sounded.best, spelled.best) ||
         sounded.distinctiveCovered !== spelled.distinctiveCovered ||
-        sounded.covered !== spelled.covered + expectedPhonetic ||
-        sounded.phonetic !== expectedPhonetic ||
+        sounded.covered < spelled.covered ||
+        sounded.covered > Math.min(queryTokens.length, candidateTokens.length) ||
+        sounded.phonetic < sounded.covered - spelled.covered ||
+        sounded.phonetic > sounded.covered ||
         spelled.phonetic !== 0
       ) {
         mismatches.push({ queryTokens, candidateTokens, threshold, spelled, sounded });
       }
-      soundCovered += expectedPhonetic;
+      soundCovered += sounded.phonetic;
     }
     expect(mismatches.slice(0, 5)).toEqual([]);
     expect(soundCovered).toBeGreaterThan(1_000);
@@ -892,6 +999,179 @@ describe('oneToOneCoverage — each query word takes a name word of its own (iss
     }
     expect(mismatches.slice(0, 5)).toEqual([]);
     for (const [shape, n] of Object.entries(exercised)) expect(n, shape).toBeGreaterThan(0);
+  });
+});
+
+describe('scoreTokenPairs — one-to-one coverage, stoplist guard, and sound floor (issue #102)', () => {
+  const score = (
+    query: string[],
+    candidate: string[],
+    opts: { sound?: boolean; threshold?: number } = {},
+  ) =>
+    scoreTokenPairs(
+      scoringQuery(query),
+      candidate,
+      opts.threshold ?? 0.85,
+      opts.sound ? soundKeys() : undefined,
+    );
+
+  it('gives each candidate token to at most one query token while preserving raw best', () => {
+    expect(
+      score(['nikolaj', 'petrovitj', 'nikolajev'], ['nikolaj', 'petrovitj', 'burljajev']),
+    ).toEqual({ best: 1, covered: 2, distinctiveCovered: 2, phonetic: 0 });
+    expect(
+      score(['nikolaj', 'petrovitj', 'nikolajev'], ['nikolaj', 'ivanovitj', 'kozitsyn']),
+    ).toEqual({ best: 1, covered: 1, distinctiveCovered: 1, phonetic: 0 });
+    expect(score(['young', 'yong'], ['ryom', 'yong'], { sound: true })).toEqual({
+      best: 1,
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+    expect(score(['young', 'yong', 'trading'], ['yong', 'trading', 'ltd'])).toEqual({
+      best: 1,
+      covered: 2,
+      distinctiveCovered: 2,
+      phonetic: 0,
+    });
+    expect(score(['naim', 'qasim'], ['al', 'nasim'], { sound: true })).toEqual({
+      best: jaroWinkler('naim', 'nasim'),
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+  });
+
+  it('lets a stoplisted candidate token cover a distinctive query token only when identical, with no one-letter carve-out', () => {
+    // `an` ~ `and` (0.9111), `alfa` ~ `al` (0.8667), `andrejs` ~ `and` (0.8667): raw best stays, coverage is 0.
+    expect(score(['an'], ['and'])).toEqual({
+      best: jaroWinkler('an', 'and'),
+      covered: 0,
+      distinctiveCovered: 0,
+      phonetic: 0,
+    });
+    expect(score(['alfa', 'capital'], ['al', 'futtaim', 'holdings'])).toEqual({
+      best: jaroWinkler('alfa', 'al'),
+      covered: 0,
+      distinctiveCovered: 0,
+      phonetic: 0,
+    });
+    expect(score(['carenoks', 'andrejs'], ['foo', 'and', 'bar'])).toEqual({
+      best: jaroWinkler('andrejs', 'and'),
+      covered: 0,
+      distinctiveCovered: 0,
+      phonetic: 0,
+    });
+    // No one-letter carve-out in scoreTokenPairs (`a` ~ `al` 0.85, `o` ~ `of` 0.85, `s` ~ `sa` 0.85):
+    // `n` still matches non-stoplisted `na` (0.85), while `a` ~ `al` (stoplisted) is refused (1/3, not 2/3).
+    expect(score(['a', 'n', 'petrov'], ['al', 'kaida', 'na', 'subkontynencie'])).toMatchObject({
+      covered: 1,
+      distinctiveCovered: 1,
+    });
+    expect(
+      score(['acme', 'trading', 's', 'a'], ['banco', 'del', 'sur', 'sa', 'al', 'baraka']),
+    ).toMatchObject({
+      covered: 0,
+      distinctiveCovered: 0,
+    });
+    expect(score(['o', 'brien', 'sons'], ['sons', 'of', 'abyan'])).toMatchObject({
+      best: 1,
+      covered: 1,
+      distinctiveCovered: 1,
+    });
+    // Opposite side: identical stoplisted word matches, and stoplisted query token still covers spelling matches.
+    expect(score(['and'], ['and'])).toEqual({
+      best: 1,
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+    expect(score(['de', 'la'], ['del', 'la'])).toEqual({
+      best: 1,
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+    expect(score(['banco', 'de', 'oro'], ['banco', 'del', 'oro'])).toEqual({
+      best: 1,
+      covered: 3,
+      distinctiveCovered: 2,
+      phonetic: 0,
+    });
+  });
+
+  it('requires Jaro-Winkler >= SOUND_MIN_SIMILARITY (0.65) for sound coverage', () => {
+    // Below 0.65: `ping` ~ `bank` (0.50), `ping` ~ `banca` (0.4833), `oleksiy` ~ `alexei` (0.6429).
+    expect(
+      score(['ping', 'an'], ['bank', 'of', 'industry', 'and', 'mine'], { sound: true }),
+    ).toEqual({
+      best: jaroWinkler('an', 'and'),
+      covered: 0,
+      distinctiveCovered: 0,
+      phonetic: 0,
+    });
+    expect(score(['ping', 'an'], ['banca', 'finservice', 's', 'a'], { sound: true })).toEqual({
+      best: jaroWinkler('an', 'a'),
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+    expect(score(['oleksiy', 'petrenko'], ['alexei', 'petrenko'], { sound: true })).toEqual({
+      best: 1,
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+    // At or above 0.65: `husayn` ~ `hossein` (0.6786), `qasim` ~ `kassem` (0.70), `gaddafi` ~ `qadhafi` (0.8095), `brygada` ~ `brigade` (0.8476).
+    expect(score(['husayn'], ['hossein'], { sound: true })).toEqual({
+      best: jaroWinkler('husayn', 'hossein'),
+      covered: 1,
+      distinctiveCovered: 0,
+      phonetic: 1,
+    });
+    expect(score(['qasim', 'naim'], ['kassem', 'naim'], { sound: true })).toEqual({
+      best: 1,
+      covered: 2,
+      distinctiveCovered: 1,
+      phonetic: 1,
+    });
+    expect(score(['brygada', 'kani'], ['kani', 'brigade'], { sound: true })).toEqual({
+      best: 1,
+      covered: 2,
+      distinctiveCovered: 1,
+      phonetic: 1,
+    });
+  });
+
+  it('maximizes distinctiveCovered by spelling, maximizes total covered, and minimizes phonetic via augmenting paths', () => {
+    // `yong` ~ `ying` (0.85, spelling) + `young` ~ `wang` (0.6333 < 0.65) cannot cover both;
+    // augmenting reassigns `young` -> `ying` (0.8050, sound) and `yong` -> `wang` (0.6667, sound).
+    expect(score(['young', 'yong'], ['wang', 'guo', 'ying'], { sound: true })).toEqual({
+      best: jaroWinkler('yong', 'ying'),
+      covered: 2,
+      distinctiveCovered: 1,
+      phonetic: 2,
+    });
+    // `wong yung fai`: `young` ~ `yung` (0.94, spell) + `yong` ~ `wong` (0.8333, sound) beats 2 sound edges.
+    expect(score(['young', 'yong'], ['wong', 'yung', 'fai'], { sound: true })).toEqual({
+      best: jaroWinkler('young', 'yung'),
+      covered: 2,
+      distinctiveCovered: 1,
+      phonetic: 1,
+    });
+    // Distinctive query word `ali` takes `ali` ahead of stoplisted query word `al`, preserving distinctiveCovered = 1.
+    expect(score(['al', 'ali'], ['ali'])).toEqual({
+      best: 1,
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+    // Stoplisted query word `company` takes `compani` by spelling while `gaddafi` augments to `qadhafi` by sound.
+    const stoplistAndSound = score(['gaddafi', 'company'], ['compani', 'qadhafi'], { sound: true });
+    expect(stoplistAndSound.covered).toBe(2);
+    expect(stoplistAndSound.distinctiveCovered).toBe(0);
+    expect(stoplistAndSound.phonetic).toBe(1);
+    expect(stoplistAndSound.best).toBeGreaterThanOrEqual(0.85);
   });
 });
 

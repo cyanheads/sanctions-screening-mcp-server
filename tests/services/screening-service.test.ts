@@ -914,10 +914,10 @@ describe('resolveEntity — query-token coverage ranking (issue #15)', () => {
   it('reports the coverage of the same name it reports the score for', async () => {
     // FX-2002's LEI carries both a legal name and a shorter trading name. Both
     // hold the exact token "trading" and so tie at score 1.0; the legal name
-    // covers "compny" too, so it is the name surfaced — and the coverage on the
-    // match describes that name, not a different one.
+    // covers "company" too (3/3 vs 2/3), so it is the name surfaced — and the
+    // coverage on the match describes that name, not a different one.
     const res = await svc.resolveEntity(
-      { query: 'Fictionel Trading Compny', matchMode: 'fuzzy', status: 'any', limit: 10 },
+      { query: 'Fictionel Trading Company', matchMode: 'fuzzy', status: 'any', limit: 10 },
       ctx,
     );
     const match = res.matches.find((m) => m.lei === '5493001KJTIIGC8Y1R12');
@@ -3562,17 +3562,19 @@ describe('a completion gives each query word its own word (issue #98)', () => {
     ]);
   });
 
-  it('keeps fuzzy mode admitting and covering word by word (characterization)', async () => {
+  it('applies one-to-one coverage, stoplist guard, and sound floor in fuzzy mode (#102)', async () => {
     const ping = await screen('PING AN', { matchMode: 'fuzzy', sources: ['eu', 'uk'] });
-    expect(coverageOf(ping.hits, 'uk:BNK-1')).toEqual({ covered: 2, total: 2, phonetic: 1 });
-    expect(coverageOf(ping.hits, 'eu:BNC-1')).toEqual({ covered: 2, total: 2, phonetic: 1 });
+    expect(ids(ping.hits)).not.toContain('uk:BNK-1');
+    expect(coverageOf(ping.hits, 'eu:BNC-1')).toEqual({ covered: 1, total: 2 });
     const young = await screen('YOUNG YONG', { matchMode: 'fuzzy', sources: ['eu'] });
-    expect(coverageOf(young.hits, 'eu:RYM-1')).toEqual({ covered: 2, total: 2 });
+    expect(coverageOf(young.hits, 'eu:RYM-1')).toEqual({ covered: 1, total: 2 });
     const naim = await screen('Naim Qasim', { matchMode: 'fuzzy', sources: ['eu', 'uk'] });
     expect(ids(naim.hits)).toEqual(expect.arrayContaining(['eu:NSM-1', 'uk:NSM-2']));
+    expect(coverageOf(naim.hits, 'eu:NSM-1')).toEqual({ covered: 1, total: 2 });
+    expect(coverageOf(naim.hits, 'uk:NSM-2')).toEqual({ covered: 1, total: 2 });
   });
 
-  it('keeps a fuzzy LEI resolution covering word by word (characterization)', async () => {
+  it('applies one-to-one coverage in fuzzy LEI resolution (#102)', async () => {
     await svc.ingestLeiEntities([
       {
         lei: '98000000000000YONG01',
@@ -3586,12 +3588,12 @@ describe('a completion gives each query word its own word (issue #98)', () => {
       { query: 'Young Yong Trading', matchMode: 'fuzzy', status: 'any', limit: 25 },
       ctx,
     );
-    // One word `Yong` covers `young` and `yong`: GLEIF still counts both.
+    // One word `Yong` covers at most one of `young`/`yong`, plus `trading` = 2/3.
     expect(
       matches
         .filter((match) => match.lei.startsWith('98'))
         .map((match) => [match.lei, match.queryTokenCoverage]),
-    ).toEqual([['98000000000000YONG01', { covered: 3, total: 3 }]]);
+    ).toEqual([['98000000000000YONG01', { covered: 2, total: 3 }]]);
   });
 
   it('drops a candidate whose only sound match falls under the 0.65 floor', async () => {
@@ -3602,8 +3604,8 @@ describe('a completion gives each query word its own word (issue #98)', () => {
   it('drops a candidate whose one word would cover two query words', async () => {
     const young = await screen('YOUNG YONG');
     expect(ids(young.hits)).toEqual(['ofac_sdn:YNG-1', 'bis_el:WYF-1']);
-    // The surfaced coverage stays per word: `yung` clears the floor against both (0.94, 0.85).
-    expect(coverageOf(young.hits, 'bis_el:WYF-1')).toEqual({ covered: 2, total: 2 });
+    // One-to-one coverage: `young` ~ `yung` by spelling and `yong` ~ `wong` by sound.
+    expect(coverageOf(young.hits, 'bis_el:WYF-1')).toEqual({ covered: 2, total: 2, phonetic: 1 });
     const naim = await screen('Naim Qasim');
     expect(ids(naim.hits)).toEqual(['ofac_sdn:QSM-1', 'un:KSM-1']);
     expect(coverageOf(naim.hits, 'un:KSM-1')).toEqual({ covered: 2, total: 2, phonetic: 1 });
@@ -3627,9 +3629,9 @@ describe('a completion gives each query word its own word (issue #98)', () => {
       listed('uk', 'ALX-1', 'Alexei Petrenko'),
     ]);
     expect(ids((await screen('Oleksiy Petrenko')).hits)).toEqual(['eu:OLK-1']);
-    // A full pass still admits it on `petrenko` and counts `oleksiy` by sound.
+    // A full pass still admits it on `petrenko`; `oleksiy` ~ `alexei` (0.6429) falls below the 0.65 sound floor (#102).
     const fuzzy = await screen('Oleksiy Petrenko', { matchMode: 'fuzzy', sources: ['uk'] });
-    expect(coverageOf(fuzzy.hits, 'uk:ALX-1')).toEqual({ covered: 2, total: 2, phonetic: 1 });
+    expect(coverageOf(fuzzy.hits, 'uk:ALX-1')).toEqual({ covered: 1, total: 2 });
   });
 
   it('counts an identical query word once, as strict matching does', async () => {
@@ -3639,8 +3641,8 @@ describe('a completion gives each query word its own word (issue #98)', () => {
     ]);
     const res = await screen('Saleh Mosfer Saleh al Shaer');
     expect(ids(res.hits)).toEqual(['eu:SLH-1', 'ofac_sdn:SLH-2']);
-    // Coverage stays the per-word count: both `saleh` and the stoplisted `al`.
-    expect(coverageOf(res.hits, 'ofac_sdn:SLH-2')).toEqual({ covered: 5, total: 5 });
+    // One-to-one coverage: one `salih` covers one `saleh` (plus `mosfer`, `al`, `shaer` = 4/5).
+    expect(coverageOf(res.hits, 'ofac_sdn:SLH-2')).toEqual({ covered: 4, total: 5 });
   });
 
   it('gives a repeated query word one name word, never one per occurrence: Saleh Saleh Mosfer covers 2 of 3', async () => {
@@ -3708,9 +3710,85 @@ describe('a completion gives each query word its own word (issue #98)', () => {
       ]),
     ]);
     const res = await screen('Samen Al A-Emmeh Industries Group');
-    // `a` ~ `al` (0.85) is the only word the eu record gives `a`; `emmeh` ~ `aemeh` (0.8667).
+    // Strict completion's oneToOneCoverage keeps the 1-letter carve-out (`a` ~ `al`), while surfaced
+    // scoreTokenPairs omits it and reports truthful 5/6 coverage (#102).
     expect(ids(res.hits)).toEqual(['ofac_sdn:11314', 'uk:INU0222', 'eu:3812']);
     expect(res.hits.map((hit) => hit.matchType)).toEqual(['exact', 'exact', 'approximate']);
-    expect(coverageOf(res.hits, 'eu:3812')).toEqual({ covered: 6, total: 6 });
+    expect(coverageOf(res.hits, 'eu:3812')).toEqual({ covered: 5, total: 6 });
+  });
+});
+
+describe('fuzzy and romanized coverage is one-to-one with stoplist and sound floor (issue #102)', () => {
+  const screen = (
+    query: string,
+    extra: Partial<Parameters<ScreeningService['screenName']>[0]> = {},
+  ) => svc.screenName({ ...screenDefaults, limit: 100, query, ...extra }, ctx);
+  const ids = (hits: readonly { designationId: string }[]) => hits.map((hit) => hit.designationId);
+  const coverageOf = (
+    hits: readonly {
+      designationId: string;
+      queryTokenCoverage?: { covered: number; phonetic?: number; total: number };
+    }[],
+    id: string,
+  ) => hits.find((hit) => hit.designationId === id)?.queryTokenCoverage;
+
+  it('excludes single-word-covering hits like KOZITSYN and reports 2/3 for BURLJAJEV in fuzzy mode', async () => {
+    await svc.ingestDesignations([
+      listed('eu', '135080', 'Nikolaj Petrovitj NIKOLAJEV'),
+      listed('eu', '134191', 'Nikolaj Petrovitj BURLJAJEV'),
+      listed('eu', '136047', 'Nikolaj Petrovitj TOKAREV'),
+      listed('eu', '136854', 'Nikolaj Petrovitj SEMISOTOV'),
+      listed('eu', '7384', 'Nikolaj Ivanovitj KOZITSYN'),
+    ]);
+    const res = await screen('Nikolaj Petrovitj NIKOLAJEV', {
+      matchMode: 'fuzzy',
+      sources: ['eu'],
+    });
+    expect(ids(res.hits)).not.toContain('eu:7384');
+    expect(ids(res.hits)).toEqual(['eu:135080', 'eu:134191', 'eu:136047', 'eu:136854']);
+    expect(coverageOf(res.hits, 'eu:134191')).toEqual({ covered: 2, total: 3 });
+    expect(coverageOf(res.hits, 'eu:136047')).toEqual({ covered: 2, total: 3 });
+    expect(coverageOf(res.hits, 'eu:136854')).toEqual({ covered: 2, total: 3 });
+  });
+
+  it('never admits a candidate through a stoplisted word like "and" in fuzzy mode', async () => {
+    await svc.ingestDesignations([
+      listed('eu', 'CAR-1', 'Carenoks Andrejs'),
+      listed('eu', 'AND-1', 'Alpha and Beta Trading', 'organization'),
+      listed('uk', 'AND-2', 'Delta and Gamma Corp', 'organization'),
+    ]);
+    const res = await screen('Carenoks Andrejs', { matchMode: 'fuzzy', sources: ['eu', 'uk'] });
+    expect(ids(res.hits)).toEqual(['eu:CAR-1']);
+  });
+
+  it('caps requiredCoverage at distinct distinctive words so repeated-word queries still admit single-occurrence records', async () => {
+    await svc.ingestDesignations([
+      listed('eu', 'SBR-1', 'Sberbank Insurance LLC', 'organization'),
+      listed('uk', 'LNT-1', 'Commercial Bank Lanta', 'organization'),
+    ]);
+    const sber = await screen('INSURANCE COMPANY SBERBANK INSURANCE LIMITED LIABILITY COMPANY', {
+      matchMode: 'fuzzy',
+      sources: ['eu'],
+    });
+    expect(ids(sber.hits)).toContain('eu:SBR-1');
+    expect(coverageOf(sber.hits, 'eu:SBR-1')).toEqual({ covered: 2, total: 7 });
+
+    const lanta = await screen('Joint Stock Company Commercial Bank Lanta Bank', {
+      matchMode: 'fuzzy',
+      sources: ['uk'],
+    });
+    expect(ids(lanta.hits)).toContain('uk:LNT-1');
+    expect(coverageOf(lanta.hits, 'uk:LNT-1')).toEqual({ covered: 3, total: 7 });
+  });
+
+  it('applies one-to-one coverage in runRomanizedRead when a Russian-alphabet query repeats a word', async () => {
+    await svc.ingestDesignations([
+      listed('eu', 'ROM-STRICT', 'Альфа Альфа Банк', 'organization'),
+      // Holds every distinct romanized word (`alfa`, `bank`), once each: coverage is 2/3, not 3/3.
+      listed('eu', 'ROM-LATIN', 'Alfa Bank Holdings', 'organization'),
+    ]);
+    const res = await screen('Альфа Альфа Банк', { sources: ['eu'] });
+    expect(ids(res.hits)).toEqual(['eu:ROM-STRICT', 'eu:ROM-LATIN']);
+    expect(coverageOf(res.hits, 'eu:ROM-LATIN')).toEqual({ covered: 2, total: 3 });
   });
 });

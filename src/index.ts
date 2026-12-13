@@ -2,7 +2,7 @@
 /**
  * @fileoverview sanctions-screening-mcp-server MCP server entry point. Wires the
  * screening service (which owns the local SQLite + FTS5 mirrors), registers the
- * seven screening/resolution tools, three URI resources, and the counterparty
+ * eight screening/resolution tools, three URI resources, and the counterparty
  * vetting prompt, and schedules the mirror refresh on HTTP deployments. The
  * full-corpus mirror init runs out-of-band via `bun run mirror:init`.
  * @module index
@@ -32,6 +32,7 @@ await createApp({
   // `ctx.requestInput`, so nothing here needs a session to come back to.
   // `MCP_SESSION_MODE` still overrides this when a deployment sets it.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools,
   resources,
   prompts: allPromptDefinitions,

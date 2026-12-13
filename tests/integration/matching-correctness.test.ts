@@ -802,7 +802,8 @@ describe('strict completion gives each query word a word of its own (issue #98)'
 
   it('YOUNG YONG returns no record with one word covering both query words', async () => {
     const { rows, text } = await screen('YOUNG YONG');
-    expect(rows).toEqual(['ofac_sdn:39693 exact', `${WONG_YUNG_FAI} approximate 2/2`]);
+    expect(rows).toEqual(['ofac_sdn:39693 exact', `${WONG_YUNG_FAI} approximate 2/2 1`]);
+    expect(text).toContain('covers 2/2 query tokens (1 by sound)');
     expect(text).not.toContain('RYOM Yong');
     expect(text).not.toContain('Yong Chol KIM');
   });
@@ -850,7 +851,7 @@ describe('strict completion gives each query word a word of its own (issue #98)'
       'eu:131805 exact',
       'uk:YEM0009 exact',
       'un:6908863 exact',
-      'ofac_sdn:31192 approximate 5/5',
+      'ofac_sdn:31192 approximate 4/5',
     ]);
   });
 
@@ -864,7 +865,7 @@ describe('strict completion gives each query word a word of its own (issue #98)'
       'eu:131805 exact',
       'uk:YEM0009 exact',
       'un:6908863 exact',
-      'ofac_sdn:31192 approximate 5/5',
+      'ofac_sdn:31192 approximate 4/5',
     ]);
     expect(text).not.toContain('Saleh Saleh Mosfer');
   });
@@ -876,17 +877,34 @@ describe('strict completion gives each query word a word of its own (issue #98)'
     expect(text).not.toContain('Al Masraf Al Zirae Agricultural Bank');
   });
 
-  it('PING AN in fuzzy mode returns the bank names it returned before (characterization)', async () => {
-    const { rows } = await screen('PING AN', 'fuzzy');
+  it('PING AN in fuzzy mode excludes stoplist-only bank names and drops sub-floor sound counts (#102)', async () => {
+    const { rows, ids, text } = await screen('PING AN', 'fuzzy');
+    expect(ids).not.toContain('eu:178426');
+    expect(ids).not.toContain('ofac_consolidated:18283');
     expect(rows).toEqual(
       expect.arrayContaining([
         'ofac_sdn:52347 exact',
-        'eu:178426 approximate 2/2 1',
-        'eu:183321 approximate 2/2 1',
-        'uk:INU0342 approximate 2/2 1',
-        'ofac_consolidated:18283 approximate 2/2 1',
+        'eu:183321 approximate 1/2',
+        'uk:INU0342 approximate 1/2',
       ]),
     );
+    expect(text).not.toContain('Bank of Industry and Mine');
+    expect(text).not.toContain('by sound');
+  });
+
+  it('Nikolaj Petrovitj NIKOLAJEV in fuzzy mode excludes KOZITSYN and reports 2/3 on both surfaces (#102)', async () => {
+    await harness.service.ingestDesignations([
+      record('eu:135080', 'person', 'Nikolaj Petrovitj NIKOLAJEV'),
+      record('eu:134191', 'person', 'Nikolaj Petrovitj BURLJAJEV'),
+      record('eu:7384', 'person', 'Nikolaj Ivanovitj KOZITSYN'),
+    ]);
+    const { rows, ids, text } = await screen('Nikolaj Petrovitj NIKOLAJEV', 'fuzzy');
+    expect(ids).not.toContain('eu:7384');
+    expect(rows).toEqual(['eu:135080 exact', 'eu:134191 approximate 2/3']);
+    expect(text).toContain(
+      '### Nikolaj Petrovitj BURLJAJEV — approximate · score 1 · covers 2/3 query tokens\n',
+    );
+    expect(text).not.toContain('KOZITSYN');
   });
 });
 

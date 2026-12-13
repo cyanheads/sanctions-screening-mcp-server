@@ -20,7 +20,7 @@ import {
   type ResolveEntityOptions,
   type ScreeningService,
 } from '@/services/screening/screening-service.js';
-import { fold, jaroWinkler, tokenCoverage, tokenize } from '@/services/screening/text-matching.js';
+import { fold, jaroWinkler, tokenize } from '@/services/screening/text-matching.js';
 import type { NormalizedLeiEntity } from '@/services/screening/types.js';
 import { freshService, type SeededService, seededService } from './_helpers.js';
 
@@ -73,7 +73,8 @@ describe('resolveEntity — result shape', () => {
       matchedNameType: 'LEGAL_NAME',
       matchType: 'approximate',
       score: 1,
-      queryTokenCoverage: { covered: 3, total: 3 },
+      // `compny` (distinctive typo) does not cover stoplisted `company` (#102).
+      queryTokenCoverage: { covered: 2, total: 3 },
       jurisdiction: 'US',
       status: 'ISSUED',
     });
@@ -241,11 +242,15 @@ describe('alternate names in retrieval (#24)', () => {
       matchedName: 'Zorvelt Oil Company',
       matchedNameType: 'PREVIOUS_LEGAL_NAME',
       matchType: 'approximate',
-      queryTokenCoverage: { covered: 3, total: 3 },
+      // `compny` (distinctive typo) does not cover stoplisted `company`, so `Okomu Oil Palm Company PLC` is excluded (#102).
+      queryTokenCoverage: { covered: 2, total: 3 },
     });
-    // Ranked by the previous name's own coverage, ahead of a legal name sharing one word.
-    const okomu = fuzzy.matches.findIndex((m) => m.lei === lei('OKOMUOILPALM'));
-    expect(okomu).toBeGreaterThan(fuzzy.matches.findIndex((m) => m.lei === PREVIOUS));
+    expect(fuzzy.matches.map((m) => m.lei)).not.toContain(lei('OKOMUOILPALM'));
+
+    // Ranked by the previous name's own coverage (2/2), ahead of a legal name sharing one word (1/2).
+    const ranked = await resolve({ query: 'Zorveltt Oil' });
+    const okomu = ranked.matches.findIndex((m) => m.lei === lei('OKOMUOILPALM'));
+    expect(okomu).toBeGreaterThan(ranked.matches.findIndex((m) => m.lei === PREVIOUS));
   });
 
   it('resolves a preferred ASCII transliteration of a legal name in another script', async () => {
@@ -314,10 +319,8 @@ describe('alternate names in retrieval (#24)', () => {
     expect(match?.score).toBe(
       Number(Math.max(tokenBest, jaroWinkler(fold(query), folded)).toFixed(4)),
     );
-    expect(match?.queryTokenCoverage).toEqual({
-      covered: tokenCoverage(queryTokens, nameTokens, 0.85),
-      total: queryTokens.length,
-    });
+    // `harbor`, `shipping`, and `limited` match 1-to-1; `lite` (~ `light` 0.8267) no longer double-counts stoplisted `limited` (#102).
+    expect(match?.queryTokenCoverage).toEqual({ covered: 3, total: 4 });
   });
 
   it('pools a Han-script legal name queried without its leading characters', async () => {
@@ -1173,5 +1176,80 @@ describe('pre-index fuzzy pass — a bounded number of LIKE scans (#71)', () => 
     const long = await fuzzyScans(words.join(' '));
     expect(long.scans).toHaveLength(LEGACY_LEI_FUZZY_PREFIX_SCANS);
     expect(long.res.poolBounded).toBe(true);
+  });
+});
+
+describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word floor (issue #102)', () => {
+  beforeEach(async () => {
+    await svc.ingestLeiEntities([
+      {
+        lei: lei('YONGTRADING'),
+        legalName: 'Yong Trading Ltd',
+        otherNames: [],
+        jurisdiction: 'HK',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('GLOBALMARITIME'),
+        legalName: 'Global Maritime Services',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+      {
+        // Shares blocking prefix `cap` (`capital` ~ `capella` < 0.85), so it enters rankFuzzy's pool;
+        // only `alfa` ~ `al` (0.8667, stoplisted) could falsely admit it.
+        lei: lei('ALFUTTAIM'),
+        legalName: 'Al Futtaim Capella',
+        otherNames: [],
+        jurisdiction: 'AE',
+        status: 'ISSUED',
+      },
+      {
+        // Shares blocking prefix `tra` (`trading` ~ `travelex` < 0.85), so it enters rankFuzzy's pool;
+        // only `s` ~ `sa` (0.85) + `a` ~ `al` (0.85, both stoplisted) could falsely admit it.
+        lei: lei('BANCODELSUR'),
+        legalName: 'Banco del Sur SA Al-Baraka Travelex',
+        otherNames: [],
+        jurisdiction: 'ES',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('SBERINSURANCE'),
+        legalName: 'Sberbank Insurance LLC',
+        otherNames: [],
+        jurisdiction: 'RU',
+        status: 'ISSUED',
+      },
+    ]);
+  });
+
+  it('gives one name word to at most one query word: Young Yong Trading -> Yong Trading Ltd 2/3', async () => {
+    const res = await resolve({ query: 'Young Yong Trading', matchMode: 'fuzzy' });
+    const hit = res.matches.find((m) => m.lei === lei('YONGTRADING'));
+    expect(hit?.queryTokenCoverage).toEqual({ covered: 2, total: 3 });
+  });
+
+  it('excludes Global Maritime Services on Global Globalization Group', async () => {
+    const res = await resolve({ query: 'Global Globalization Group', matchMode: 'fuzzy' });
+    expect(res.matches.map((m) => m.lei)).not.toContain(lei('GLOBALMARITIME'));
+  });
+
+  it('excludes Al Futtaim Capella on Alfa Capital and Banco del Sur SA Al-Baraka Travelex on Acme Trading S.A.', async () => {
+    const alfa = await resolve({ query: 'Alfa Capital', matchMode: 'fuzzy' });
+    expect(alfa.matches.map((m) => m.lei)).not.toContain(lei('ALFUTTAIM'));
+
+    const acme = await resolve({ query: 'Acme Trading S.A.', matchMode: 'fuzzy' });
+    expect(acme.matches.map((m) => m.lei)).not.toContain(lei('BANCODELSUR'));
+  });
+
+  it('admits a single-occurrence LEI on a repeated-word query via distinct-word requiredCoverage', async () => {
+    const res = await resolve({
+      query: 'Insurance Company Sberbank Insurance Limited Liability Company',
+      matchMode: 'fuzzy',
+    });
+    const hit = res.matches.find((m) => m.lei === lei('SBERINSURANCE'));
+    expect(hit).toBeDefined();
+    expect(hit?.queryTokenCoverage).toEqual({ covered: 2, total: 7 });
   });
 });

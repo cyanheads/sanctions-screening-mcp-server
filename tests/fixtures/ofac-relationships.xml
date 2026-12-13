@@ -1,0 +1,385 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Real excerpts captured 2026-12-13 from OFAC SDN_ADVANCED.XML (DateOfIssue 2026-12-10) and CONS_ADVANCED.XML (DateOfIssue 2026-11-04).
+     Note: 0 Former="true" ProfileRelationship elements existed in live SDN_ADVANCED.XML (9,365 edges) or CONS_ADVANCED.XML (285 edges) on 2026-12-13. -->
+<Sanctions xmlns="https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/ADVANCED_XML">
+  <DateOfIssue>
+    <Year>2026</Year>
+    <Month>12</Month>
+    <Day>10</Day>
+  </DateOfIssue>
+  <ReferenceValueSets>
+    <PartySubTypeValues>
+      <PartySubType ID="2" PartyTypeID="4">Vessel</PartySubType>
+      <PartySubType ID="3" PartyTypeID="2">Unknown</PartySubType>
+    </PartySubTypeValues>
+    <AliasTypeValues>
+      <AliasType ID="1400">A.K.A.</AliasType>
+      <AliasType ID="1401">F.K.A.</AliasType>
+      <AliasType ID="1403">Name</AliasType>
+    </AliasTypeValues>
+    <ListValues>
+      <List ID="1550">SDN List</List>
+      <List ID="91512">Consolidated List</List>
+    </ListValues>
+    <LegalBasisValues>
+      <LegalBasis ID="92049" LegalBasisShortRef="Executive Order 14024 (Russia)" LegalBasisTypeID="1670" SanctionsProgramID="92048">Executive Order 14024</LegalBasis>
+    </LegalBasisValues>
+    <RelationTypeValues>
+      <RelationType ID="1555" Symmetrical="false">Associate Of</RelationType>
+      <RelationType ID="15001" Symmetrical="false">Providing support to</RelationType>
+      <RelationType ID="15002" Symmetrical="false">Acting for or on behalf of</RelationType>
+      <RelationType ID="15003" Symmetrical="false">Owned or Controlled By</RelationType>
+      <RelationType ID="15004" Symmetrical="false">Family member of</RelationType>
+      <RelationType ID="91422" Symmetrical="false">playing a significant role in</RelationType>
+      <RelationType ID="91725" Symmetrical="false">Leader or official of</RelationType>
+      <RelationType ID="91900" Symmetrical="false">Principal Executive Officer</RelationType>
+      <RelationType ID="92019" Symmetrical="false">Owns, controls, or operates</RelationType>
+      <RelationType ID="92122" Symmetrical="false">Property in the interest of</RelationType>
+    </RelationTypeValues>
+    
+  </ReferenceValueSets>
+  <DistinctParties>
+    <DistinctParty FixedRef="46972">
+      <Comment />
+      <Profile ID="46972" PartySubTypeID="1">
+        <Identity ID="38596" FixedRef="46972" Primary="true" False="false">
+          <Alias FixedRef="46972" AliasTypeID="1403" Primary="true" LowQuality="false">
+            <DocumentedName ID="70829" FixedRef="46972" DocNameStatusID="1">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="123886" ScriptID="215" ScriptStatusID="1" Acronym="false">NS ANTARCTIC</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <NamePartGroups>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="123886" NamePartTypeID="1526" />
+            </MasterNamePartGroup>
+          </NamePartGroups>
+        </Identity>
+        <Feature ID="68045" FeatureTypeID="3">
+          <FeatureVersion ID="65724" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1432">Gabon</VersionDetail>
+          </FeatureVersion>
+          <IdentityReference IdentityID="38596" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="68046" FeatureTypeID="1">
+          <FeatureVersion ID="65725" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1432">TRBF3</VersionDetail>
+          </FeatureVersion>
+          <IdentityReference IdentityID="38596" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="69346" FeatureTypeID="2">
+          <FeatureVersion ID="67025" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1431" DetailReferenceID="91274" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="38596" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="76332" FeatureTypeID="504">
+          <FeatureVersion ID="73991" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1431" DetailReferenceID="92764" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="38596" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+      </Profile>
+    </DistinctParty>
+    
+    <DistinctParty FixedRef="34741">
+      <Comment />
+      <Profile ID="34741" PartySubTypeID="3">
+        <Identity ID="26365" FixedRef="34741" Primary="true" False="false">
+          <Alias FixedRef="34741" AliasTypeID="1403" Primary="true" LowQuality="false">
+            <DocumentedName ID="49450" FixedRef="34741" DocNameStatusID="1">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="91423" ScriptID="215" ScriptStatusID="1" Acronym="false">JOINT STOCK COMPANY SOVCOMFLOT</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <Alias FixedRef="34741" AliasTypeID="1400" Primary="false" LowQuality="false">
+            <DocumentedName ID="49452" FixedRef="34741" DocNameStatusID="2">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="91425" ScriptID="215" ScriptStatusID="1" Acronym="false">PAO Sovcomflot</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <Alias FixedRef="34741" AliasTypeID="1400" Primary="false" LowQuality="false">
+            <DocumentedName ID="49453" FixedRef="34741" DocNameStatusID="2">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="91426" ScriptID="215" ScriptStatusID="1" Acronym="false">Publichnoe Aktsionernoe Obschestvo Sovremennyy Kommercheskiy Flot</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <Alias FixedRef="34741" AliasTypeID="1400" Primary="false" LowQuality="false">
+            <DocumentedName ID="49829" FixedRef="34741" DocNameStatusID="2">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="91979" ScriptID="215" ScriptStatusID="1" Acronym="false">JSC Sovcomflot</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <Alias FixedRef="34741" AliasTypeID="1400" Primary="false" LowQuality="false">
+            <DocumentedName ID="70929" FixedRef="34741" DocNameStatusID="2">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="123989" ScriptID="215" ScriptStatusID="1" Acronym="false">Public Joint Stock Company Modern Commercial Fleet</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <Alias FixedRef="34741" AliasTypeID="1400" Primary="false" LowQuality="true">
+            <DocumentedName ID="70930" FixedRef="34741" DocNameStatusID="2">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="123990" ScriptID="215" ScriptStatusID="1" Acronym="false">SCF Group</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <Alias FixedRef="34741" AliasTypeID="1400" Primary="false" LowQuality="true">
+            <DocumentedName ID="70931" FixedRef="34741" DocNameStatusID="2">
+              <DocumentedNamePart>
+                <NamePartValue NamePartGroupID="123991" ScriptID="215" ScriptStatusID="1" Acronym="false">SCF</NamePartValue>
+              </DocumentedNamePart>
+            </DocumentedName>
+          </Alias>
+          <NamePartGroups>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="91423" NamePartTypeID="1525" />
+            </MasterNamePartGroup>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="91425" NamePartTypeID="1525" />
+            </MasterNamePartGroup>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="91426" NamePartTypeID="1525" />
+            </MasterNamePartGroup>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="91979" NamePartTypeID="1525" />
+            </MasterNamePartGroup>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="123989" NamePartTypeID="1525" />
+            </MasterNamePartGroup>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="123990" NamePartTypeID="1525" />
+            </MasterNamePartGroup>
+            <MasterNamePartGroup>
+              <NamePartGroup ID="123991" NamePartTypeID="1525" />
+            </MasterNamePartGroup>
+          </NamePartGroups>
+        </Identity>
+        <Feature ID="46174" FeatureTypeID="14">
+          <FeatureVersion ID="43893" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1432">sovcomflot.ru</VersionDetail>
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="46175" FeatureTypeID="14">
+          <FeatureVersion ID="43894" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1432">www.scf-group.com</VersionDetail>
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="46684" FeatureTypeID="948">
+          <FeatureVersion ID="44390" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1431" DetailReferenceID="92098" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="46712" FeatureTypeID="947">
+          <FeatureVersion ID="44418" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1431" DetailReferenceID="92097" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="46834" FeatureTypeID="953">
+          <FeatureVersion ID="44533" ReliabilityID="1">
+            <Comment />
+            <DatePeriod CalendarTypeID="1" YearFixed="false" MonthFixed="false" DayFixed="false">
+              <Start Approximate="false" YearFixed="false" MonthFixed="false" DayFixed="false">
+                <From>
+                  <Year>2022</Year>
+                  <Month>2</Month>
+                  <Day>24</Day>
+                </From>
+                <To>
+                  <Year>2022</Year>
+                  <Month>2</Month>
+                  <Day>24</Day>
+                </To>
+              </Start>
+              <End Approximate="false" YearFixed="false" MonthFixed="false" DayFixed="false">
+                <From>
+                  <Year>2022</Year>
+                  <Month>2</Month>
+                  <Day>24</Day>
+                </From>
+                <To>
+                  <Year>2022</Year>
+                  <Month>2</Month>
+                  <Day>24</Day>
+                </To>
+              </End>
+            </DatePeriod>
+            <VersionDetail DetailTypeID="1430" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="46835" FeatureTypeID="954">
+          <FeatureVersion ID="44534" ReliabilityID="1">
+            <Comment />
+            <DatePeriod CalendarTypeID="1" YearFixed="false" MonthFixed="false" DayFixed="false">
+              <Start Approximate="false" YearFixed="false" MonthFixed="false" DayFixed="false">
+                <From>
+                  <Year>2022</Year>
+                  <Month>3</Month>
+                  <Day>26</Day>
+                </From>
+                <To>
+                  <Year>2022</Year>
+                  <Month>3</Month>
+                  <Day>26</Day>
+                </To>
+              </Start>
+              <End Approximate="false" YearFixed="false" MonthFixed="false" DayFixed="false">
+                <From>
+                  <Year>2022</Year>
+                  <Month>3</Month>
+                  <Day>26</Day>
+                </From>
+                <To>
+                  <Year>2022</Year>
+                  <Month>3</Month>
+                  <Day>26</Day>
+                </To>
+              </End>
+            </DatePeriod>
+            <VersionDetail DetailTypeID="1430" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="75193" FeatureTypeID="504">
+          <FeatureVersion ID="72852" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1431" DetailReferenceID="92764" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="83616" FeatureTypeID="504">
+          <FeatureVersion ID="81255" ReliabilityID="1">
+            <Comment />
+            <VersionDetail DetailTypeID="1431" DetailReferenceID="92077" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="202059" FeatureTypeID="25">
+          <FeatureVersion ID="252059" ReliabilityID="1">
+            <Comment />
+            <VersionLocation LocationID="52059" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="202060" FeatureTypeID="25">
+          <FeatureVersion ID="252060" ReliabilityID="1">
+            <Comment />
+            <VersionLocation LocationID="52060" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+        <Feature ID="220116" FeatureTypeID="25">
+          <FeatureVersion ID="270116" ReliabilityID="1">
+            <Comment />
+            <VersionLocation LocationID="70116" />
+          </FeatureVersion>
+          <IdentityReference IdentityID="26365" IdentityFeatureLinkTypeID="1" />
+        </Feature>
+      </Profile>
+    </DistinctParty>
+    
+  </DistinctParties>
+  <ProfileRelationships>
+    <!-- Real SDN edge: 46972 (NS ANTARCTIC) -> 34741 (JOINT STOCK COMPANY SOVCOMFLOT) -->
+    <ProfileRelationship ID="18450" From-ProfileID="46972" To-ProfileID="34741" RelationTypeID="92122" RelationQualityID="1" Former="false" SanctionsEntryID="46972">
+      <Comment />
+    </ProfileRelationship>
+    
+    <!-- Real SDN edge carrying a DatePeriod child -->
+    <ProfileRelationship ID="8777" From-ProfileID="27431" To-ProfileID="27426" RelationTypeID="15003" RelationQualityID="1540" Former="false" SanctionsEntryID="27431">
+      <Comment />
+      <DatePeriod CalendarTypeID="1" YearFixed="false" MonthFixed="false" DayFixed="false">
+        <Comment />
+        <Start Approximate="false" YearFixed="false" MonthFixed="false" DayFixed="false">
+          <From>
+            <Year>2019</Year>
+            <Month>9</Month>
+            <Day>19</Day>
+          </From>
+          <To>
+            <Year>2019</Year>
+            <Month>9</Month>
+            <Day>19</Day>
+          </To>
+        </Start>
+      </DatePeriod>
+    </ProfileRelationship>
+    
+    <!-- Real CONS_ADVANCED.XML edge (To-ProfileID 17250 = Public Joint Stock Company Gazprom) -->
+    <ProfileRelationship ID="3298" From-ProfileID="19652" To-ProfileID="17250" RelationTypeID="15003" RelationQualityID="1" Former="false" SanctionsEntryID="70019652">
+      <Comment />
+    </ProfileRelationship>
+    
+  </ProfileRelationships>
+  <SanctionsEntries>
+    <SanctionsEntry ID="46972" ProfileID="46972" ListID="1550">
+      <EntryEvent ID="46972" EntryEventTypeID="1" LegalBasisID="92049">
+        <Comment />
+        <Date CalendarTypeID="1">
+          <Year>2024</Year>
+          <Month>2</Month>
+          <Day>23</Day>
+        </Date>
+      </EntryEvent>
+      <SanctionsMeasure ID="39531" SanctionsTypeID="1705">
+        <DatePeriod CalendarTypeID="1" YearFixed="true" MonthFixed="true" DayFixed="true" />
+      </SanctionsMeasure>
+      <SanctionsMeasure ID="175279" SanctionsTypeID="1">
+        <Comment>RUSSIA-EO14024</Comment>
+        <DatePeriod CalendarTypeID="1" YearFixed="true" MonthFixed="true" DayFixed="true" />
+      </SanctionsMeasure>
+    </SanctionsEntry>
+    
+    <SanctionsEntry ID="34741" ProfileID="34741" ListID="1550">
+      <EntryEvent ID="34741" EntryEventTypeID="1" LegalBasisID="91503">
+        <Comment />
+        <Date CalendarTypeID="1">
+          <Year>2024</Year>
+          <Month>2</Month>
+          <Day>23</Day>
+        </Date>
+      </EntryEvent>
+      <EntryEvent ID="1034741" EntryEventTypeID="1" LegalBasisID="92049">
+        <Comment />
+        <Date CalendarTypeID="1">
+          <Year>2024</Year>
+          <Month>2</Month>
+          <Day>23</Day>
+        </Date>
+      </EntryEvent>
+      <SanctionsMeasure ID="27353" SanctionsTypeID="92087">
+        <DatePeriod CalendarTypeID="1" YearFixed="true" MonthFixed="true" DayFixed="true" />
+      </SanctionsMeasure>
+      <SanctionsMeasure ID="39629" SanctionsTypeID="1705">
+        <DatePeriod CalendarTypeID="1" YearFixed="true" MonthFixed="true" DayFixed="true" />
+      </SanctionsMeasure>
+      <SanctionsMeasure ID="162545" SanctionsTypeID="1">
+        <Comment>RUSSIA-EO14024</Comment>
+        <DatePeriod CalendarTypeID="1" YearFixed="true" MonthFixed="true" DayFixed="true" />
+      </SanctionsMeasure>
+      <SanctionsMeasure ID="181301" SanctionsTypeID="1">
+        <Comment>UKRAINE-EO13662</Comment>
+        <DatePeriod CalendarTypeID="1" YearFixed="true" MonthFixed="true" DayFixed="true" />
+      </SanctionsMeasure>
+    </SanctionsEntry>
+    
+  </SanctionsEntries>
+</Sanctions>

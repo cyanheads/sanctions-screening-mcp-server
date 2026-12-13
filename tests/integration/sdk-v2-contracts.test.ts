@@ -22,6 +22,7 @@ import {
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
+import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity.tool.js';
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
@@ -53,6 +54,7 @@ const MINIMAL_INPUTS: Record<string, Record<string, unknown>> = {
   sanctions_screen_name: { name: 'Ivan Testovich Volkov' },
   sanctions_screen_identifier: { value: 'X1234567' },
   sanctions_get_designation: { source: 'ofac_sdn', entryId: 'FX-1001' },
+  sanctions_list_designations: {},
   sanctions_list_sources: {},
   sanctions_resolve_entity: { name: 'Fictional Trading Company LLC' },
   sanctions_get_entity: { lei: SUBSIDIARY_LEI },
@@ -171,6 +173,57 @@ toolContractSuite(screenIdentifierTool, {
       input: { value: '---' },
       code: JsonRpcErrorCode.InvalidParams,
       reason: 'identifier_not_searchable',
+    },
+  ],
+});
+
+toolContractSuite(listDesignationsTool, {
+  success: [
+    {
+      name: 'lists designations filtered by source, program, and identifierType with caveat on both surfaces',
+      input: {
+        sources: ['ofac_sdn'],
+        program: 'TEST-PROGRAM',
+        identifierType: 'digital_currency_address',
+      },
+      assert: (result) => {
+        const structured = result.structuredContent as {
+          caveat: string;
+          designations: { matchingIdentifierCount?: number; sourceEntryId: string }[];
+          totalAvailable: number;
+        };
+        expect(structured.totalAvailable).toBe(1);
+        expect(structured.designations[0]).toMatchObject({
+          sourceEntryId: 'FX-1001',
+          matchingIdentifierCount: 2,
+        });
+        expect(structured.caveat).toContain('not a compliance determination');
+        expect(renderContent(result.content)).toContain('**Matching identifiers:** 2');
+      },
+    },
+    {
+      name: 'returns an empty page past the end without calling it a clearance',
+      input: { sources: ['ofac_sdn'], offset: 500 },
+      assert: (result) => {
+        expect((result.structuredContent as { designations: unknown[] }).designations).toEqual([]);
+        expect(renderContent(result.content)).toContain('past the end');
+      },
+    },
+    {
+      name: 'returns no designation for an unmatched program and says so is not a clearance',
+      input: { program: 'NO-SUCH-PROGRAM' },
+      assert: (result) => {
+        expect((result.structuredContent as { designations: unknown[] }).designations).toEqual([]);
+        expect(renderContent(result.content)).toContain('NOT a clearance');
+      },
+    },
+  ],
+  errors: [
+    {
+      name: 'rejects a whitespace-only program filter',
+      input: { program: '   ' },
+      code: JsonRpcErrorCode.InvalidParams,
+      reason: 'program_not_searchable',
     },
   ],
 });

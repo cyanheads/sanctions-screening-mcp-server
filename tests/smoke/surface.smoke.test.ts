@@ -11,12 +11,13 @@ import { allResourceDefinitions } from '@/mcp-server/resources/definitions/index
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 
 describe('registered MCP surface', () => {
-  it('exports all seven tools exactly once', () => {
+  it('exports all eight tools exactly once', () => {
     const names = allToolDefinitions.map((definition) => definition.name);
     expect(names).toEqual([
       'sanctions_screen_name',
       'sanctions_screen_identifier',
       'sanctions_get_designation',
+      'sanctions_list_designations',
       'sanctions_list_sources',
       'sanctions_resolve_entity',
       'sanctions_get_entity',
@@ -30,6 +31,7 @@ describe('registered MCP surface', () => {
       ['sanctions_screen_name', { name: 'Example Name' }],
       ['sanctions_screen_identifier', { value: 'IMO 7406784' }],
       ['sanctions_get_designation', { source: 'ofac_sdn', entryId: '123' }],
+      ['sanctions_list_designations', {}],
       ['sanctions_list_sources', {}],
       ['sanctions_resolve_entity', { name: 'Example Holdings' }],
       ['sanctions_get_entity', { lei: '5493001KJTIIGC8Y1R12' }],

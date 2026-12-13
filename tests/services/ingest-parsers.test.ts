@@ -10,6 +10,8 @@
  * @module tests/services/ingest-parsers.test
  */
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { deflateRawSync, gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -28,6 +30,7 @@ import {
   type HarvestState,
   parseEu,
   parseOfac,
+  parseOfacRelationships,
   parseUk,
   parseUn,
   streamEuFromText,
@@ -4906,5 +4909,200 @@ describe('parseLeiLevel1 — entity status and successor entities (#94)', () => 
         streamLeiLevel1FromBytes(chunkBytes(buildDeflateZip(Buffer.from(SUCCESSION_L1_XML)), 16)),
       ),
     ).toEqual(oracle);
+  });
+});
+
+describe('UK entity details, statement of reasons, and last-updated date (issue #107)', () => {
+  const ukFixtureXml = readFileSync(
+    resolve(import.meta.dirname, '../fixtures/uk-entity-details.xml'),
+    'utf8',
+  );
+
+  it('extracts lastUpdated, statementOfReasons, subsidiaries, and parentCompanies from captured UKSL XML', () => {
+    const records = parseUk(parseXml(ukFixtureXml));
+    const rus1097 = byEntryId(records, 'RUS1097');
+    expect(rus1097.designationDate).toBe('2022-03-24');
+    expect(rus1097.payload.lastUpdated).toBe('2025-04-09');
+    expect(rus1097.payload.statementOfReasons).toBe(
+      'SOVCOMFLOT is or has been involved in obtaining a benefit from or supporting the Government of Russia by carrying on business in a sector of strategic significance to the Government of Russia – namely, the energy sector.\n The trust services sanctions were imposed on 21/03/2023.',
+    );
+    expect(rus1097.payload.subsidiaries).toEqual([
+      'OOO SCF Arctic; SCF Management Services (Cyprus) Ltd; PAO Novoship; SCF management Services (St. Petersburg) Ltd; Sovcomflot (UK) Ltd; SCF Management Services (St. Petersburg) Ltd  subdivision in Yuzhno-Sakhalinsk;',
+      'Sovcomflot (Cyprus) Ltd; SCF Management Services (Novorossiysk) Ltd; SCF GEO',
+    ]);
+    expect(rus1097.payload).not.toHaveProperty('parentCompanies');
+
+    const caf0020 = byEntryId(records, 'CAF0020');
+    expect(caf0020.payload.lastUpdated).toBe('2025-04-09');
+    expect(caf0020.payload.subsidiaries).toEqual(['Sewa Security Services']);
+    expect(caf0020.payload.parentCompanies).toEqual(['M-Finans']);
+    expect(caf0020.payload.statementOfReasons).toContain('Lobaye Invest Sarlu (LOBAYE)');
+  });
+
+  it('drops N/A statementOfReasons and blank parentCompanies, and collapses duplicates without splitting on semicolons', () => {
+    const records = parseUk(parseXml(ukFixtureXml));
+    const irq0097 = byEntryId(records, 'IRQ0097');
+    expect(irq0097.payload.lastUpdated).toBe('2021-12-18');
+    expect(irq0097.payload).not.toHaveProperty('statementOfReasons');
+    expect(irq0097.payload).not.toHaveProperty('subsidiaries');
+    expect(irq0097.payload).not.toHaveProperty('parentCompanies');
+
+    const rus1708 = byEntryId(records, 'RUS1708');
+    expect(rus1708.payload.lastUpdated).toBe('2025-04-09');
+    expect(rus1708.payload).not.toHaveProperty('parentCompanies');
+    expect(rus1708.payload.statementOfReasons).toContain('AO NPP TOPAZ');
+
+    const edgeXml = `<?xml version="1.0" encoding="utf-8"?>
+      <Designations>
+        <Designation>
+          <LastUpdated>09/04/2025</LastUpdated>
+          <UniqueID>EDGE01</UniqueID>
+          <Names><Name><Name6>Edge Entity</Name6><NameType>Primary Name</NameType></Name></Names>
+          <IndividualEntityShip>Entity</IndividualEntityShip>
+          <UKStatementofReasons>   </UKStatementofReasons>
+          <EntityDetails><Entity>
+            <Subsidiaries>
+              <Subsidiary>Alpha; Beta</Subsidiary>
+              <Subsidiary>N/A</Subsidiary>
+              <Subsidiary>Alpha; Beta</Subsidiary>
+              <Subsidiary>  </Subsidiary>
+              <Subsidiary>Gamma\u00a0</Subsidiary>
+            </Subsidiaries>
+            <ParentCompanies>
+              <ParentCompany>&lt;&lt;STROYGAZMONTAZH&gt;&gt;</ParentCompany>
+              <ParentCompany>UNKNOWN</ParentCompany>
+              <ParentCompany>&lt;&lt;STROYGAZMONTAZH&gt;&gt;</ParentCompany>
+            </ParentCompanies>
+          </Entity></EntityDetails>
+        </Designation>
+        <Designation>
+          <UniqueID>SPARSE02</UniqueID>
+          <Names><Name><Name6>Sparse Entity</Name6><NameType>Primary Name</NameType></Name></Names>
+          <IndividualEntityShip>Entity</IndividualEntityShip>
+        </Designation>
+      </Designations>`;
+    const edgeRecords = parseUk(parseXml(edgeXml));
+    const edge = byEntryId(edgeRecords, 'EDGE01');
+    expect(edge.payload).not.toHaveProperty('statementOfReasons');
+    expect(edge.payload.subsidiaries).toEqual(['Alpha; Beta', 'Gamma']);
+    expect(edge.payload.parentCompanies).toEqual(['<<STROYGAZMONTAZH>>']);
+
+    const sparse = byEntryId(edgeRecords, 'SPARSE02');
+    expect(sparse.payload).not.toHaveProperty('lastUpdated');
+    expect(sparse.payload).not.toHaveProperty('statementOfReasons');
+    expect(sparse.payload).not.toHaveProperty('subsidiaries');
+    expect(sparse.payload).not.toHaveProperty('parentCompanies');
+  });
+
+  it('streams the same UK entity detail fields across chunk boundaries', async () => {
+    const oracle = parseUk(parseXml(ukFixtureXml));
+    for (const size of CHUNK_SIZES) {
+      const { records } = await streamAll(streamUkFromText, ukFixtureXml, size);
+      expect(records, `UK chunk size ${size}`).toEqual(oracle);
+    }
+  });
+
+  it('never populates UK-only detail fields on OFAC, EU, or UN designations', () => {
+    const nonUk = [
+      ...parseOfac(parseXml(MULTI_OFAC_ADVANCED_XML), 'ofac_sdn'),
+      ...parseEu(parseXml(MULTI_EU_XML)),
+      ...parseUn(parseXml(MULTI_UN_XML)),
+    ];
+    expect(nonUk.length).toBeGreaterThan(0);
+    for (const record of nonUk) {
+      expect(record.payload).not.toHaveProperty('lastUpdated');
+      expect(record.payload).not.toHaveProperty('statementOfReasons');
+      expect(record.payload).not.toHaveProperty('subsidiaries');
+      expect(record.payload).not.toHaveProperty('parentCompanies');
+    }
+  });
+});
+
+describe('OFAC ProfileRelationship extraction (issue #106)', () => {
+  const ofacFixtureXml = readFileSync(
+    resolve(import.meta.dirname, '../fixtures/ofac-relationships.xml'),
+    'utf8',
+  );
+
+  it('parses ProfileRelationship edges from captured OFAC XML, resolving RelationTypeValues', () => {
+    const rels = parseOfacRelationships(parseXml(ofacFixtureXml), 'ofac_sdn');
+    expect(rels).toEqual([
+      {
+        source: 'ofac_sdn',
+        relationshipId: '18450',
+        fromEntryId: '46972',
+        toEntryId: '34741',
+        relationType: 'Property in the interest of',
+        former: false,
+      },
+      {
+        source: 'ofac_sdn',
+        relationshipId: '8777',
+        fromEntryId: '27431',
+        toEntryId: '27426',
+        relationType: 'Owned or Controlled By',
+        former: false,
+      },
+      {
+        source: 'ofac_sdn',
+        relationshipId: '3298',
+        fromEntryId: '19652',
+        toEntryId: '17250',
+        relationType: 'Owned or Controlled By',
+        former: false,
+      },
+    ]);
+  });
+
+  it('preserves Former="true", drops incomplete or unresolved edges, and returns empty for standard schema', () => {
+    const syntheticXml = `<?xml version="1.0" encoding="utf-8"?>
+      <Sanctions>
+        <ReferenceValueSets>
+          <RelationTypeValues>
+            <RelationType ID="15003" Symmetrical="false">Owned or Controlled By</RelationType>
+            <RelationType ID="92122" Symmetrical="false">Property in the interest of</RelationType>
+          </RelationTypeValues>
+        </ReferenceValueSets>
+        <ProfileRelationships>
+          <ProfileRelationship ID="501" From-ProfileID="100" To-ProfileID="200" RelationTypeID="15003" Former="true" />
+          <ProfileRelationship ID="502" From-ProfileID="100" To-ProfileID="201" RelationTypeID="92122" Former="false" />
+          <ProfileRelationship ID="503" From-ProfileID="100" To-ProfileID="202" RelationTypeID="999999" Former="false" />
+          <ProfileRelationship From-ProfileID="100" To-ProfileID="203" RelationTypeID="15003" Former="false" />
+          <ProfileRelationship ID="505" To-ProfileID="204" RelationTypeID="15003" Former="false" />
+          <ProfileRelationship ID="506" From-ProfileID="100" RelationTypeID="15003" Former="false" />
+        </ProfileRelationships>
+      </Sanctions>`;
+    expect(parseOfacRelationships(parseXml(syntheticXml), 'ofac_consolidated')).toEqual([
+      {
+        source: 'ofac_consolidated',
+        relationshipId: '501',
+        fromEntryId: '100',
+        toEntryId: '200',
+        relationType: 'Owned or Controlled By',
+        former: true,
+      },
+      {
+        source: 'ofac_consolidated',
+        relationshipId: '502',
+        fromEntryId: '100',
+        toEntryId: '201',
+        relationType: 'Property in the interest of',
+        former: false,
+      },
+    ]);
+    expect(parseOfacRelationships(parseXml(MULTI_OFAC_STANDARD_XML), 'ofac_sdn')).toEqual([]);
+  });
+
+  it('streams the same OFAC relationships as parseOfacRelationships across chunk boundaries', async () => {
+    const oracle = parseOfacRelationships(parseXml(ofacFixtureXml), 'ofac_sdn');
+    expect(oracle).toHaveLength(3);
+    for (const size of CHUNK_SIZES) {
+      const { state } = await streamAll(
+        (chunks, s) => streamOfacFromText(chunks, 'ofac_sdn', s),
+        ofacFixtureXml,
+        size,
+      );
+      expect(state.relationships, `OFAC chunk size ${size}`).toEqual(oracle);
+    }
   });
 });

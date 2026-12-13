@@ -417,29 +417,35 @@ export function soundKeys(): SoundKey {
 export interface TokenPairScores {
   /** {@link bestTokenScore} of the query and candidate tokens. */
   best: number;
-  /** Query tokens covered by spelling ({@link tokenCoverage} at the threshold) or by sound. */
+  /** Maximum query tokens covered one-to-one by spelling or by sound. */
   covered: number;
-  /** {@link tokenCoverage} of the distinctive query tokens alone at the threshold: spelling only. */
+  /** Maximum distinctive query tokens covered one-to-one by spelling alone. */
   distinctiveCovered: number;
-  /** Of `covered`, the tokens covered by sound alone; every one is distinctive. 0 without a {@link SoundKey}. */
+  /** Minimum tokens in `covered` matched by sound alone; every one is distinctive. 0 without a {@link SoundKey}. */
   phonetic: number;
 }
 
 /**
- * {@link bestTokenScore}, the coverage of every query token, and
- * {@link tokenCoverage} of the distinctive ones, from one pass over the query ×
- * candidate token pairs: each pair's Jaro-Winkler is computed at most once, and
- * each token is split into code points once. A query token's remaining pairs are
- * skipped only once it is covered and the best score is already 1, when none of
- * them can change a result — so `best` and `distinctiveCovered` equal the
- * separate helpers' results, and so does `covered` without a `soundKey`.
+ * {@link bestTokenScore} and one-to-one coverage over the query × candidate
+ * token pairs: each pair's Jaro-Winkler is computed once, each token is split
+ * into code points once, and each candidate token covers at most one query
+ * token.
  *
- * With a `soundKey`, a distinctive query token that no candidate token clears
- * the threshold against is covered by sound when its key equals a candidate
- * token's (`gaddafi` and `qadhafi`, both `KTF`, at Jaro-Winkler 0.8095): it counts
- * in `covered` and in `phonetic`, never in `best` or `distinctiveCovered`. So
- * `distinctiveCovered + phonetic` is the distinctive tokens covered either way,
- * and a gate on `distinctiveCovered` admits nothing by sound.
+ * `best` is the raw maximum Jaro-Winkler over every pair, unchanged. A spelling
+ * edge exists when `score >= threshold` and either the query token is
+ * stoplisted, the two tokens are identical, or the candidate token is off
+ * {@link FUZZY_STOPLIST} (no one-letter carve-out — that stays in
+ * {@link oneToOneCoverage} for strict completion only). Distinctive query tokens
+ * are seated by spelling first for exact maximum `distinctiveCovered`, then
+ * stoplisted query tokens by spelling for exact maximum spelled coverage.
+ *
+ * With a `soundKey`, a distinctive query token and a candidate token sharing a
+ * key at Jaro-Winkler {@link SOUND_MIN_SIMILARITY} or above (and below
+ * `threshold`) form a cost-1 sound edge. Successive shortest 0/1-cost augmenting
+ * paths then maximize total `covered` while minimizing `phonetic` among
+ * maximum-cardinality matchings. Sound edges never affect `best` or
+ * `distinctiveCovered`, so a gate on `distinctiveCovered` admits nothing by
+ * sound.
  */
 export function scoreTokenPairs(
   query: readonly ScoringToken[],
@@ -447,38 +453,157 @@ export function scoreTokenPairs(
   threshold: number,
   soundKey?: SoundKey,
 ): TokenPairScores {
-  const candidate = candidateTokens.map((text) => ({ text, codePoints: codePoints(text) }));
+  if (query.length === 0 || candidateTokens.length === 0) {
+    return { best: 0, covered: 0, distinctiveCovered: 0, phonetic: 0 };
+  }
+  const candidate = candidateTokens.map((text) => ({
+    text,
+    codePoints: codePoints(text),
+    stoplisted: isStoplistToken(text),
+  }));
+  const n = query.length;
+  const m = candidate.length;
   let best = 0;
-  let covered = 0;
-  let distinctiveCovered = 0;
-  let phonetic = 0;
+  let hasSoundEdge = false;
+  const spellAdj: number[][] = [];
+  const soundAdj: number[][] = [];
+
   for (const q of query) {
-    let hit = false;
-    for (const c of candidate) {
+    const qKey = soundKey && q.distinctive ? soundKey(q.text) : undefined;
+    const spells: number[] = [];
+    const sounds: number[] = [];
+    for (const [j, c] of candidate.entries()) {
       const score = q.text === c.text ? 1 : jaroWinklerOf(q.codePoints, c.codePoints);
       if (score > best) best = score;
       if (score >= threshold) {
-        hit = true;
-        if (best === 1) break;
+        if (!q.distinctive || q.text === c.text || !c.stoplisted) spells.push(j);
+      } else if (
+        qKey !== undefined &&
+        score >= SOUND_MIN_SIMILARITY &&
+        soundKey?.(c.text) === qKey
+      ) {
+        sounds.push(j);
+        hasSoundEdge = true;
       }
     }
-    if (hit) {
-      covered++;
-      if (q.distinctive) distinctiveCovered++;
-    } else if (soundKey && q.distinctive) {
-      const key = soundKey(q.text);
-      if (key !== undefined && candidateTokens.some((c) => soundKey(c) === key)) {
-        covered++;
-        phonetic++;
+    spellAdj.push(spells);
+    soundAdj.push(sounds);
+  }
+
+  // The query token holding each candidate token (or -1), and its inverse.
+  const holder = new Array<number>(m).fill(-1);
+  const matchOfQ = new Array<number>(n).fill(-1);
+  const visited = new Array<boolean>(m);
+  /** Seats query token `i` on a spelling edge, moving holders along an augmenting path. */
+  const seat = (i: number): boolean => {
+    for (const j of spellAdj[i] ?? []) {
+      if (visited[j]) continue;
+      visited[j] = true;
+      const current = holder[j] ?? -1;
+      if (current === -1 || seat(current)) {
+        holder[j] = i;
+        matchOfQ[i] = j;
+        return true;
       }
+    }
+    return false;
+  };
+
+  let distinctiveCovered = 0;
+  for (const [i, q] of query.entries()) {
+    if (!q.distinctive) continue;
+    visited.fill(false);
+    if (seat(i)) distinctiveCovered++;
+  }
+  let covered = distinctiveCovered;
+  for (const [i, q] of query.entries()) {
+    if (q.distinctive) continue;
+    visited.fill(false);
+    if (seat(i)) covered++;
+  }
+
+  let phonetic = 0;
+  if (hasSoundEdge && covered < n && covered < m) {
+    const matchedBySound = new Array<boolean>(m).fill(false);
+    const distQ = new Array<number>(n);
+    const distC = new Array<number>(m);
+    const prevQ = new Array<number>(m);
+    const prevIsSound = new Array<boolean>(m);
+    const inQueue = new Array<boolean>(n);
+
+    while (covered < n && covered < m) {
+      distQ.fill(Number.POSITIVE_INFINITY);
+      distC.fill(Number.POSITIVE_INFINITY);
+      inQueue.fill(false);
+      const queue: number[] = [];
+      let head = 0;
+      for (let i = 0; i < n; i++) {
+        if (matchOfQ[i] === -1) {
+          distQ[i] = 0;
+          queue.push(i);
+          inQueue[i] = true;
+        }
+      }
+
+      const relax = (i: number, j: number, cost: number, isSound: boolean): void => {
+        if (holder[j] === i) return;
+        const nd = (distQ[i] ?? Number.POSITIVE_INFINITY) + cost;
+        if (nd >= (distC[j] ?? Number.POSITIVE_INFINITY)) return;
+        distC[j] = nd;
+        prevQ[j] = i;
+        prevIsSound[j] = isSound;
+        const u = holder[j] ?? -1;
+        if (u !== -1) {
+          const nu = nd - (matchedBySound[j] ? 1 : 0);
+          if (nu < (distQ[u] ?? Number.POSITIVE_INFINITY)) {
+            distQ[u] = nu;
+            if (!inQueue[u]) {
+              queue.push(u);
+              inQueue[u] = true;
+            }
+          }
+        }
+      };
+
+      while (head < queue.length) {
+        const i = queue[head++];
+        if (i === undefined) break;
+        inQueue[i] = false;
+        for (const j of spellAdj[i] ?? []) relax(i, j, 0, false);
+        for (const j of soundAdj[i] ?? []) relax(i, j, 1, true);
+      }
+
+      let bestJ = -1;
+      let bestCost = Number.POSITIVE_INFINITY;
+      for (let j = 0; j < m; j++) {
+        const cost = distC[j] ?? Number.POSITIVE_INFINITY;
+        if (holder[j] === -1 && cost < bestCost) {
+          bestCost = cost;
+          bestJ = j;
+        }
+      }
+      if (bestJ === -1) break;
+
+      let c = bestJ;
+      while (c !== -1) {
+        const q = prevQ[c] ?? -1;
+        const prevC = matchOfQ[q] ?? -1;
+        holder[c] = q;
+        matchedBySound[c] = Boolean(prevIsSound[c]);
+        matchOfQ[q] = c;
+        c = prevC;
+      }
+      covered++;
+      phonetic += bestCost;
     }
   }
+
   return { best, covered, distinctiveCovered, phonetic };
 }
 
 /**
- * The least Jaro-Winkler at which a word covered by sound counts toward a
- * strict screen's completion ({@link oneToOneCoverage}). Sound keys join
+ * The least Jaro-Winkler at which a word covered by sound counts in
+ * {@link scoreTokenPairs} and {@link oneToOneCoverage}. Sound keys join
  * transliterations (`qasim`/`kassem` 0.70, `husayn`/`hossein` 0.6786) and words
  * that share no spelling at all (`ping`/`bank` 0.5, `aqssa`/`acoes` 0.64);
  * the floor keeps the first. Its known cost: `oleksiy`/`alexei` (0.6429).
@@ -502,9 +627,9 @@ export const SOUND_MIN_SIMILARITY = 0.65;
  *  - they sound alike (`soundKey`) and their Jaro-Winkler is at least
  *    {@link SOUND_MIN_SIMILARITY} (`gaddafi`/`qadhafi` 0.8095; never `ping`/`bank`).
  *
- * {@link scoreTokenPairs} counts each query word on its own, so one name word
- * can cover several (`yong` covers `young` and `yong`); fuzzy admission and the
- * surfaced coverage keep that count. Kuhn's augmenting paths bound the
+ * {@link scoreTokenPairs} applies the same one-to-one matching and sound floor
+ * to every fuzzy pass without the one-letter carve-out, which stays here for
+ * strict completion's every-word gate only. Kuhn's augmenting paths bound the
  * matching: each of the n query words searches the at most n × m pairs once,
  * O(n² · m) beside the n · m Jaro-Winkler comparisons that build them.
  */
@@ -604,10 +729,10 @@ export function lengthRatio(a: string, b: string): number {
  * counting toward admission and stops forming a blocking lookup of its own.
  *
  * The list changes the fuzzy admission gate, blocking, matching by sound, and
- * the name words a completion pairs a distinctive query word with only (see
- * `ScreeningService.admitFuzzy`, `poolCandidates`, {@link soundKeys}, and
- * {@link oneToOneCoverage}). The normalized query, strict matching, the surfaced
- * score, the whole-string arm, and `queryTokenCoverage` by spelling count every token.
+ * which candidate words can cover a distinctive query word (see
+ * `ScreeningService.admitFuzzy`, `poolCandidates`, {@link soundKeys},
+ * {@link scoreTokenPairs}, and {@link oneToOneCoverage}). The normalized query,
+ * strict matching, the surfaced score, and the whole-string arm count every token.
  */
 export const FUZZY_STOPLIST: ReadonlySet<string> = new Set(
   [

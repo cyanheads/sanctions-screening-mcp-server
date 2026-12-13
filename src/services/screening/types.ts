@@ -39,6 +39,11 @@ export const SOURCE_LABELS: Record<SourceCode, string> = {
   state_acn: 'Nonproliferation Sanctions (ACN) - State Department',
 };
 
+/** True for the two direct OFAC feeds (`ofac_sdn` and `ofac_consolidated`). */
+export function isOfacSource(source: SourceCode): source is 'ofac_sdn' | 'ofac_consolidated' {
+  return source === 'ofac_sdn' || source === 'ofac_consolidated';
+}
+
 /** Coarse entity classification shared across all sources. */
 export type EntityType = 'person' | 'organization' | 'vessel' | 'aircraft' | 'unknown';
 
@@ -119,9 +124,52 @@ export interface DesignationPayload {
    */
   features?: FeatureRecord[];
   identifiers: IdentifierRecord[];
+  /** Per-record last-updated date (`YYYY-MM-DD`, UKSL `<LastUpdated>`), when published. */
+  lastUpdated?: string;
   nationalities: string[];
+  /** Published parent companies (UKSL `<EntityDetails><Entity><ParentCompanies><ParentCompany>`), when non-empty. */
+  parentCompanies?: string[];
   /** Free-form remarks/title published by the source, when present. */
   remarks?: string;
+  /** Official statement of reasons (UKSL `<UKStatementofReasons>`), when published. */
+  statementOfReasons?: string;
+  /** Published subsidiaries (UKSL `<EntityDetails><Entity><Subsidiaries><Subsidiary>`), when non-empty. */
+  subsidiaries?: string[];
+}
+
+/**
+ * One normalized OFAC `<ProfileRelationship>` edge stored in
+ * `designation_relationship`, keyed by `(source, relationshipId)`.
+ */
+export interface NormalizedDesignationRelationship {
+  /** True when OFAC flags `Former="true"`. */
+  former: boolean;
+  /** `From-ProfileID` (matches `designation.source_entry_id`). */
+  fromEntryId: string;
+  /** OFAC `ProfileRelationship/@ID` (unique within a source file, not across SDN and Consolidated). */
+  relationshipId: string;
+  /** Resolved `RelationType` label verbatim from `<ReferenceValueSets><RelationTypeValues>`. */
+  relationType: string;
+  source: SourceCode;
+  /** `To-ProfileID` (matches `designation.source_entry_id`). */
+  toEntryId: string;
+}
+
+/**
+ * One bidirectional relationship attached to an OFAC designation on read, with
+ * the peer designation's primary name resolved by inner join to `designation`.
+ */
+export interface DesignationRelationship {
+  /** `'from'` when this designation is `From-ProfileID`; `'to'` when it is `To-ProfileID`. */
+  direction: 'from' | 'to';
+  /** Related designation's `sourceEntryId`. */
+  entryId: string;
+  /** True when OFAC flags the relationship as former (`Former="true"`). */
+  former: boolean;
+  /** Related designation's `primaryName`. */
+  name: string;
+  /** `RelationType` label verbatim. */
+  type: string;
 }
 
 /**
@@ -303,10 +351,10 @@ export type GleifCheckpoint = Partial<Record<GleifDataset, string>>;
 export type MatchType = 'exact' | 'strong' | 'approximate';
 
 /**
- * How much of a multi-token query a candidate actually explains: a literal count
- * of query tokens that individually clear the applied score floor against one of
- * the candidate's tokens — or, in sanctions screening, sound like one (see
- * `soundKeys`) — alongside the query's total token count.
+ * How much of a multi-token query a candidate actually explains: a one-to-one
+ * count of query tokens matched against distinct candidate tokens at the
+ * applied score floor — or, in sanctions screening, by sound (see `soundKeys`,
+ * at Jaro-Winkler 0.65 or more) — alongside the query's total token count.
  *
  * This is a second real measurement, never a blend — `score` stays the raw
  * Jaro-Winkler value. It exists because `score` is the max over a whole-string
@@ -316,12 +364,13 @@ export type MatchType = 'exact' | 'strong' | 'approximate';
  * account for the resulting order.
  */
 export interface QueryTokenCoverage {
-  /** Query tokens individually matched by some candidate token, at the applied floor or by sound. */
+  /** Query tokens matched one-to-one by distinct candidate tokens, at the applied floor or by sound. */
   covered: number;
   /**
-   * Of `covered`, the tokens matched by sound alone: no candidate token clears
-   * the floor against them, but one shares their primary Double-Metaphone key.
-   * Absent when zero, and always on LEI matches, which never match by sound.
+   * Of `covered`, the tokens matched by sound alone: paired one-to-one with a
+   * candidate token sharing their primary Double-Metaphone key at Jaro-Winkler
+   * 0.65 or more. Absent when zero, and always on LEI matches, which never
+   * match by sound.
    */
   phonetic?: number;
   /** Total tokens in the folded query. */
@@ -376,6 +425,35 @@ export interface ScreeningHit {
    */
   sources: SourceCode[];
   /** The UN reference the matched designation implements — {@link NormalizedDesignation.unReferenceNumber}. */
+  unReferenceNumber?: string;
+}
+
+/** One designation summary returned by `sanctions_list_designations`. */
+export interface ListedDesignation {
+  /** The source's own designation date, `YYYY-MM-DD`, when published. */
+  designationDate?: string;
+  entityType: EntityType;
+  /**
+   * Count of published identifiers in the requested `identifierType` category
+   * on the kept `source` record. Present only when `identifierType` was supplied.
+   */
+  matchingIdentifierCount?: number;
+  /** Primary published name of the designated entity. */
+  primaryName: string;
+  /** Sanctioning program / regime, when published. */
+  program?: string;
+  /** The list's published reference number, when it publishes one. */
+  referenceNumber?: string;
+  /** The list whose record every other field describes — see {@link ListedDesignation.sources}. */
+  source: SourceCode;
+  sourceEntryId: string;
+  /**
+   * Every selected list this party is on, in {@link SOURCE_CODES} order:
+   * `[source]`, or `ofac_sdn` and `ofac_consolidated` for an OFAC entry both
+   * OFAC lists store.
+   */
+  sources: SourceCode[];
+  /** The UN reference this UK or EU designation implements — {@link NormalizedDesignation.unReferenceNumber}. */
   unReferenceNumber?: string;
 }
 

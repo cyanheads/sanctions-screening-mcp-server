@@ -8,6 +8,8 @@
  * @module tests/resources/resource-contracts.test
  */
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
 import type { ErrorContract } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
@@ -25,7 +27,7 @@ import {
   FIXTURE_LEI_ENTITIES,
   FIXTURE_LEI_RELATIONSHIPS,
 } from '@/services/screening/fixtures.js';
-import { parseOfac } from '@/services/screening/sanctions-ingest.js';
+import { parseOfac, parseUk } from '@/services/screening/sanctions-ingest.js';
 import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
 import {
@@ -835,6 +837,133 @@ describe('sanctions://sources provenance parity', () => {
     for (const source of payload.sources) {
       expect(source).toMatchObject({ recordCount: 0, url: expect.any(String) });
       expect(String(source.license)).not.toHaveLength(0);
+    }
+  });
+});
+
+describe('sanctions://designation/{source}/{entryId} OFAC relationships and UK details (issues #106, #107)', () => {
+  const ukFixtureXml = readFileSync(
+    resolve(import.meta.dirname, '../fixtures/uk-entity-details.xml'),
+    'utf8',
+  );
+  let global: SeededService | undefined;
+
+  afterEach(async () => {
+    await global?.cleanup();
+    global = undefined;
+  });
+
+  const readUri = async (source: string, entryId: string) =>
+    JSON.parse(
+      JSON.stringify(
+        await designationResource.handler(
+          parseParams(designationResource, { source, entryId }),
+          ctxFor(designationResource.errors),
+        ),
+      ),
+    ) as Record<string, unknown>;
+
+  it('returns full unpaged OFAC relationships (past the tool default page size) and [] when none, omitting elsewhere', async () => {
+    global = await seededGlobalService();
+    const peers = Array.from({ length: 60 }, (_, idx) => ({
+      id: `ofac_sdn:${1000 + idx}`,
+      source: 'ofac_sdn' as const,
+      sourceEntryId: String(1000 + idx),
+      entityType: 'vessel' as const,
+      primaryName: `VESSEL ${idx}`,
+      payload: {
+        aliases: [],
+        identifiers: [],
+        addresses: [],
+        datesOfBirth: [],
+        nationalities: [],
+      },
+    }));
+    await global.service.ingestDesignations([
+      {
+        id: 'ofac_sdn:900',
+        source: 'ofac_sdn',
+        sourceEntryId: '900',
+        entityType: 'organization',
+        primaryName: 'FLEET OWNER',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+      ...peers,
+    ]);
+    await global.service.replaceDesignationRelationships(
+      'ofac_sdn',
+      peers.map((peer, idx) => ({
+        source: 'ofac_sdn',
+        relationshipId: String(5000 + idx),
+        fromEntryId: peer.sourceEntryId,
+        toEntryId: '900',
+        relationType: 'Property in the interest of',
+        former: idx === 59,
+      })),
+    );
+
+    const full = await readUri('ofac_sdn', '900');
+    expect(full.relationships).toHaveLength(60);
+    expect((full.relationships as Array<{ former: boolean }>).at(-1)).toMatchObject({
+      direction: 'to',
+      entryId: '1059',
+      former: true,
+    });
+
+    const emptyOfac = await readUri('ofac_sdn', 'FX-1001');
+    expect(emptyOfac.relationships).toEqual([]);
+
+    const nonOfac = await readUri('eu', 'FX-3003');
+    expect(nonOfac).not.toHaveProperty('relationships');
+  });
+
+  it('surfaces UK lastUpdated, statementOfReasons, subsidiaries, and parentCompanies matching sanctions_get_designation', async () => {
+    global = await seededGlobalService();
+    await global.service.ingestDesignations(parseUk(parseXml(ukFixtureXml)));
+
+    const cafUri = await readUri('uk', 'CAF0020');
+    const cafTool = await getDesignationTool.handler(
+      getDesignationTool.input.parse({ source: 'uk', entryId: 'CAF0020' }),
+      ctxFor(getDesignationTool.errors),
+    );
+    expect(cafUri).toMatchObject({
+      lastUpdated: '2025-04-09',
+      parentCompanies: ['M-Finans'],
+      subsidiaries: ['Sewa Security Services'],
+      statementOfReasons: cafTool.statementOfReasons,
+    });
+    expect(cafUri).not.toHaveProperty('relationships');
+
+    const rusUri = await readUri('uk', 'RUS1097');
+    expect(rusUri).toMatchObject({
+      lastUpdated: '2025-04-09',
+      subsidiaries: [
+        'OOO SCF Arctic; SCF Management Services (Cyprus) Ltd; PAO Novoship; SCF management Services (St. Petersburg) Ltd; Sovcomflot (UK) Ltd; SCF Management Services (St. Petersburg) Ltd  subdivision in Yuzhno-Sakhalinsk;',
+        'Sovcomflot (Cyprus) Ltd; SCF Management Services (Novorossiysk) Ltd; SCF GEO',
+      ],
+    });
+    expect(rusUri).not.toHaveProperty('parentCompanies');
+
+    const irqUri = await readUri('uk', 'IRQ0097');
+    expect(irqUri).toMatchObject({ lastUpdated: '2021-12-18' });
+    expect(irqUri).not.toHaveProperty('statementOfReasons');
+    expect(irqUri).not.toHaveProperty('subsidiaries');
+    expect(irqUri).not.toHaveProperty('parentCompanies');
+
+    const ofacUri = await readUri('ofac_sdn', 'FX-1001');
+    for (const ukField of [
+      'lastUpdated',
+      'statementOfReasons',
+      'subsidiaries',
+      'parentCompanies',
+    ]) {
+      expect(ofacUri, ukField).not.toHaveProperty(ukField);
     }
   });
 });

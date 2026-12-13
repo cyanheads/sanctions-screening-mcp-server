@@ -12,7 +12,12 @@ import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { SCREENING_CAVEAT } from '@/mcp-server/tools/definitions/_shared.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { SOURCE_CODES, SOURCE_LABELS, type SourceCode } from '@/services/screening/types.js';
+import {
+  isOfacSource,
+  SOURCE_CODES,
+  SOURCE_LABELS,
+  type SourceCode,
+} from '@/services/screening/types.js';
 
 /**
  * A URI template variable as the caller meant it. The variable reaches the
@@ -33,7 +38,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
   name: 'sanctions-screening-mcp-server: designation',
   title: 'sanctions-screening-mcp-server: designation',
   description:
-    "Fetch one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — a read-only URI mirror of sanctions_get_designation. The record is what the source published; a screening aid, not a determination.",
+    "Fetch one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — a read-only URI mirror of sanctions_get_designation, including UK last-updated date, statement of reasons, parent companies, and subsidiaries (on uk) and full unpaged OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). The record is what the source published; a screening aid, not a determination.",
   mimeType: 'application/json',
   // A designation only changes when its source list republishes, which this
   // server picks up on the daily refresh cron. Scoped private, not public: the
@@ -102,6 +107,9 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       );
     }
     const d = lookup.designation;
+    const relationships = isOfacSource(d.source)
+      ? (await svc.getDesignationRelationships(d.source, d.sourceEntryId)).relationships
+      : undefined;
     return {
       source: d.source,
       sourceLabel: SOURCE_LABELS[d.source],
@@ -113,6 +121,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       program: d.program,
       legalBasis: d.legalBasis,
       designationDate: d.designationDate,
+      ...(d.payload.lastUpdated ? { lastUpdated: d.payload.lastUpdated } : {}),
       aliases: d.payload.aliases,
       identifiers: d.payload.identifiers,
       addresses: d.payload.addresses,
@@ -120,6 +129,10 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       nationalities: d.payload.nationalities,
       // A record stored before the group existed carries none.
       features: d.payload.features ?? [],
+      ...(d.payload.parentCompanies?.length ? { parentCompanies: d.payload.parentCompanies } : {}),
+      ...(d.payload.subsidiaries?.length ? { subsidiaries: d.payload.subsidiaries } : {}),
+      ...(relationships !== undefined ? { relationships } : {}),
+      ...(d.payload.statementOfReasons ? { statementOfReasons: d.payload.statementOfReasons } : {}),
       remarks: d.payload.remarks,
       caveat: SCREENING_CAVEAT,
     };

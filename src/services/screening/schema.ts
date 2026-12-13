@@ -46,6 +46,8 @@ export const IDENTIFIER_TABLE = 'designation_identifier';
 export const IDENTIFIER_STAMP_TABLE = 'designation_identifier_stamp';
 /** One row per sanctions list: its last successful harvest, that document's date, and its last attempt. */
 export const SOURCE_HARVEST_TABLE = 'source_harvest';
+/** OFAC `<ProfileRelationship>` edges, keyed by `(source, relationship_id)` and indexed both ways. */
+export const DESIGNATION_RELATIONSHIP_TABLE = 'designation_relationship';
 /** Primary table name for the GLEIF Level 1 mirror. */
 export const LEI_ENTITY_TABLE = 'lei_entity';
 /** The `lei_entity.status` index releases through 0.4.0 declared; the GLEIF spec's v2 migration drops it. */
@@ -289,6 +291,7 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_identifier_key ON ${IDENTIFIER_TABLE}(key, category);
     CREATE INDEX IF NOT EXISTS idx_identifier_designation ON ${IDENTIFIER_TABLE}(designation_id);
+    CREATE INDEX IF NOT EXISTS idx_identifier_category ON ${IDENTIFIER_TABLE}(category, designation_id);
 
     CREATE TABLE IF NOT EXISTS ${IDENTIFIER_STAMP_TABLE} (
       id    INTEGER PRIMARY KEY CHECK (id = 1),
@@ -302,6 +305,20 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       attempt_started_at TEXT,
       attempt_status     TEXT NOT NULL CHECK (attempt_status IN ('harvested', 'failed'))
     );
+
+    CREATE TABLE IF NOT EXISTS ${DESIGNATION_RELATIONSHIP_TABLE} (
+      source          TEXT NOT NULL,
+      relationship_id TEXT NOT NULL,
+      from_entry_id   TEXT NOT NULL,
+      to_entry_id     TEXT NOT NULL,
+      relation_type   TEXT NOT NULL,
+      former          INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (source, relationship_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_designation_relationship_from
+      ON ${DESIGNATION_RELATIONSHIP_TABLE}(source, from_entry_id);
+    CREATE INDEX IF NOT EXISTS idx_designation_relationship_to
+      ON ${DESIGNATION_RELATIONSHIP_TABLE}(source, to_entry_id);
   `);
 }
 

@@ -5,9 +5,11 @@
  * @module tests/tools/screening-tools.test
  */
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { type ErrorContract, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
@@ -15,7 +17,13 @@ import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
-import { parseEu, parseOfac, parseUk, parseUn } from '@/services/screening/sanctions-ingest.js';
+import {
+  parseEu,
+  parseOfac,
+  parseOfacRelationships,
+  parseUk,
+  parseUn,
+} from '@/services/screening/sanctions-ingest.js';
 import { LEI_STRICT_SCAN_BOUND } from '@/services/screening/screening-service.js';
 import { parseXml } from '@/services/screening/xml.js';
 import {
@@ -89,6 +97,35 @@ describe('screening tools (seeded)', () => {
     expect(result.primaryName).toBe('Ivan Testovich Volkov');
     expect(result.aliases.length).toBeGreaterThan(0);
     expect(result.caveat).toBeTruthy();
+  });
+
+  it('get_designation preserves input resolution across trimmed, case-folded, reference, and UN zero-padded entry IDs', async () => {
+    for (const [source, entryId, expectedId] of [
+      ['ofac_sdn', ' fx-1001 ', 'FX-1001'],
+      ['eu', '  eu.3003.30  ', 'FX-3003'],
+      ['un', 'qdi.0606', 'FX-6006'],
+      ['uk', ' qde.0110 ', 'FX-1010'],
+    ] as const) {
+      const result = await runToolContract(getDesignationTool, { source, entryId });
+      expect(result.isError, `${source}:${entryId}`).toBeFalsy();
+      expect(result.structuredContent, `${source}:${entryId}`).toMatchObject({
+        source,
+        sourceEntryId: expectedId,
+      });
+    }
+    const ambiguous = await runToolContract(getDesignationTool, {
+      source: 'eu',
+      entryId: ' qdi.939 ',
+    });
+    expect(ambiguous.isError).toBe(true);
+    expect(ambiguous.structuredContent).toMatchObject({
+      error: { data: { reason: 'reference_ambiguous', sourceEntryIds: ['FX-3003', 'FX-9009'] } },
+    });
+    const blank = await runToolContract(getDesignationTool, { source: 'ofac_sdn', entryId: '   ' });
+    expect(blank.isError).toBe(true);
+    expect(blank.structuredContent).toMatchObject({
+      error: { data: { reason: 'designation_not_found' } },
+    });
   });
 
   it('get_designation throws the typed not-found error for an unknown entry', async () => {
@@ -1666,9 +1703,6 @@ describe('GLEIF text with Markdown syntax on both surfaces (issue #96)', () => {
     await seeded.cleanup();
   });
 
-  const contentOf = (result: Awaited<ReturnType<typeof runToolContract>>): string =>
-    result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
-
   /** Inline marks the templates author: bold labels and LEI / source-code spans, nothing a value introduced. */
   const marksOf = (markdown: string) => new Set(readBlocks(markdown).flatMap((b) => b.marks));
 
@@ -1752,6 +1786,385 @@ describe('GLEIF text with Markdown syntax on both surfaces (issue #96)', () => {
     expect(marksOf(text)).toEqual(new Set(['strong', 'code_inline']));
   });
 });
+
+describe('OFAC ProfileRelationship links and UK entity details on sanctions_get_designation (issues #106, #107)', () => {
+  const ofacFixtureXml = readFileSync(
+    resolve(import.meta.dirname, '../fixtures/ofac-relationships.xml'),
+    'utf8',
+  );
+  const ukFixtureXml = readFileSync(
+    resolve(import.meta.dirname, '../fixtures/uk-entity-details.xml'),
+    'utf8',
+  );
+  let seeded: SeededService;
+
+  beforeEach(async () => {
+    seeded = await seededGlobalService();
+    const ofacDoc = parseXml<Record<string, unknown>>(ofacFixtureXml);
+    await seeded.service.ingestDesignations([
+      ...parseOfac(ofacDoc, 'ofac_sdn'),
+      // Add extra SDN peers so 34741 has 3 incoming edges + 1 synthetic former edge for paging tests.
+      {
+        id: 'ofac_sdn:46973',
+        source: 'ofac_sdn',
+        sourceEntryId: '46973',
+        entityType: 'vessel',
+        primaryName: 'NS BALTIC',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+      {
+        id: 'ofac_sdn:46974',
+        source: 'ofac_sdn',
+        sourceEntryId: '46974',
+        entityType: 'vessel',
+        primaryName: 'NS CORAL',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+      {
+        id: 'ofac_consolidated:19652',
+        source: 'ofac_consolidated',
+        sourceEntryId: '19652',
+        entityType: 'organization',
+        primaryName: 'GAZPROM SUBSIDIARY',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+      {
+        id: 'ofac_consolidated:17250',
+        source: 'ofac_consolidated',
+        sourceEntryId: '17250',
+        entityType: 'organization',
+        primaryName: 'PUBLIC JOINT STOCK COMPANY GAZPROM',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+      ...parseUk(parseXml(ukFixtureXml)),
+    ]);
+    await seeded.service.replaceDesignationRelationships('ofac_sdn', [
+      ...parseOfacRelationships(ofacDoc, 'ofac_sdn'),
+      {
+        source: 'ofac_sdn',
+        relationshipId: '18451',
+        fromEntryId: '46973',
+        toEntryId: '34741',
+        relationType: 'Property in the interest of',
+        former: false,
+      },
+      {
+        source: 'ofac_sdn',
+        relationshipId: '18452',
+        fromEntryId: '46974',
+        toEntryId: '34741',
+        relationType: 'Property in the interest of',
+        former: true,
+      },
+    ]);
+    await seeded.service.replaceDesignationRelationships('ofac_consolidated', [
+      {
+        source: 'ofac_consolidated',
+        relationshipId: '18450',
+        fromEntryId: '19652',
+        toEntryId: '17250',
+        relationType: 'Owned or Controlled By',
+        former: false,
+      },
+    ]);
+  });
+
+  afterEach(async () => {
+    await seeded.cleanup();
+  });
+
+  it('returns bidirectional OFAC relationships with paging, enrichment, and former indicator on both surfaces', async () => {
+    const outgoing = await runToolContract(getDesignationTool, {
+      source: 'ofac_sdn',
+      entryId: '46972',
+    });
+    expect(outgoing.isError).toBeFalsy();
+    expect(outgoing.structuredContent).toMatchObject({
+      source: 'ofac_sdn',
+      sourceEntryId: '46972',
+      relationships: [
+        {
+          direction: 'from',
+          type: 'Property in the interest of',
+          entryId: '34741',
+          name: 'JOINT STOCK COMPANY SOVCOMFLOT',
+          former: false,
+        },
+      ],
+      relationshipsTotal: 1,
+      hasMore: false,
+    });
+    expect(outgoing.structuredContent).not.toHaveProperty('nextOffset');
+    const outText = contentOf(outgoing);
+    expect(outText).toContain('## Relationships');
+    expect(outText).toContain(
+      '- from: **Property in the interest of** — JOINT STOCK COMPANY SOVCOMFLOT (entry 34741)',
+    );
+
+    // Paging incoming edges on 34741: 3 total (2 current, 1 former).
+    const page1 = await runToolContract(getDesignationTool, {
+      source: 'ofac_sdn',
+      entryId: '34741',
+      relationshipsLimit: 2,
+      relationshipsOffset: 0,
+    });
+    expect(page1.structuredContent).toMatchObject({
+      relationships: [
+        { direction: 'to', entryId: '46972', name: 'NS ANTARCTIC', former: false },
+        { direction: 'to', entryId: '46973', name: 'NS BALTIC', former: false },
+      ],
+      relationshipsTotal: 3,
+      hasMore: true,
+      nextOffset: 2,
+    });
+
+    const page2 = await runToolContract(getDesignationTool, {
+      source: 'ofac_sdn',
+      entryId: '34741',
+      relationshipsLimit: 2,
+      relationshipsOffset: 2,
+    });
+    expect(page2.structuredContent).toMatchObject({
+      relationships: [{ direction: 'to', entryId: '46974', name: 'NS CORAL', former: true }],
+      relationshipsTotal: 3,
+      hasMore: false,
+    });
+    expect(page2.structuredContent).not.toHaveProperty('nextOffset');
+    const page2Text = contentOf(page2);
+    expect(page2Text).toContain(
+      '- to: **Property in the interest of** — NS CORAL (entry 46974, former)',
+    );
+
+    // ofac_consolidated works independently with an overlapping relationship ID.
+    const cons = await runToolContract(getDesignationTool, {
+      source: 'ofac_consolidated',
+      entryId: '17250',
+    });
+    expect(cons.structuredContent).toMatchObject({
+      relationships: [
+        {
+          direction: 'to',
+          type: 'Owned or Controlled By',
+          entryId: '19652',
+          name: 'GAZPROM SUBSIDIARY',
+          former: false,
+        },
+      ],
+      relationshipsTotal: 1,
+      hasMore: false,
+    });
+  });
+
+  it('handles OFAC empty relationships, clamped relationshipsLimit, past-the-end offset, and invalid paging args', async () => {
+    // OFAC entry with zero relationships
+    const empty = await runToolContract(getDesignationTool, {
+      source: 'ofac_sdn',
+      entryId: 'FX-1001',
+    });
+    expect(empty.structuredContent).toMatchObject({
+      relationships: [],
+      relationshipsTotal: 0,
+      hasMore: false,
+    });
+    expect(empty.structuredContent).not.toHaveProperty('nextOffset');
+    expect(empty.structuredContent).not.toHaveProperty('notice');
+    expect(contentOf(empty)).not.toContain('## Relationships');
+
+    // Clamped limit (>100) + past-the-end offset together
+    const clampedAndPastEnd = await runToolContract(getDesignationTool, {
+      source: 'ofac_sdn',
+      entryId: '34741',
+      relationshipsLimit: 150,
+      relationshipsOffset: 10,
+    });
+    expect(clampedAndPastEnd.structuredContent).toMatchObject({
+      relationships: [],
+      relationshipsTotal: 3,
+      hasMore: false,
+      notice: expect.stringMatching(
+        /Requested limit 150 clamped to 100.*Offset 10 is past the end/,
+      ),
+    });
+    const trailerText = contentOf(clampedAndPastEnd);
+    expect(trailerText).toContain('Requested limit 150 clamped to 100');
+    expect(trailerText).toContain('Offset 10 is past the end');
+
+    // Invalid paging inputs rejected by schema
+    for (const bad of [
+      { relationshipsLimit: 0 },
+      { relationshipsLimit: -5 },
+      { relationshipsLimit: 1.5 },
+      { relationshipsOffset: -1 },
+      { relationshipsOffset: 2.5 },
+    ]) {
+      const res = await runToolContract(getDesignationTool, {
+        source: 'ofac_sdn',
+        entryId: '34741',
+        ...bad,
+      });
+      expect(res.isError, JSON.stringify(bad)).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+    }
+  });
+
+  it('rejects relationshipsLimit > 100 at schema validation when SANCTIONS_NORMALIZE_INPUTS=false', async () => {
+    vi.stubEnv('SANCTIONS_NORMALIZE_INPUTS', 'false');
+    vi.resetModules();
+    try {
+      const { getDesignationTool: strictTool } = await import(
+        '@/mcp-server/tools/definitions/get-designation.tool.js'
+      );
+      expect(
+        strictTool.input.safeParse({
+          source: 'ofac_sdn',
+          entryId: '34741',
+          relationshipsLimit: 101,
+        }).success,
+      ).toBe(false);
+      expect(
+        strictTool.input.safeParse({
+          source: 'uk',
+          entryId: 'RUS1097',
+          relationshipsLimit: 101,
+        }).success,
+      ).toBe(false);
+      expect(
+        strictTool.input.safeParse({
+          source: 'ofac_sdn',
+          entryId: '34741',
+          relationshipsLimit: 100,
+        }).success,
+      ).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
+  it('omits relationships and relationship enrichment on non-OFAC sources, and exposes UK details on uk only', async () => {
+    const rus1097 = await runToolContract(getDesignationTool, {
+      source: 'uk',
+      entryId: 'RUS1097',
+      relationshipsLimit: 150,
+    });
+    expect(rus1097.isError).toBeFalsy();
+    expect(rus1097.structuredContent).toMatchObject({
+      source: 'uk',
+      sourceEntryId: 'RUS1097',
+      designationDate: '2022-03-24',
+      lastUpdated: '2025-04-09',
+      subsidiaries: [
+        'OOO SCF Arctic; SCF Management Services (Cyprus) Ltd; PAO Novoship; SCF management Services (St. Petersburg) Ltd; Sovcomflot (UK) Ltd; SCF Management Services (St. Petersburg) Ltd  subdivision in Yuzhno-Sakhalinsk;',
+        'Sovcomflot (Cyprus) Ltd; SCF Management Services (Novorossiysk) Ltd; SCF GEO',
+      ],
+      statementOfReasons: expect.stringContaining('SOVCOMFLOT is or has been involved'),
+    });
+    for (const omitted of [
+      'parentCompanies',
+      'relationships',
+      'relationshipsTotal',
+      'hasMore',
+      'nextOffset',
+      'notice',
+    ]) {
+      expect(rus1097.structuredContent, omitted).not.toHaveProperty(omitted);
+    }
+    const rusText = contentOf(rus1097);
+    expect(rusText).toContain('**Last updated:** 2025-04-09');
+    expect(rusText).toContain('## Subsidiaries');
+    expect(rusText).toContain('## Statement of reasons');
+    expect(rusText).not.toContain('## Parent companies');
+    expect(rusText).not.toContain('## Relationships');
+
+    const caf0020 = await runToolContract(getDesignationTool, {
+      source: 'uk',
+      entryId: 'CAF0020',
+    });
+    expect(caf0020.structuredContent).toMatchObject({
+      lastUpdated: '2025-04-09',
+      parentCompanies: ['M-Finans'],
+      subsidiaries: ['Sewa Security Services'],
+      statementOfReasons: expect.stringContaining('Lobaye Invest Sarlu (LOBAYE)'),
+    });
+    const cafText = contentOf(caf0020);
+    expect(cafText).toContain('## Parent companies');
+    expect(cafText).toContain('- M-Finans');
+    expect(cafText).toContain('## Subsidiaries');
+    expect(cafText).toContain('- Sewa Security Services');
+
+    const irq0097 = await runToolContract(getDesignationTool, { source: 'uk', entryId: 'IRQ0097' });
+    expect(irq0097.structuredContent).toMatchObject({ lastUpdated: '2021-12-18' });
+    expect(irq0097.structuredContent).not.toHaveProperty('statementOfReasons');
+    expect(irq0097.structuredContent).not.toHaveProperty('subsidiaries');
+    expect(irq0097.structuredContent).not.toHaveProperty('parentCompanies');
+
+    const rus1708 = await runToolContract(getDesignationTool, { source: 'uk', entryId: 'RUS1708' });
+    expect(rus1708.structuredContent).not.toHaveProperty('parentCompanies');
+
+    // Non-UK lists omit all four UK fields; EU and UN omit relationships too.
+    for (const [source, entryId] of [
+      ['eu', 'FX-3003'],
+      ['un', 'FX-6006'],
+    ] as const) {
+      const res = await runToolContract(getDesignationTool, { source, entryId });
+      for (const field of [
+        'lastUpdated',
+        'statementOfReasons',
+        'subsidiaries',
+        'parentCompanies',
+        'relationships',
+        'relationshipsTotal',
+        'hasMore',
+        'nextOffset',
+      ]) {
+        expect(res.structuredContent, `${source}:${field}`).not.toHaveProperty(field);
+      }
+    }
+    const ofac = await runToolContract(getDesignationTool, {
+      source: 'ofac_sdn',
+      entryId: '46972',
+    });
+    for (const ukField of [
+      'lastUpdated',
+      'statementOfReasons',
+      'subsidiaries',
+      'parentCompanies',
+    ]) {
+      expect(ofac.structuredContent, `ofac:${ukField}`).not.toHaveProperty(ukField);
+    }
+  });
+});
+
+/** Join all text blocks from a `runToolContract` result for content[] assertions. */
+function contentOf(result: Awaited<ReturnType<typeof runToolContract>>): string {
+  return result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+}
 
 /** Render a tool's format() output to a single string for content[] assertions. */
 function renderFormat<T>(

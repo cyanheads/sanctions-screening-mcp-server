@@ -5,7 +5,7 @@
  * `name` index, the per-name `lei_name` index, and the `lei_relationship` table
  * in lockstep, and the matching
  * engine (exact → strict-token → scored Jaro-Winkler / phonetic fuzzy) and the
- * exact identifier lookup. All seven tools compose against this service; the
+ * exact identifier lookup. All eight tools compose against this service; the
  * agent never sees the source boundary.
  *
  * The matching engine surfaces only real signal: exact/strong hits are
@@ -30,8 +30,10 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
 import { poolCandidates } from '@/services/screening/candidate-pool.js';
+import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import {
   type IdentifierCategory,
+  type IdentifierType,
   identifierCategory,
   identifierKey,
   identifierProbes,
@@ -45,6 +47,8 @@ import {
 } from '@/services/screening/sanctions-ingest.js';
 import {
   createLeiNameNormalizedIndex,
+  DESIGNATION_RELATIONSHIP_TABLE,
+  DESIGNATION_TABLE,
   designationStoreSpec,
   dropNameIndex,
   ensureDesignationAuxSchema,
@@ -94,6 +98,7 @@ import {
 } from '@/services/screening/text-matching.js';
 import type {
   DesignationPayload,
+  DesignationRelationship,
   EntityType,
   GleifCheckpoint,
   IdentifierRecord,
@@ -101,9 +106,11 @@ import type {
   LeiEntityRecord,
   LeiMatch,
   LeiRelationshipChange,
+  ListedDesignation,
   MatchMode,
   NameRecord,
   NormalizedDesignation,
+  NormalizedDesignationRelationship,
   NormalizedLeiEntity,
   NormalizedLeiRelationship,
   NormalizedReportingException,
@@ -112,7 +119,12 @@ import type {
   ScreeningHit,
   SourceCode,
 } from '@/services/screening/types.js';
-import { LEGAL_NAME_TYPE, SOURCE_CODES, UNKNOWN_NAME_TYPE } from '@/services/screening/types.js';
+import {
+  isOfacSource,
+  LEGAL_NAME_TYPE,
+  SOURCE_CODES,
+  UNKNOWN_NAME_TYPE,
+} from '@/services/screening/types.js';
 
 /** A loaded source's provenance + freshness, surfaced by `sanctions_list_sources`. */
 export interface SourceStatus {
@@ -351,6 +363,25 @@ export interface IdentifierHit {
   sources: SourceCode[];
 }
 
+/** Options for {@link ScreeningService.listDesignations}. */
+export interface ListDesignationsOptions {
+  /** Require at least one published identifier in this category. */
+  identifierType?: IdentifierType;
+  limit: number;
+  /** Zero-based index of the first designation to return; defaults to 0. */
+  offset?: number;
+  /** Trimmed, case-insensitive exact match on one per-source program element. */
+  program?: string;
+  sources: SourceCode[];
+}
+
+/** Result of a paged designation listing. */
+export interface ListDesignationsResult {
+  designations: ListedDesignation[];
+  /** Total matching designations across all pages (OFAC copies collapsed). */
+  totalAvailable: number;
+}
+
 /** Internal row shape from the `name` join used during matching. */
 interface NameJoinRow {
   designation_date: string | null;
@@ -526,6 +557,8 @@ export class ScreeningService {
       sync: createSanctionsSync({
         applyDeferredFields: (source, fields, kept) =>
           this.applyDeferredFields(source, fields, kept),
+        replaceRelationships: (source, relationships) =>
+          this.replaceDesignationRelationships(source, relationships),
         storedDeferredFields: (ids) => this.storedDeferredFields(ids),
         staleDesignationIds: (source, kept) => this.staleDesignationIds(source, kept),
         // The run's last write before its final state: indexes and per-list outcomes, in one transaction.
@@ -1617,22 +1650,22 @@ export class ScreeningService {
     // when identical or for a one-letter word, and a sound match only at
     // SOUND_MIN_SIMILARITY or above. A romanized token's word is the native word
     // it romanizes (`nativeWords`), so `Мэр Мер`, romanized `mer mer`, needs two.
-    // Admission and the surfaced coverage keep the per-word `scoreTokenPairs`.
+    // `scoreTokenPairs` applies the same one-to-one matching, stoplist rule
+    // (without the one-letter carve-out), and sound floor to admission and the
+    // surfaced coverage; `requiredCoverage` caps at distinct distinctive words so
+    // repeated-word queries still admit records holding each word once.
     const soundKey = soundKeys();
     const distinctWords = new Set(distinctive).size;
     const queries = queryForms.map((normalized) => {
       const tokens = tokenize(normalized);
-      const formDistinctive = splitOnStoplist(tokens).distinctive;
       const scoring = scoringQuery(tokens, nativeWords(args.queryTokens, tokens));
+      // A comparison form needs as many words as the query: a romanization that
+      // drops one (`ъ` alone) never completes on fewer.
+      const completionWords = Math.max(queryWords(scoring).length, distinctWords);
       return {
         normalized,
-        // A comparison form needs as many words as the query: a romanization that
-        // drops one (`ъ` alone) never completes on fewer.
-        completionWords: Math.max(queryWords(scoring).length, distinctWords),
-        required: requiredCoverage(
-          args.queryTokens.length,
-          Math.max(formDistinctive.length, distinctive.length),
-        ),
+        completionWords,
+        required: requiredCoverage(args.queryTokens.length, completionWords),
         scoring,
       };
     });
@@ -1998,6 +2031,100 @@ export class ScreeningService {
     return { kind: 'not_found' };
   }
 
+  /**
+   * Atomically replace all stored OFAC `<ProfileRelationship>` edges for one
+   * source. Called on successful OFAC harvest; a failed harvest never invokes
+   * this, preserving previously stored relationships for that source.
+   */
+  async replaceDesignationRelationships(
+    source: SourceCode,
+    relationships: readonly NormalizedDesignationRelationship[],
+  ): Promise<void> {
+    const handle = await this.designationHandle();
+    handle.transaction(() => {
+      handle.prepare(`DELETE FROM ${DESIGNATION_RELATIONSHIP_TABLE} WHERE source = ?`).run(source);
+      if (relationships.length === 0) return;
+      const insert = handle.prepare(
+        `INSERT INTO ${DESIGNATION_RELATIONSHIP_TABLE}
+           (source, relationship_id, from_entry_id, to_entry_id, relation_type, former)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(source, relationship_id) DO UPDATE SET
+           from_entry_id = excluded.from_entry_id,
+           to_entry_id = excluded.to_entry_id,
+           relation_type = excluded.relation_type,
+           former = excluded.former`,
+      );
+      for (const r of relationships) {
+        insert.run(
+          source,
+          r.relationshipId,
+          r.fromEntryId,
+          r.toEntryId,
+          r.relationType,
+          r.former ? 1 : 0,
+        );
+      }
+    });
+  }
+
+  /**
+   * Bidirectional OFAC relationships for one designation, joined to
+   * `designation` so `name` is the related designation's `primary_name` (edges
+   * whose peer designation is absent are dropped by the inner join).
+   *
+   * Ordered deterministically by `direction` (`from` before `to`), `former`
+   * (`false` before `true`), `relation_type` ascending, numeric-aware `entryId`,
+   * and `relationship_id`. Omit `limit` to return the full list unpaged.
+   */
+  async getDesignationRelationships(
+    source: SourceCode,
+    entryId: string,
+    opts?: { limit?: number; offset?: number },
+  ): Promise<{ relationships: DesignationRelationship[]; total: number }> {
+    const handle = await this.designationHandle();
+    const rows = handle
+      .prepare<DesignationRelationshipJoinRow>(
+        `SELECT
+           'from' AS direction,
+           r.relation_type AS type,
+           r.to_entry_id AS entry_id,
+           d.primary_name AS name,
+           r.former AS former,
+           r.relationship_id AS relationship_id
+         FROM ${DESIGNATION_RELATIONSHIP_TABLE} r
+         JOIN ${DESIGNATION_TABLE} d
+           ON d.source = r.source AND d.source_entry_id = r.to_entry_id
+         WHERE r.source = ? AND r.from_entry_id = ?
+         UNION ALL
+         SELECT
+           'to' AS direction,
+           r.relation_type AS type,
+           r.from_entry_id AS entry_id,
+           d.primary_name AS name,
+           r.former AS former,
+           r.relationship_id AS relationship_id
+         FROM ${DESIGNATION_RELATIONSHIP_TABLE} r
+         JOIN ${DESIGNATION_TABLE} d
+           ON d.source = r.source AND d.source_entry_id = r.from_entry_id
+         WHERE r.source = ? AND r.to_entry_id = ?`,
+      )
+      .all(source, entryId, source, entryId);
+    rows.sort(compareDesignationRelationshipRows);
+    const offset = opts?.offset ?? 0;
+    const sliced =
+      opts?.limit !== undefined ? rows.slice(offset, offset + opts.limit) : rows.slice(offset);
+    return {
+      total: rows.length,
+      relationships: sliced.map((row) => ({
+        direction: row.direction,
+        type: row.type,
+        entryId: row.entry_id,
+        name: row.name,
+        former: row.former !== 0,
+      })),
+    };
+  }
+
   // ─── Identifier lookup ─────────────────────────────────────────────────────
 
   /**
@@ -2053,6 +2180,144 @@ export class ScreeningService {
       groupOfacCopies([...byDesignation.values()].sort(compareDesignationIdentity)),
       selected,
     );
+  }
+
+  // ─── Designation listing ───────────────────────────────────────────────────
+
+  /**
+   * List designations by optional `sources`, `program` (trimmed, case-insensitive
+   * exact match on one per-source program element: `", "` on OFAC, `"; "` on CSL,
+   * whole value on EU/UK/UN), and `identifierType` (requiring ≥1 published
+   * identifier in that category). Uses a two-phase thin-row scan + page hydration
+   * so full-corpus unfiltered listing stays fast, collapses shared OFAC SDN and
+   * Consolidated copies via {@link groupOfacCopies} + {@link completeOfacSources},
+   * and orders deterministically by {@link compareDesignationIdentity}.
+   */
+  async listDesignations(opts: ListDesignationsOptions): Promise<ListDesignationsResult> {
+    const targetProgram = opts.program?.trim().toLowerCase();
+    if (targetProgram === '') {
+      return { designations: [], totalAvailable: 0 };
+    }
+
+    const handle = await this.designationHandle();
+    const selected = selectedSources(opts.sources);
+    const sourceFilter = this.sourceFilterClause(selected);
+
+    interface ThinListedRow {
+      matchingIdentifierCount?: number;
+      source: SourceCode;
+      sourceEntryId: string;
+      sources: SourceCode[];
+    }
+
+    let rows: Array<{
+      matching_count?: number;
+      program?: string | null;
+      source: string;
+      source_entry_id: string;
+    }>;
+    if (opts.identifierType !== undefined) {
+      rows = handle
+        .prepare<{
+          matching_count: number;
+          program: string | null;
+          source: string;
+          source_entry_id: string;
+        }>(
+          `SELECT d.source, d.source_entry_id, d.program, COUNT(*) AS matching_count
+           FROM ${IDENTIFIER_TABLE} i
+           JOIN ${DESIGNATION_TABLE} d ON d.id = i.designation_id
+           WHERE i.category = ?${sourceFilter}${targetProgram !== undefined ? ' AND d.program IS NOT NULL' : ''}
+           GROUP BY i.designation_id`,
+        )
+        .all(opts.identifierType);
+    } else if (targetProgram !== undefined) {
+      rows = handle
+        .prepare<{ program: string | null; source: string; source_entry_id: string }>(
+          `SELECT d.source, d.source_entry_id, d.program
+           FROM ${DESIGNATION_TABLE} d
+           WHERE d.program IS NOT NULL${sourceFilter}`,
+        )
+        .all();
+    } else {
+      const whereClause = sourceFilter ? ` WHERE ${sourceFilter.slice(' AND '.length)}` : '';
+      rows = handle
+        .prepare<{ source: string; source_entry_id: string }>(
+          `SELECT d.source, d.source_entry_id
+           FROM ${DESIGNATION_TABLE} d${whereClause}`,
+        )
+        .all();
+    }
+
+    const candidates: ThinListedRow[] = [];
+    for (const row of rows) {
+      const source = row.source as SourceCode;
+      if (
+        targetProgram !== undefined &&
+        !programMatches(source, row.program ?? null, targetProgram)
+      ) {
+        continue;
+      }
+      candidates.push({
+        source,
+        sourceEntryId: row.source_entry_id,
+        sources: [source],
+        ...(row.matching_count !== undefined
+          ? { matchingIdentifierCount: row.matching_count }
+          : {}),
+      });
+    }
+
+    candidates.sort(compareDesignationIdentity);
+    const grouped = groupOfacCopies(candidates);
+    const totalAvailable = grouped.length;
+    const offset = opts.offset ?? 0;
+    const page = grouped.slice(offset, offset + opts.limit);
+    if (page.length === 0) {
+      return { designations: [], totalAvailable };
+    }
+
+    const completed = completeOfacSources(handle, page, selected);
+    const hydrated = handle
+      .prepare<{
+        designation_date: string | null;
+        entity_type: string;
+        id: string;
+        primary_name: string;
+        program: string | null;
+        reference_number: string | null;
+        source: string;
+        source_entry_id: string;
+        un_reference_number: string | null;
+      }>(
+        `SELECT id, source, source_entry_id, entity_type, primary_name,
+                reference_number, un_reference_number, program, designation_date
+         FROM ${DESIGNATION_TABLE}
+         WHERE id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(completed.map((entry) => `${entry.source}:${entry.sourceEntryId}`)));
+
+    const byId = new Map(hydrated.map((row) => [row.id, row]));
+    const designations: ListedDesignation[] = [];
+    for (const entry of completed) {
+      const row = byId.get(`${entry.source}:${entry.sourceEntryId}`);
+      if (!row) continue;
+      designations.push({
+        source: row.source as SourceCode,
+        sourceEntryId: row.source_entry_id,
+        sources: entry.sources,
+        entityType: row.entity_type as EntityType,
+        primaryName: row.primary_name,
+        ...(row.reference_number ? { referenceNumber: row.reference_number } : {}),
+        ...(row.un_reference_number ? { unReferenceNumber: row.un_reference_number } : {}),
+        ...(row.program ? { program: row.program } : {}),
+        ...(row.designation_date ? { designationDate: row.designation_date } : {}),
+        ...(entry.matchingIdentifierCount !== undefined
+          ? { matchingIdentifierCount: entry.matchingIdentifierCount }
+          : {}),
+      });
+    }
+    return { designations, totalAvailable };
   }
 
   // ─── LEI resolution ──────────────────────────────────────────────────────
@@ -2427,7 +2692,7 @@ export class ScreeningService {
    */
   private rankFuzzy(candidates: LeiCandidateName[][], args: LeiFuzzyArgs): LeiMatch[] {
     const { distinctive } = splitOnStoplist(args.queryTokens);
-    const required = requiredCoverage(args.queryTokens.length, distinctive.length);
+    const required = requiredCoverage(args.queryTokens.length, new Set(distinctive).size);
     const query = scoringQuery(args.queryTokens);
     const scored: LeiMatch[] = [];
     for (const names of candidates) {
@@ -2695,11 +2960,12 @@ function signatureKey(signature: string): string {
 /**
  * How many distinctive tokens (off `FUZZY_STOPLIST`) a candidate must cover to
  * pass the token arm of the fuzzy gate: half the query's tokens, rounded up — so
- * a stoplisted token never lowers the bar — or every distinctive token when fewer
- * remain. A query with no stoplisted token keeps the plain half-coverage gate.
+ * a stoplisted token never lowers the bar — capped at distinct distinctive words
+ * so repeated-word queries still admit records holding each word once. A query
+ * with no stoplisted or repeated distinctive token keeps the plain half-coverage gate.
  */
-function requiredCoverage(queryTokenCount: number, distinctiveCount: number): number {
-  return Math.min(Math.ceil(queryTokenCount / 2), distinctiveCount);
+function requiredCoverage(queryTokenCount: number, distinctDistinctiveCount: number): number {
+  return Math.min(Math.ceil(queryTokenCount / 2), distinctDistinctiveCount);
 }
 
 /**
@@ -3298,6 +3564,38 @@ function compareFuzzyRank(
 /** Compares digit runs by value, so `2677` sorts before `26079`. */
 const ENTRY_ID_COLLATOR = new Intl.Collator('en', { numeric: true });
 
+/** Numeric-aware ID order with a code-unit tie-break so zero-padded variants (`RUS0251`, `RUS251`) stay totally ordered. */
+function compareNumericId(a: string, b: string): number {
+  return ENTRY_ID_COLLATOR.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+interface DesignationRelationshipJoinRow {
+  direction: 'from' | 'to';
+  entry_id: string;
+  former: number;
+  name: string;
+  relationship_id: string;
+  type: string;
+}
+
+/**
+ * Deterministic order for bidirectional designation relationships:
+ * `direction` (`from` before `to`), `former` (`false` before `true`),
+ * `relation_type` ascending, numeric-aware `entryId`, and `relationship_id`.
+ */
+function compareDesignationRelationshipRows(
+  a: DesignationRelationshipJoinRow,
+  b: DesignationRelationshipJoinRow,
+): number {
+  return (
+    (a.direction === b.direction ? 0 : a.direction === 'from' ? -1 : 1) ||
+    a.former - b.former ||
+    (a.type < b.type ? -1 : a.type > b.type ? 1 : 0) ||
+    compareNumericId(a.entry_id, b.entry_id) ||
+    compareNumericId(a.relationship_id, b.relationship_id)
+  );
+}
+
 /**
  * The identity order every designation sort ends on: source in
  * {@link SOURCE_CODES} order, then entry ID by numeric collation, then entry ID
@@ -3311,13 +3609,32 @@ export function compareDesignationIdentity(
 ): number {
   return (
     SOURCE_CODES.indexOf(a.source) - SOURCE_CODES.indexOf(b.source) ||
-    ENTRY_ID_COLLATOR.compare(a.sourceEntryId, b.sourceEntryId) ||
-    (a.sourceEntryId < b.sourceEntryId ? -1 : a.sourceEntryId > b.sourceEntryId ? 1 : 0)
+    compareNumericId(a.sourceEntryId, b.sourceEntryId)
   );
 }
 
-/** The two OFAC files, which publish a party on the SDN List and a non-SDN list under one entry ID. */
-const OFAC_SOURCES: ReadonlySet<SourceCode> = new Set(['ofac_sdn', 'ofac_consolidated']);
+/** The six BIS/State CSL lists, whose multi-program strings join on `"; "`. */
+const CSL_SOURCE_SET: ReadonlySet<SourceCode> = new Set(CSL_SOURCE_CODES);
+
+/**
+ * Exact case-insensitive match of one program element split per source's join
+ * delimiter (`", "` on OFAC, `"; "` on CSL, whole trimmed value on EU/UK/UN).
+ * Never matches prefixes or substrings.
+ */
+function programMatches(
+  source: SourceCode,
+  rawProgram: string | null,
+  normalizedTarget: string,
+): boolean {
+  if (!rawProgram) return false;
+  if (isOfacSource(source)) {
+    return rawProgram.split(', ').some((part) => part.trim().toLowerCase() === normalizedTarget);
+  }
+  if (CSL_SOURCE_SET.has(source)) {
+    return rawProgram.split('; ').some((part) => part.trim().toLowerCase() === normalizedTarget);
+  }
+  return rawProgram.trim().toLowerCase() === normalizedTarget;
+}
 
 /**
  * Fold a ranked hit list's records of one OFAC entry into one hit. OFAC
@@ -3344,9 +3661,10 @@ export function groupOfacCopies<
   const groups = new Map<string, { at: number; kept: T }>();
   const grouped: T[] = [];
   for (const hit of ranked) {
-    const group = OFAC_SOURCES.has(hit.source) ? groups.get(hit.sourceEntryId) : undefined;
+    const ofac = isOfacSource(hit.source);
+    const group = ofac ? groups.get(hit.sourceEntryId) : undefined;
     if (!group) {
-      if (OFAC_SOURCES.has(hit.source)) {
+      if (ofac) {
         groups.set(hit.sourceEntryId, { at: grouped.length, kept: hit });
       }
       grouped.push(hit);

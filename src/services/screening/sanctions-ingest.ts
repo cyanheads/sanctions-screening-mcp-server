@@ -59,6 +59,7 @@ import type {
   IdentifierRecord,
   NameRecord,
   NormalizedDesignation,
+  NormalizedDesignationRelationship,
   SourceCode,
 } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
@@ -114,6 +115,12 @@ export interface SanctionsIngester {
   defersFields(): boolean;
   /** Stream the full list, one normalized designation at a time. */
   harvest(signal: AbortSignal): AsyncGenerator<NormalizedDesignation>;
+  /**
+   * Normalized `<ProfileRelationship>` edges collected during the last
+   * {@link harvest}. Present only on OFAC ingesters (`ofac_sdn`,
+   * `ofac_consolidated`); only meaningful once {@link harvest} completes.
+   */
+  relationships?(): readonly NormalizedDesignationRelationship[];
   /** What the last {@link harvest} accepted and dropped. */
   report(): SourceHarvestReport;
   source: SourceCode;
@@ -368,11 +375,18 @@ export interface HarvestState {
    */
   publishedAt?: string;
   rejections: IngestRejections;
+  /** OFAC `<ProfileRelationship>` edges collected during the harvest. */
+  relationships: NormalizedDesignationRelationship[];
 }
 
 /** Fresh, zeroed harvest accounting. */
 export function createHarvestState(): HarvestState {
-  return { deferredFields: new Map(), defersFields: false, rejections: createRejections() };
+  return {
+    deferredFields: new Map(),
+    defersFields: false,
+    rejections: createRejections(),
+    relationships: [],
+  };
 }
 
 /**
@@ -408,6 +422,8 @@ interface StreamingSourceSpec {
     textChunks: AsyncIterable<string>,
     state: HarvestState,
   ): AsyncGenerator<NormalizedDesignation>;
+  /** Expose collected `<ProfileRelationship>` edges on the returned ingester (OFAC only). */
+  tracksRelationships?: boolean;
   url(): string;
 }
 
@@ -427,6 +443,7 @@ function buildStreamingIngester(spec: StreamingSourceSpec): SanctionsIngester {
     url: spec.url,
     deferredFields: () => state.deferredFields,
     defersFields: () => state.defersFields,
+    ...(spec.tracksRelationships ? { relationships: () => state.relationships } : {}),
     report: () => ({
       source: spec.source,
       accepted,
@@ -469,6 +486,7 @@ const OFAC_RECORD_TAGS = [
   'Location',
   'IDRegDocument',
   'DistinctParty',
+  'ProfileRelationship',
   'SanctionsEntry',
   'sdnEntry',
 ] as const;
@@ -518,6 +536,11 @@ export async function* streamOfacFromText(
       case 'IDRegDocument':
         foldOfacIdRegDocument(body, refs, xrefs);
         continue;
+      case 'ProfileRelationship': {
+        const relationship = parseOfacRelationship(body, source, refs);
+        if (relationship) state.relationships.push(relationship);
+        continue;
+      }
       case 'SanctionsEntry':
         foldOfacSanctionsEntry(body, source, refs, entries);
         continue;
@@ -562,7 +585,46 @@ function buildOfacIngester(
     source,
     url: urlGetter,
     stream: (textChunks, state) => streamOfacFromText(textChunks, source, state),
+    tracksRelationships: true,
   });
+}
+
+/**
+ * Extract all `<ProfileRelationship>` edges from a whole OFAC advanced
+ * document. Buffered counterpart of the streaming `ProfileRelationship` branch
+ * in {@link streamOfacFromText}; returns `[]` for standard-schema documents.
+ */
+export function parseOfacRelationships(
+  doc: Record<string, unknown>,
+  source: SourceCode,
+): NormalizedDesignationRelationship[] {
+  if (doc.sdnList ?? doc.SDNList) return [];
+  const sanctions = (doc.Sanctions ?? doc.sanctions) as Record<string, unknown> | undefined;
+  if (!sanctions) return [];
+  const refs = buildOfacReferenceSets(
+    (sanctions.ReferenceValueSets ?? {}) as Record<string, unknown>,
+  );
+  return elementsAt(sanctions, 'ProfileRelationships', 'ProfileRelationship')
+    .map((raw) => parseOfacRelationship(raw as Record<string, unknown>, source, refs))
+    .filter((rel): rel is NormalizedDesignationRelationship => rel !== null);
+}
+
+/**
+ * Normalize one OFAC advanced `<ProfileRelationship>` element. Returns `null`
+ * when any required attribute or `RelationTypeID` lookup is missing.
+ */
+function parseOfacRelationship(
+  raw: Record<string, unknown>,
+  source: SourceCode,
+  refs: OfacReferenceSets,
+): NormalizedDesignationRelationship | null {
+  const relationshipId = asText(raw['@_ID']);
+  const fromEntryId = asText(raw['@_From-ProfileID']);
+  const toEntryId = asText(raw['@_To-ProfileID']);
+  const relationType = refs.relationType.get(asText(raw['@_RelationTypeID']) ?? '');
+  if (!relationshipId || !fromEntryId || !toEntryId || !relationType) return null;
+  const former = asText(raw['@_Former'])?.toLowerCase() === 'true';
+  return { source, relationshipId, fromEntryId, toEntryId, relationType, former };
 }
 
 /**
@@ -641,6 +703,8 @@ interface OfacReferenceSets {
   list: Map<string, string>;
   /** LocPartType ID → label (1451 = ADDRESS1, 1454 = CITY, 1 = Unknown, …). */
   locPartType: Map<string, string>;
+  /** RelationType ID → label (15003 = Owned or Controlled By, 92122 = Property in the interest of, …). */
+  relationType: Map<string, string>;
   /** PartySubType ID → label (Vessel / Aircraft / Unknown). */
   subTypeLabel: Map<string, string>;
   /** PartySubType ID → its PartyType ID (1 = Individual, 2 = Entity, 4 = Transport). */
@@ -658,6 +722,7 @@ function emptyOfacReferenceSets(): OfacReferenceSets {
     legalBasis: new Map(),
     list: new Map(),
     locPartType: new Map(),
+    relationType: new Map(),
     subTypeToPartyType: new Map(),
     subTypeLabel: new Map(),
   };
@@ -795,6 +860,7 @@ function buildOfacReferenceSets(sets: Record<string, unknown>): OfacReferenceSet
     legalBasis,
     list: ofacLabels(sets, 'ListValues', 'List'),
     locPartType: ofacLabels(sets, 'LocPartTypeValues', 'LocPartType'),
+    relationType: ofacLabels(sets, 'RelationTypeValues', 'RelationType'),
     subTypeToPartyType,
     subTypeLabel,
   };
@@ -1889,6 +1955,11 @@ function parseUkDesignation(
   const individuals = elementsAt(d, 'IndividualDetails', 'Individual');
   // `LastUpdated` is when the record last changed, not when it was designated.
   const designated = asText(d.DateDesignated);
+  const lastUpdated = componentText(d.LastUpdated);
+  const subsidiaries = dedupe(textsAt(d, 'EntityDetails', 'Entity', 'Subsidiaries', 'Subsidiary'));
+  const parentCompanies = dedupe(
+    textsAt(d, 'EntityDetails', 'Entity', 'ParentCompanies', 'ParentCompany'),
+  );
 
   return {
     id: `uk:${id}`,
@@ -1971,6 +2042,10 @@ function parseUkDesignation(
         ...ukListFeatures(d, 'SanctionsImposed'),
         ...ukShipFeatures(d),
       ]),
+      ...opt('lastUpdated', lastUpdated && ukDate(lastUpdated)),
+      ...opt('statementOfReasons', componentText(d.UKStatementofReasons)),
+      ...(subsidiaries.length > 0 ? { subsidiaries } : {}),
+      ...(parentCompanies.length > 0 ? { parentCompanies } : {}),
       ...opt('remarks', asText(d.OtherInformation)),
     },
   };
@@ -2284,6 +2359,16 @@ export interface SanctionsSyncOptions {
   /** Designations (or removed ids) per yielded page. Defaults to {@link SYNC_PAGE_SIZE}. */
   pageSize?: number;
   /**
+   * Atomically replace all stored relationships for `source` once its harvest
+   * completed normally. Only invoked for sources whose ingester tracks
+   * relationships (OFAC SDN and Consolidated); a failed harvest never calls it,
+   * preserving previously stored rows.
+   */
+  replaceRelationships?(
+    source: SourceCode,
+    relationships: readonly NormalizedDesignationRelationship[],
+  ): Promise<void>;
+  /**
    * The ids of a source's stored designations that are not in `kept` — the rows
    * its current document no longer publishes.
    */
@@ -2393,6 +2478,11 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
 
           if (ingester.defersFields()) {
             await options.applyDeferredFields(ingester.source, ingester.deferredFields(), kept);
+          }
+
+          const relationships = ingester.relationships?.();
+          if (relationships) {
+            await options.replaceRelationships?.(ingester.source, relationships);
           }
 
           const stale = await options.staleDesignationIds(ingester.source, kept);

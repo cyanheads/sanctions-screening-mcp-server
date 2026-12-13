@@ -27,7 +27,12 @@ import {
   type SourceSyncReport,
   toDesignationRow,
 } from '@/services/screening/sanctions-ingest.js';
-import { IDENTIFIER_TABLE, NAME_TABLE, SOURCE_HARVEST_TABLE } from '@/services/screening/schema.js';
+import {
+  DESIGNATION_RELATIONSHIP_TABLE,
+  IDENTIFIER_TABLE,
+  NAME_TABLE,
+  SOURCE_HARVEST_TABLE,
+} from '@/services/screening/schema.js';
 import {
   buildScreeningService,
   type SanctionsFreshness,
@@ -1953,5 +1958,283 @@ describe('the index rebuild a run ends with', () => {
     } finally {
       await reader.close();
     }
+  });
+});
+
+describe('OFAC ProfileRelationship sync and bidirectional queries (issue #106)', () => {
+  let harness: SeededService | undefined;
+
+  afterEach(async () => {
+    await harness?.cleanup();
+    harness = undefined;
+  });
+
+  const REL_REFS = `<ReferenceValueSets>
+    <AliasTypeValues><AliasType ID="1403">Name</AliasType></AliasTypeValues>
+    <ListValues><List ID="1550">SDN List</List><List ID="91512">Consolidated List</List></ListValues>
+    <PartySubTypeValues><PartySubType ID="3" PartyTypeID="2">Unknown</PartySubType></PartySubTypeValues>
+    <RelationTypeValues>
+      <RelationType ID="15003" Symmetrical="false">Owned or Controlled By</RelationType>
+      <RelationType ID="92122" Symmetrical="false">Property in the interest of</RelationType>
+      <RelationType ID="15001" Symmetrical="false">Providing support to</RelationType>
+    </RelationTypeValues>
+  </ReferenceValueSets>`;
+
+  function ofacWithRelationships(
+    listId: string,
+    parties: readonly [string, string][],
+    relationships: string,
+  ): string {
+    return `<?xml version="1.0" encoding="utf-8"?><Sanctions>
+      ${REL_REFS}
+      <DistinctParties>${parties.map(([id, name]) => ofacParty(id, name)).join('')}</DistinctParties>
+      <ProfileRelationships>${relationships}</ProfileRelationships>
+      <SanctionsEntries>${parties.map(([id]) => ofacEntry(id, 'PROG', '2024', listId)).join('')}</SanctionsEntries>
+    </Sanctions>`;
+  }
+
+  it('stores SDN and Consolidated relationships independently even when relationship IDs overlap', async () => {
+    const bodies = new Map(SOURCE_BODIES);
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacSdn,
+      ofacWithRelationships(
+        OFAC_LIST_IDS.SDN,
+        [
+          ['46972', 'NS ANTARCTIC'],
+          ['34741', 'JOINT STOCK COMPANY SOVCOMFLOT'],
+        ],
+        `<ProfileRelationship ID="79" From-ProfileID="46972" To-ProfileID="34741" RelationTypeID="92122" Former="false" />`,
+      ),
+    );
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacConsolidated,
+      ofacWithRelationships(
+        OFAC_LIST_IDS.CONS,
+        [
+          ['19652', 'GAZPROM SUBSIDIARY'],
+          ['17250', 'PUBLIC JOINT STOCK COMPANY GAZPROM'],
+        ],
+        `<ProfileRelationship ID="79" From-ProfileID="19652" To-ProfileID="17250" RelationTypeID="15003" Former="false" />`,
+      ),
+    );
+    stubSourceFetch(bodies);
+    harness = await freshService();
+    await harness.service.syncSanctions('init', new AbortController().signal);
+
+    const handle = await harness.service.designations.raw();
+    const count = handle
+      .prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM ${DESIGNATION_RELATIONSHIP_TABLE}`)
+      .get()?.n;
+    expect(count).toBe(2);
+
+    expect(await harness.service.getDesignationRelationships('ofac_sdn', '46972')).toEqual({
+      total: 1,
+      relationships: [
+        {
+          direction: 'from',
+          type: 'Property in the interest of',
+          entryId: '34741',
+          name: 'JOINT STOCK COMPANY SOVCOMFLOT',
+          former: false,
+        },
+      ],
+    });
+    expect(await harness.service.getDesignationRelationships('ofac_consolidated', '17250')).toEqual(
+      {
+        total: 1,
+        relationships: [
+          {
+            direction: 'to',
+            type: 'Owned or Controlled By',
+            entryId: '19652',
+            name: 'GAZPROM SUBSIDIARY',
+            former: false,
+          },
+        ],
+      },
+    );
+  });
+
+  it('replaces a source on successful refresh and preserves stored relationships on harvest failure', async () => {
+    const initialSdn = ofacWithRelationships(
+      OFAC_LIST_IDS.SDN,
+      [
+        ['10', 'Alpha Vessel'],
+        ['20', 'Beta Owner'],
+        ['30', 'Gamma Partner'],
+      ],
+      `<ProfileRelationship ID="100" From-ProfileID="10" To-ProfileID="20" RelationTypeID="92122" Former="false" />`,
+    );
+    const bodies = new Map(SOURCE_BODIES);
+    bodies.set(DEFAULT_SOURCE_URLS.ofacSdn, initialSdn);
+    stubSourceFetch(bodies);
+    harness = await freshService();
+    await harness.service.syncSanctions('init', new AbortController().signal);
+    expect((await harness.service.getDesignationRelationships('ofac_sdn', '10')).total).toBe(1);
+
+    // Truncated SDN harvest fails — stored SDN relationships must survive intact.
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacSdn,
+      initialSdn.slice(0, initialSdn.indexOf('<SanctionsEntries>')),
+    );
+    stubSourceFetch(bodies);
+    await expect(
+      harness.service.syncSanctions('refresh', new AbortController().signal),
+    ).rejects.toThrow(/ofac_sdn/);
+    expect(await harness.service.getDesignationRelationships('ofac_sdn', '10')).toEqual({
+      total: 1,
+      relationships: [
+        {
+          direction: 'from',
+          type: 'Property in the interest of',
+          entryId: '20',
+          name: 'Beta Owner',
+          former: false,
+        },
+      ],
+    });
+
+    // Successful refresh replaces old edge 100 with new edge 101.
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacSdn,
+      ofacWithRelationships(
+        OFAC_LIST_IDS.SDN,
+        [
+          ['10', 'Alpha Vessel'],
+          ['20', 'Beta Owner'],
+          ['30', 'Gamma Partner'],
+        ],
+        `<ProfileRelationship ID="101" From-ProfileID="10" To-ProfileID="30" RelationTypeID="15001" Former="true" />`,
+      ),
+    );
+    stubSourceFetch(bodies);
+    await harness.service.syncSanctions('refresh', new AbortController().signal);
+    expect(await harness.service.getDesignationRelationships('ofac_sdn', '10')).toEqual({
+      total: 1,
+      relationships: [
+        {
+          direction: 'from',
+          type: 'Providing support to',
+          entryId: '30',
+          name: 'Gamma Partner',
+          former: true,
+        },
+      ],
+    });
+
+    // Empty ProfileRelationships clears stored edges for that source.
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacSdn,
+      ofacWithRelationships(
+        OFAC_LIST_IDS.SDN,
+        [
+          ['10', 'Alpha Vessel'],
+          ['20', 'Beta Owner'],
+          ['30', 'Gamma Partner'],
+        ],
+        '',
+      ),
+    );
+    stubSourceFetch(bodies);
+    await harness.service.syncSanctions('refresh', new AbortController().signal);
+    expect(await harness.service.getDesignationRelationships('ofac_sdn', '10')).toEqual({
+      total: 0,
+      relationships: [],
+    });
+  });
+
+  it('orders bidirectional edges deterministically and drops edges whose peer designation is absent', async () => {
+    const bodies = new Map(SOURCE_BODIES);
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacSdn,
+      ofacWithRelationships(
+        OFAC_LIST_IDS.SDN,
+        [
+          ['50', 'Hub Corp'],
+          ['9', 'Nine Co'],
+          ['100', 'Hundred Co'],
+        ],
+        [
+          // Incoming former=false
+          `<ProfileRelationship ID="20" From-ProfileID="100" To-ProfileID="50" RelationTypeID="15003" Former="false" />`,
+          `<ProfileRelationship ID="10" From-ProfileID="9" To-ProfileID="50" RelationTypeID="15003" Former="false" />`,
+          // Outgoing former=true
+          `<ProfileRelationship ID="30" From-ProfileID="50" To-ProfileID="9" RelationTypeID="15003" Former="true" />`,
+          // Outgoing former=false, two types and numeric entryIds
+          `<ProfileRelationship ID="40" From-ProfileID="50" To-ProfileID="100" RelationTypeID="15003" Former="false" />`,
+          `<ProfileRelationship ID="41" From-ProfileID="50" To-ProfileID="9" RelationTypeID="92122" Former="false" />`,
+          `<ProfileRelationship ID="42" From-ProfileID="50" To-ProfileID="9" RelationTypeID="15003" Former="false" />`,
+          // Missing peer designation 99999 — dropped by inner join
+          `<ProfileRelationship ID="50" From-ProfileID="50" To-ProfileID="99999" RelationTypeID="15003" Former="false" />`,
+        ].join(''),
+      ),
+    );
+    stubSourceFetch(bodies);
+    harness = await freshService();
+    await harness.service.syncSanctions('init', new AbortController().signal);
+
+    const all = await harness.service.getDesignationRelationships('ofac_sdn', '50');
+    expect(all.total).toBe(6);
+    expect(all.relationships).toEqual([
+      {
+        direction: 'from',
+        type: 'Owned or Controlled By',
+        entryId: '9',
+        name: 'Nine Co',
+        former: false,
+      },
+      {
+        direction: 'from',
+        type: 'Owned or Controlled By',
+        entryId: '100',
+        name: 'Hundred Co',
+        former: false,
+      },
+      {
+        direction: 'from',
+        type: 'Property in the interest of',
+        entryId: '9',
+        name: 'Nine Co',
+        former: false,
+      },
+      {
+        direction: 'from',
+        type: 'Owned or Controlled By',
+        entryId: '9',
+        name: 'Nine Co',
+        former: true,
+      },
+      {
+        direction: 'to',
+        type: 'Owned or Controlled By',
+        entryId: '9',
+        name: 'Nine Co',
+        former: false,
+      },
+      {
+        direction: 'to',
+        type: 'Owned or Controlled By',
+        entryId: '100',
+        name: 'Hundred Co',
+        former: false,
+      },
+    ]);
+
+    const page1 = await harness.service.getDesignationRelationships('ofac_sdn', '50', {
+      limit: 2,
+      offset: 0,
+    });
+    const page2 = await harness.service.getDesignationRelationships('ofac_sdn', '50', {
+      limit: 2,
+      offset: 2,
+    });
+    const page3 = await harness.service.getDesignationRelationships('ofac_sdn', '50', {
+      limit: 2,
+      offset: 4,
+    });
+    expect(page1.total).toBe(6);
+    expect([...page1.relationships, ...page2.relationships, ...page3.relationships]).toEqual(
+      all.relationships,
+    );
   });
 });

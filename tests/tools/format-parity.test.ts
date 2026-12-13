@@ -18,6 +18,7 @@ import { describe, expect, it } from 'vitest';
 import { crossReferencePointer, SCREENING_CAVEAT } from '@/mcp-server/tools/definitions/_shared.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
+import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity.tool.js';
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
@@ -348,8 +349,73 @@ describe('sanctions_get_designation format()', () => {
       expect(text).not.toContain(heading);
     }
     expect(text).not.toContain('Nationalities:');
+    expect(text).not.toContain('Last updated:');
+    expect(text).not.toContain('## Parent companies');
+    expect(text).not.toContain('## Subsidiaries');
+    expect(text).not.toContain('## Relationships');
+    expect(text).not.toContain('## Statement of reasons');
     expect(text).not.toContain('Remarks:');
     expect(text).toMatch(/not a compliance determination/i);
+  });
+
+  it('renders UK detail sections and OFAC relationships in reconciled order without backticks around entryId', () => {
+    const text = render(getDesignationTool, {
+      ...base,
+      designationDate: '2022-03-24',
+      lastUpdated: '2025-04-09',
+      features: [{ type: 'DesignationSource', value: 'UK' }],
+      parentCompanies: ['<<STROYGAZMONTAZH>>'],
+      subsidiaries: ['Sewa Security Services; Subsidiary B'],
+      relationships: [
+        {
+          direction: 'from',
+          type: 'Property in the interest of',
+          entryId: '34741',
+          name: 'JOINT STOCK COMPANY SOVCOMFLOT',
+          former: false,
+        },
+        {
+          direction: 'to',
+          type: 'Owned or Controlled By',
+          entryId: '46972',
+          name: 'NS ANTARCTIC',
+          former: true,
+        },
+      ],
+      statementOfReasons: 'Line one [Date].\nLine two.',
+      remarks: 'Free text remarks.',
+    });
+
+    expect(text).toContain('**Designated:** 2022-03-24\n**Last updated:** 2025-04-09');
+    expect(text).toContain(
+      '- from: **Property in the interest of** — JOINT STOCK COMPANY SOVCOMFLOT (entry 34741)',
+    );
+    expect(text).toContain('- to: **Owned or Controlled By** — NS ANTARCTIC (entry 46972, former)');
+    expect(text).not.toContain('`34741`');
+    expect(text).not.toContain('`46972`');
+
+    const headings = readBlocks(text)
+      .filter((block) => block.kind === 'heading')
+      .map((block) => block.text);
+    expect(headings).toEqual([
+      'Ivan Testovich Volkov',
+      'Features',
+      'Parent companies',
+      'Subsidiaries',
+      'Relationships',
+      'Statement of reasons',
+    ]);
+    expect(text.indexOf('## Statement of reasons')).toBeLessThan(text.indexOf('**Remarks:**'));
+    expect(text.indexOf('**Remarks:**')).toBeLessThan(text.indexOf(`> ${SCREENING_CAVEAT}`));
+
+    const renderedText = readText(text);
+    expect(renderedText).toContain('<<STROYGAZMONTAZH>>');
+    expect(renderedText).toContain('Line one [Date].\nLine two.');
+  });
+
+  it('omits ## Relationships heading when relationships is an empty array', () => {
+    const text = render(getDesignationTool, { ...base, relationships: [] });
+    expect(text).not.toContain('## Relationships');
   });
 });
 
@@ -1774,6 +1840,71 @@ describe('sanctions_screen_identifier format()', () => {
   });
 });
 
+describe('sanctions_list_designations format()', () => {
+  it('renders every designation field, OFAC grouping, references, and matchingIdentifierCount', () => {
+    const text = render(listDesignationsTool, {
+      designations: [
+        {
+          source: 'ofac_sdn',
+          sourceLabel: 'OFAC Specially Designated Nationals (SDN) List',
+          sourceEntryId: '27307',
+          sources: ['ofac_sdn', 'ofac_consolidated'],
+          referenceNumber: 'REF-1',
+          unReferenceNumber: 'KPe.001',
+          entityType: 'organization',
+          primaryName: 'Lazarus Group',
+          program: 'DPRK3',
+          designationDate: '2019-09-13',
+          matchingIdentifierCount: 8,
+        },
+      ],
+      caveat: SCREENING_CAVEAT,
+    });
+
+    expect(text).toContain('1 designation(s)');
+    expect(text).toContain('### Lazarus Group');
+    expect(text).toContain(
+      '**List:** OFAC Specially Designated Nationals (SDN) List (`ofac_sdn`) | **Also listed on:** OFAC Consolidated Sanctions List (`ofac_consolidated`) | **Entry ID:** 27307 | **Reference:** REF-1 | **UN reference:** KPe.001 | **Type:** organization',
+    );
+    expect(text).toContain('**Program:** DPRK3');
+    expect(text).toContain('**Designated:** 2019-09-13 (the `ofac_sdn` record)');
+    expect(text).toContain('**Matching identifiers:** 8');
+    expect(text).not.toContain('`27307`');
+    expect(text).toMatch(/not a compliance determination/i);
+  });
+
+  it('omits optional fields when absent on a sparse designation row', () => {
+    const text = render(listDesignationsTool, {
+      designations: [
+        {
+          source: 'bis_el',
+          sourceLabel: 'Entity List (EL) - Bureau of Industry and Security',
+          sourceEntryId: 'EL-100',
+          sources: ['bis_el'],
+          entityType: 'unknown',
+          primaryName: 'Sparse Export Entity',
+        },
+      ],
+      caveat: SCREENING_CAVEAT,
+    });
+
+    expect(text).toContain('### Sparse Export Entity');
+    expect(text).toContain('**Entry ID:** EL-100 | **Type:** unknown');
+    expect(text).not.toContain('Also listed on');
+    expect(text).not.toContain('Reference:');
+    expect(text).not.toContain('UN reference:');
+    expect(text).not.toContain('Program:');
+    expect(text).not.toContain('Designated:');
+    expect(text).not.toContain('Matching identifiers:');
+  });
+
+  it('renders an empty listing with the decision-support caveat', () => {
+    const text = render(listDesignationsTool, { designations: [], caveat: SCREENING_CAVEAT });
+    expect(text).toContain('**No designations matched.**');
+    expect(text).toMatch(/an empty result is not a clearance/i);
+  });
+});
+
 describe('GLEIF tool text in content[] (issue #96)', () => {
   const LEI = '5493001KJTIIGC8Y1R12';
   const PARENT_LEI = '5493009BRIT0PARENT12';
@@ -2285,6 +2416,7 @@ describe('sanctions list text in content[] (issue #96)', () => {
     program: fill(),
     legalBasis: fill(),
     designationDate: fill(),
+    lastUpdated: fill(),
     aliases: [
       { name: fill(), nameType: 'aka' },
       { name: fill(), nameType: 'fka' },
@@ -2306,7 +2438,41 @@ describe('sanctions list text in content[] (issue #96)', () => {
       { type: fill(), value: fill() },
       { type: fill(), value: fill(), circa: true },
     ],
+    parentCompanies: [fill(), fill()],
+    subsidiaries: [fill(), fill()],
+    relationships: [
+      { direction: 'from', type: fill(), entryId: fill(), name: fill(), former: false },
+      { direction: 'to', type: fill(), entryId: fill(), name: fill(), former: true },
+    ],
+    statementOfReasons: fill(),
     remarks: fill(),
+    caveat: SCREENING_CAVEAT,
+  });
+
+  const listDesignations = (fill: Fill) => ({
+    designations: [
+      {
+        source: 'ofac_sdn',
+        sourceLabel: 'OFAC Specially Designated Nationals (SDN) List',
+        sourceEntryId: fill(),
+        sources: ['ofac_sdn', 'ofac_consolidated'],
+        referenceNumber: fill(),
+        unReferenceNumber: fill(),
+        entityType: 'organization',
+        primaryName: fill('heading'),
+        program: fill(),
+        designationDate: fill(),
+        matchingIdentifierCount: 4,
+      },
+      {
+        source: 'bis_el',
+        sourceLabel: 'Entity List (EL) - Bureau of Industry and Security',
+        sourceEntryId: fill(),
+        sources: ['bis_el'],
+        entityType: 'unknown',
+        primaryName: fill('heading'),
+      },
+    ],
     caveat: SCREENING_CAVEAT,
   });
 
@@ -2314,6 +2480,7 @@ describe('sanctions list text in content[] (issue #96)', () => {
     ['sanctions_screen_name', screenNameTool, screenName],
     ['sanctions_screen_identifier', screenIdentifierTool, screenIdentifier],
     ['sanctions_get_designation', getDesignationTool, designation],
+    ['sanctions_list_designations', listDesignationsTool, listDesignations],
   ] as const;
 
   it('sanctions_list_sources: each configured URL renders as a link to itself', () => {
@@ -2387,6 +2554,10 @@ describe('sanctions list text in content[] (issue #96)', () => {
       'Addresses',
       'Dates of birth',
       'Features',
+      'Parent companies',
+      'Subsidiaries',
+      'Relationships',
+      'Statement of reasons',
     ]);
   });
 

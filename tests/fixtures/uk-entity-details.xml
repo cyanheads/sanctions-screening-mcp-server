@@ -1,0 +1,302 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Real excerpts captured 2026-12-13 from UK-Sanctions-List.xml (DateGenerated 11/12/2026): RUS1097 (Subsidiaries + UKStatementofReasons + LastUpdated), CAF0020 (both Subsidiary and ParentCompany), plus edge cases (N/A UKStatementofReasons, blank ParentCompany). -->
+<Designations>
+  <DateGenerated>11/12/2026</DateGenerated>
+  <Designation>
+    <LastUpdated>09/04/2025</LastUpdated>
+    <DateDesignated>24/03/2022</DateDesignated>
+    <UniqueID>RUS1097</UniqueID>
+    <OFSIGroupID>15040</OFSIGroupID>
+    <Names>
+      <Name>
+        <Name6>PUBLIC JOINT STOCK COMPANY SOVCOMFLOT </Name6>
+        <NameType>Primary Name</NameType>
+      </Name>
+      <Name>
+        <Name6>PAO SOVCOMFLOT</Name6>
+        <NameType>Primary Name Variation</NameType>
+      </Name>
+      <Name>
+        <Name6>PJSC SOVCOMFLOT</Name6>
+        <NameType>Primary Name Variation</NameType>
+      </Name>
+      <Name>
+        <Name6>PUBLICHNOE AKSIONERNOE OBSCHESTVO SOVREMENNYY KOMMERCHESKIY FLOT </Name6>
+        <NameType>Primary Name Variation</NameType>
+      </Name>
+    </Names>
+    <NonLatinNames>
+      <NonLatinName>
+        <NameNonLatinScript>Публичное акционерное общество Современный коммерческий флот</NameNonLatinScript>
+        <NonLatinScriptType>Cyrillic</NonLatinScriptType>
+        <NonLatinScriptLanguage>Russian</NonLatinScriptLanguage>
+      </NonLatinName>
+      <NonLatinName>
+        <NameNonLatinScript>ПАО СОВКОМФЛОТ </NameNonLatinScript>
+        <NonLatinScriptType>Cyrillic</NonLatinScriptType>
+        <NonLatinScriptLanguage>Russian</NonLatinScriptLanguage>
+      </NonLatinName>
+      <NonLatinName>
+        <NameNonLatinScript>ПУБЛИЧНОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО СОВРЕМЕННЫЙ КОММЕРЧЕСКИЙ ФЛОТ  </NameNonLatinScript>
+        <NonLatinScriptType>Cyrillic</NonLatinScriptType>
+        <NonLatinScriptLanguage>Russian</NonLatinScriptLanguage>
+      </NonLatinName>
+    </NonLatinNames>
+    <RegimeName>The Russia (Sanctions) (EU Exit) Regulations 2019</RegimeName>
+    <IndividualEntityShip>Entity</IndividualEntityShip>
+    <DesignationSource>UK</DesignationSource>
+    <SanctionsImposed>Asset freeze|Trust Services Sanctions|Director Disqualification Sanction</SanctionsImposed>
+    <SanctionsImposedIndicators>
+      <AssetFreeze>true</AssetFreeze>
+      <ArmsEmbargo>false</ArmsEmbargo>
+      <TargetedArmsEmbargo>false</TargetedArmsEmbargo>
+      <CharteringOfShips>false</CharteringOfShips>
+      <ClosureOfRepresentativeOffices>false</ClosureOfRepresentativeOffices>
+      <CrewServicingOfShipsAndAircraft>false</CrewServicingOfShipsAndAircraft>
+      <Deflag>false</Deflag>
+      <PreventionOfBusinessArrangements>false</PreventionOfBusinessArrangements>
+      <ProhibitionOfPortEntry>false</ProhibitionOfPortEntry>
+      <TravelBan>false</TravelBan>
+      <PreventionOfCharteringOfShips>false</PreventionOfCharteringOfShips>
+      <PreventionOfCharteringOfShipsAndAircraft>false</PreventionOfCharteringOfShipsAndAircraft>
+      <TechnicalAssistanceRelatedToAircraft>false</TechnicalAssistanceRelatedToAircraft>
+      <TrustServicesSanctions>true</TrustServicesSanctions>
+      <DirectorDisqualificationSanction>true</DirectorDisqualificationSanction>
+    </SanctionsImposedIndicators>
+    <OtherInformation>The Director Disqualification Sanction was imposed on 09/04/2025.</OtherInformation>
+    <UKStatementofReasons>
+SOVCOMFLOT is or has been involved in obtaining a benefit from or supporting the Government of Russia by carrying on business in a sector of strategic significance to the Government of Russia – namely, the energy sector.
+ The trust services sanctions were imposed on 21/03/2023.</UKStatementofReasons>
+    <Addresses>
+      <Address>
+        <AddressLine1>3A Moyka River Embankment</AddressLine1>
+        <AddressLine6>St Petersburg</AddressLine6>
+        <AddressPostalCode>191186</AddressPostalCode>
+        <AddressCountry>Russia</AddressCountry>
+      </Address>
+    </Addresses>
+    <PhoneNumbers>
+      <PhoneNumber>+7(495) 660-40-00 </PhoneNumber>
+    </PhoneNumbers>
+    <Websites>
+      <Website>www.scf-group.com</Website>
+      <Website>sovcomflot.ru</Website>
+    </Websites>
+    <EmailAddresses>
+      <EmailAddress>ir@scf-group.ru</EmailAddress>
+      <EmailAddress>pr@scf-group.ru</EmailAddress>
+      <EmailAddress>info@scf-group.ru</EmailAddress>
+    </EmailAddresses>
+    <EntityDetails>
+      <Entity>
+        <TypeOfEntities>
+          <TypeOfEntity>Public Joint Stock Company</TypeOfEntity>
+        </TypeOfEntities>
+        <Subsidiaries>
+          <Subsidiary>OOO SCF Arctic; SCF Management Services (Cyprus) Ltd; PAO Novoship; SCF management Services (St. Petersburg) Ltd; Sovcomflot (UK) Ltd; SCF Management Services (St. Petersburg) Ltd  subdivision in Yuzhno-Sakhalinsk; </Subsidiary>
+          <Subsidiary>Sovcomflot (Cyprus) Ltd; SCF Management Services (Novorossiysk) Ltd; SCF GEO  </Subsidiary>
+        </Subsidiaries>
+      </Entity>
+    </EntityDetails>
+  </Designation>
+  <Designation>
+    <LastUpdated>09/04/2025</LastUpdated>
+    <DateDesignated>20/07/2023</DateDesignated>
+    <UniqueID>CAF0020</UniqueID>
+    <OFSIGroupID>16033</OFSIGroupID>
+    <Names>
+      <Name>
+        <Name6>Lobaye Invest Sarlu</Name6>
+        <NameType>Primary Name</NameType>
+      </Name>
+    </Names>
+    <RegimeName>The Central African Republic (Sanctions) (EU Exit) Regulations 2020</RegimeName>
+    <IndividualEntityShip>Entity</IndividualEntityShip>
+    <DesignationSource>UK</DesignationSource>
+    <SanctionsImposed>Asset freeze|Director Disqualification Sanction</SanctionsImposed>
+    <SanctionsImposedIndicators>
+      <AssetFreeze>true</AssetFreeze>
+      <ArmsEmbargo>false</ArmsEmbargo>
+      <TargetedArmsEmbargo>false</TargetedArmsEmbargo>
+      <CharteringOfShips>false</CharteringOfShips>
+      <ClosureOfRepresentativeOffices>false</ClosureOfRepresentativeOffices>
+      <CrewServicingOfShipsAndAircraft>false</CrewServicingOfShipsAndAircraft>
+      <Deflag>false</Deflag>
+      <PreventionOfBusinessArrangements>false</PreventionOfBusinessArrangements>
+      <ProhibitionOfPortEntry>false</ProhibitionOfPortEntry>
+      <TravelBan>false</TravelBan>
+      <PreventionOfCharteringOfShips>false</PreventionOfCharteringOfShips>
+      <PreventionOfCharteringOfShipsAndAircraft>false</PreventionOfCharteringOfShipsAndAircraft>
+      <TechnicalAssistanceRelatedToAircraft>false</TechnicalAssistanceRelatedToAircraft>
+      <TrustServicesSanctions>false</TrustServicesSanctions>
+      <DirectorDisqualificationSanction>true</DirectorDisqualificationSanction>
+    </SanctionsImposedIndicators>
+    <OtherInformation>The Director Disqualification Sanction was imposed on 09/04/2025.</OtherInformation>
+    <UKStatementofReasons>
+Lobaye Invest Sarlu (LOBAYE) is an involved person under the Central African Republic (Sanctions) (EU Exit) Regulations 2020 as it is and has been involved in actions and activities which undermine or threaten the peace, stability and security of the Central African Republic, including through acts that undermine efforts to resolve armed conflicts.  It is and has been involved in such actions and activities (i) itself; (ii) through its subsidiary, Sewa Security Services (SSS) and (iii) because it is responsible for, engaging in, providing support for, and/or promoting the actions and activities of the broader Wagner Group in Central African Republic. 
+</UKStatementofReasons>
+    <Addresses>
+      <Address>
+        <AddressLine6>Bangui</AddressLine6>
+        <AddressCountry>Central African Republic</AddressCountry>
+      </Address>
+    </Addresses>
+    <EntityDetails>
+      <Entity>
+        <TypeOfEntities>
+          <TypeOfEntity>Mining and media conglomerate </TypeOfEntity>
+        </TypeOfEntities>
+        <Subsidiaries>
+          <Subsidiary>Sewa Security Services </Subsidiary>
+        </Subsidiaries>
+        <ParentCompanies>
+          <ParentCompany>M-Finans </ParentCompany>
+        </ParentCompanies>
+        <BusinessRegistrationNumbers>
+          <BusinessRegistrationNumber>M 354838 D 0001 </BusinessRegistrationNumber>
+        </BusinessRegistrationNumbers>
+      </Entity>
+    </EntityDetails>
+  </Designation>
+  <Designation>
+    <LastUpdated>18/12/2021</LastUpdated>
+    <DateDesignated>27/06/2003</DateDesignated>
+    <UniqueID>IRQ0097</UniqueID>
+    <OFSIGroupID>7610</OFSIGroupID>
+    <UNReferenceNumber>IQi.036</UNReferenceNumber>
+    <Names>
+      <Name>
+        <Name1>SAB'AWI</Name1>
+        <Name2>IBRAHIM</Name2>
+        <Name3>HASSAN</Name3>
+        <Name6>AL-TIKRITI</Name6>
+        <NameType>Primary name</NameType>
+      </Name>
+    </Names>
+    <NonLatinNames>
+      <NonLatinName>
+        <NameNonLatinScript>سبعاوي إبراهيم حسن التكريتي</NameNonLatinScript>
+      </NonLatinName>
+    </NonLatinNames>
+    <RegimeName>The Iraq (Sanctions) (EU Exit) Regulations 2020</RegimeName>
+    <IndividualEntityShip>Individual</IndividualEntityShip>
+    <DesignationSource>UN</DesignationSource>
+    <SanctionsImposed>Asset freeze</SanctionsImposed>
+    <SanctionsImposedIndicators>
+      <AssetFreeze>true</AssetFreeze>
+      <ArmsEmbargo>false</ArmsEmbargo>
+      <TargetedArmsEmbargo>false</TargetedArmsEmbargo>
+      <CharteringOfShips>false</CharteringOfShips>
+      <ClosureOfRepresentativeOffices>false</ClosureOfRepresentativeOffices>
+      <CrewServicingOfShipsAndAircraft>false</CrewServicingOfShipsAndAircraft>
+      <Deflag>false</Deflag>
+      <PreventionOfBusinessArrangements>false</PreventionOfBusinessArrangements>
+      <ProhibitionOfPortEntry>false</ProhibitionOfPortEntry>
+      <TravelBan>false</TravelBan>
+      <PreventionOfCharteringOfShips>false</PreventionOfCharteringOfShips>
+      <PreventionOfCharteringOfShipsAndAircraft>false</PreventionOfCharteringOfShipsAndAircraft>
+      <TechnicalAssistanceRelatedToAircraft>false</TechnicalAssistanceRelatedToAircraft>
+      <TrustServicesSanctions>false</TrustServicesSanctions>
+      <DirectorDisqualificationSanction>false</DirectorDisqualificationSanction>
+    </SanctionsImposedIndicators>
+    <OtherInformation>N/A</OtherInformation>
+    <UKStatementofReasons>
+N/A</UKStatementofReasons>
+    <IndividualDetails>
+      <Individual>
+        <DOBs>
+          <DOB>dd/mm/1947</DOB>
+        </DOBs>
+        <Nationalities>
+          <Nationality>Iraq</Nationality>
+        </Nationalities>
+        <BirthDetails>
+          <Location>
+            <TownOfBirth>Tikrit</TownOfBirth>
+            <CountryOfBirth>Iraq</CountryOfBirth>
+          </Location>
+        </BirthDetails>
+      </Individual>
+    </IndividualDetails>
+  </Designation>
+  <Designation>
+    <LastUpdated>09/04/2025</LastUpdated>
+    <DateDesignated>08/02/2023</DateDesignated>
+    <UniqueID>RUS1708</UniqueID>
+    <OFSIGroupID>15730</OFSIGroupID>
+    <Names>
+      <Name>
+        <Name6>AO NPP TOPAZ</Name6>
+        <NameType>Primary Name</NameType>
+      </Name>
+      <Name>
+        <Name6>Closed Joint-Stock Company Scientific Production Enterprise Topaz</Name6>
+        <NameType>Primary Name Variation</NameType>
+      </Name>
+    </Names>
+    <NonLatinNames>
+      <NonLatinName>
+        <NameNonLatinScript>AO НПП ТОПАЗ </NameNonLatinScript>
+        <NonLatinScriptType>Cyrillic</NonLatinScriptType>
+        <NonLatinScriptLanguage>Russian</NonLatinScriptLanguage>
+      </NonLatinName>
+    </NonLatinNames>
+    <RegimeName>The Russia (Sanctions) (EU Exit) Regulations 2019</RegimeName>
+    <IndividualEntityShip>Entity</IndividualEntityShip>
+    <DesignationSource>UK</DesignationSource>
+    <SanctionsImposed>Asset freeze|Trust Services Sanctions|Director Disqualification Sanction</SanctionsImposed>
+    <SanctionsImposedIndicators>
+      <AssetFreeze>true</AssetFreeze>
+      <ArmsEmbargo>false</ArmsEmbargo>
+      <TargetedArmsEmbargo>false</TargetedArmsEmbargo>
+      <CharteringOfShips>false</CharteringOfShips>
+      <ClosureOfRepresentativeOffices>false</ClosureOfRepresentativeOffices>
+      <CrewServicingOfShipsAndAircraft>false</CrewServicingOfShipsAndAircraft>
+      <Deflag>false</Deflag>
+      <PreventionOfBusinessArrangements>false</PreventionOfBusinessArrangements>
+      <ProhibitionOfPortEntry>false</ProhibitionOfPortEntry>
+      <TravelBan>false</TravelBan>
+      <PreventionOfCharteringOfShips>false</PreventionOfCharteringOfShips>
+      <PreventionOfCharteringOfShipsAndAircraft>false</PreventionOfCharteringOfShipsAndAircraft>
+      <TechnicalAssistanceRelatedToAircraft>false</TechnicalAssistanceRelatedToAircraft>
+      <TrustServicesSanctions>true</TrustServicesSanctions>
+      <DirectorDisqualificationSanction>true</DirectorDisqualificationSanction>
+    </SanctionsImposedIndicators>
+    <OtherInformation>The Director Disqualification Sanction was imposed on 09/04/2025.</OtherInformation>
+    <UKStatementofReasons>
+ AO NPP TOPAZ is a Russian based avionics company that develops and produces hardware and software used in military aircraft of the Armed Forces of the Russian Federation. TOPAZ describe themselves as a leader of aviation organizations of the Russian Federation Armed Forces services in the field of development, production and modernization of flight data processing systems. There are therefore reasonable grounds to suspect that TOPAZ is an involved person that provides goods or technology that could contribute to destabilising Ukraine or undermining or threatening the territorial integrity, sovereignty or independence of Ukraine.
+ The trust services sanctions were imposed on 21/03/2023.</UKStatementofReasons>
+    <Addresses>
+      <Address>
+        <AddressLine1>16 Mytischinskaya St</AddressLine1>
+        <AddressLine6>Moscow</AddressLine6>
+        <AddressPostalCode>129626</AddressPostalCode>
+        <AddressCountry>Russia</AddressCountry>
+      </Address>
+    </Addresses>
+    <PhoneNumbers>
+      <PhoneNumber>+7 (495) 909-84-83</PhoneNumber>
+    </PhoneNumbers>
+    <Websites>
+      <Website>https://topazlab.ru/en/main-en/ </Website>
+    </Websites>
+    <EmailAddresses>
+      <EmailAddress>mail@topazlab.ru</EmailAddress>
+    </EmailAddresses>
+    <EntityDetails>
+      <Entity>
+        <TypeOfEntities>
+          <TypeOfEntity>Avionics hardware and software producer</TypeOfEntity>
+        </TypeOfEntities>
+        <ParentCompanies>
+          <ParentCompany>
+</ParentCompany>
+        </ParentCompanies>
+        <BusinessRegistrationNumbers>
+          <BusinessRegistrationNumber>Taxpayer Identification Number – 5008011331 
+</BusinessRegistrationNumber>
+        </BusinessRegistrationNumbers>
+      </Entity>
+    </EntityDetails>
+  </Designation>
+</Designations>

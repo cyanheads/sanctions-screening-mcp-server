@@ -15,7 +15,11 @@ const rewrites = createCounter(
 );
 
 type LeiSurface = 'sanctions_get_entity' | 'sanctions_trace_ownership' | 'sanctions://entity/{lei}';
-type LimitSurface = 'sanctions_screen_name' | 'sanctions_resolve_entity';
+type LimitSurface =
+  | 'sanctions_screen_name'
+  | 'sanctions_resolve_entity'
+  | 'sanctions_get_designation'
+  | 'sanctions_list_designations';
 
 /** GLEIF LEI syntax. Check digits are validated only after a lookup miss. */
 export const LeiInputSchema = z
