@@ -18,7 +18,7 @@ If you're not sure, file here and it'll get routed.
 
 ## Screening results
 
-Every tool here returns *potential matches* with a transparent score and source provenance — never a compliance determination. A hit is a candidate to verify against the official source, and an empty result is never a clearance. Reports that a name "should have been cleared" or "should have been flagged" are most useful framed as a matching-quality issue: the exact query, the mode used, what the local mirror returned, and what the official list says.
+Every tool here returns *potential matches* with source provenance (and a transparent score on approximate matches) — never a compliance determination. A hit is a candidate to verify against the official source, and an empty result is never a clearance. Reports that a name "should have been cleared" or "should have been flagged" are most useful framed as a matching-quality issue: the exact query, the mode used, what the local mirror returned, and what the official list says.
 
 ## Before filing
 

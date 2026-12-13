@@ -1,6 +1,6 @@
 # sanctions-screening-mcp-server - Directory Structure
 
-Generated on: 2026-11-26 05:09:40
+Generated on: 2026-12-13 22:04:47
 
 ```text
 sanctions-screening-mcp-server/
@@ -171,6 +171,7 @@ sanctions-screening-mcp-server/
 │   │   │       ├── get-designation.tool.ts
 │   │   │       ├── get-entity.tool.ts
 │   │   │       ├── index.ts
+│   │   │       ├── list-designations.tool.ts
 │   │   │       ├── list-sources.tool.ts
 │   │   │       ├── resolve-entity.tool.ts
 │   │   │       ├── screen-identifier.tool.ts
@@ -203,6 +204,9 @@ sanctions-screening-mcp-server/
 │   │       └── xml.ts
 │   └── index.ts
 ├── tests/
+│   ├── fixtures/
+│   │   ├── ofac-relationships.xml
+│   │   └── uk-entity-details.xml
 │   ├── fuzz/
 │   │   ├── definition-surface.fuzz.test.ts
 │   │   └── ingest-and-matcher.fuzz.test.ts
@@ -256,6 +260,7 @@ sanctions-screening-mcp-server/
 │       ├── entity-cross-reference.test.ts
 │       ├── format-parity.test.ts
 │       ├── lei-checksum.test.ts
+│       ├── list-designations.test.ts
 │       ├── reference-lookup.test.ts
 │       ├── screen-identifier.test.ts
 │       └── screening-tools.test.ts
@@ -282,6 +287,7 @@ sanctions-screening-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
