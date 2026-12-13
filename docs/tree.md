@@ -1,6 +1,6 @@
 # sanctions-screening-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 22:04:47
+Generated on: 2026-12-13 22:27:27
 
 ```text
 sanctions-screening-mcp-server/
@@ -31,6 +31,7 @@ sanctions-screening-mcp-server/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
+│   ├── 0.8.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
