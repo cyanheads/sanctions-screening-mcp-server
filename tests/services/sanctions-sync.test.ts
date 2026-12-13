@@ -2143,6 +2143,47 @@ describe('OFAC ProfileRelationship sync and bidirectional queries (issue #106)',
     });
   });
 
+  it('preserves stored OFAC relationships when MAX_PRUNE_SHARE withholds removal on a partial document', async () => {
+    const bodies = new Map(SOURCE_BODIES);
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacSdn,
+      ofacWithRelationships(
+        OFAC_LIST_IDS.SDN,
+        [
+          ['10', 'Alpha Vessel'],
+          ['20', 'Beta Owner'],
+          ['30', 'Gamma Partner'],
+        ],
+        `<ProfileRelationship ID="100" From-ProfileID="10" To-ProfileID="20" RelationTypeID="92122" Former="false" />`,
+      ),
+    );
+    stubSourceFetch(bodies);
+    harness = await freshService();
+    await harness.service.syncSanctions('init', new AbortController().signal);
+    expect((await harness.service.getDesignationRelationships('ofac_sdn', '10')).total).toBe(1);
+
+    // A well-formed partial document dropping 2 of 3 stored designations (> MAX_PRUNE_SHARE)
+    // withholds pruning; stored relationships for retained designations must not be wiped.
+    bodies.set(
+      DEFAULT_SOURCE_URLS.ofacSdn,
+      ofacWithRelationships(OFAC_LIST_IDS.SDN, [['30', 'Gamma Partner']], ''),
+    );
+    stubSourceFetch(bodies);
+    await harness.service.syncSanctions('refresh', new AbortController().signal);
+    expect(await harness.service.getDesignationRelationships('ofac_sdn', '10')).toEqual({
+      total: 1,
+      relationships: [
+        {
+          direction: 'from',
+          type: 'Property in the interest of',
+          entryId: '20',
+          name: 'Beta Owner',
+          former: false,
+        },
+      ],
+    });
+  });
+
   it('orders bidirectional edges deterministically and drops edges whose peer designation is absent', async () => {
     const bodies = new Map(SOURCE_BODIES);
     bodies.set(

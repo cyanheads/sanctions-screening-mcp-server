@@ -2360,9 +2360,10 @@ export interface SanctionsSyncOptions {
   pageSize?: number;
   /**
    * Atomically replace all stored relationships for `source` once its harvest
-   * completed normally. Only invoked for sources whose ingester tracks
-   * relationships (OFAC SDN and Consolidated); a failed harvest never calls it,
-   * preserving previously stored rows.
+   * completed normally within {@link MAX_PRUNE_SHARE}. Only invoked for sources
+   * whose ingester tracks relationships (OFAC SDN and Consolidated); a failed
+   * harvest or one whose removal was withheld never calls it, preserving
+   * previously stored rows.
    */
   replaceRelationships?(
     source: SourceCode,
@@ -2480,15 +2481,14 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
             await options.applyDeferredFields(ingester.source, ingester.deferredFields(), kept);
           }
 
-          const relationships = ingester.relationships?.();
-          if (relationships) {
-            await options.replaceRelationships?.(ingester.source, relationships);
-          }
-
           const stale = await options.staleDesignationIds(ingester.source, kept);
           // Every kept id was just upserted, so the source now stores kept + stale rows.
           // A document that yielded no record would remove all of them, so it never passes.
           const withinBound = stale.length <= MAX_PRUNE_SHARE * (kept.size + stale.length);
+          const relationships = ingester.relationships?.();
+          if (relationships && withinBound) {
+            await options.replaceRelationships?.(ingester.source, relationships);
+          }
           const pruned = withinBound ? stale : [];
           for (let at = 0; at < pruned.length; at += pageSize) {
             yield { records: [], tombstones: pruned.slice(at, at + pageSize), checkpoint: stamp };
