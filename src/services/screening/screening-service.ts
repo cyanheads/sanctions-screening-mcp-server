@@ -1655,8 +1655,8 @@ export class ScreeningService {
     const queries = scoringForms(args.rawQuery, args.queryTokens).map(({ normalized, scoring }) => {
       // A comparison form needs as many words as the query: a romanization that
       // drops one (`ъ` alone) never completes on fewer.
-      const wordCount = Math.max(queryWords(scoring).length, queryWords(native).length);
-      const besideForm = completionWords(scoring);
+      const wordCount = Math.max(queryWords(scoring.personal).length, queryWords(native).length);
+      const besideForm = completionWords(scoring.personal);
       const holdsBesideForm = besideForm.length >= completionWords(native).length;
       return {
         normalized,
@@ -1664,8 +1664,7 @@ export class ScreeningService {
           oneToOneCoverage(held, nameTokens, args.minScore, soundKey) >= wordCount ||
           (holdsBesideForm && holdsEveryWord(besideForm, nameTokens)),
         required: requiredCoverage(args.queryTokens.length, wordCount),
-        // The CSL lists type no party, so an untyped name may be a person's.
-        scoring: { personal: scoring, impersonal: withoutOpenings(scoring) },
+        scoring,
       };
     });
     const scored: ScreeningHit[] = [];
@@ -1675,9 +1674,9 @@ export class ScreeningService {
         normalized,
         tokens: tokenize(normalized),
       }));
-      const personal = row.entity_type === 'person' || row.entity_type === 'unknown';
+      const kind = nameKind(row.entity_type);
       for (const query of queries) {
-        const scoring = personal ? query.scoring.personal : query.scoring.impersonal;
+        const scoring = query.scoring[kind];
         for (const name of names) {
           if (args.fullCoverage && !query.completes(scoring, name.tokens)) continue;
           // Coverage of every query token is the surfaced ranking key; the token arm
@@ -1799,7 +1798,7 @@ export class ScreeningService {
       for (const name of names) {
         for (const query of queries) {
           const { best, covered, phonetic } = scoreTokenPairs(
-            query.scoring,
+            query.scoring[nameKind(row.entity_type)],
             name.tokens,
             args.minScore,
             soundKey,
@@ -2816,14 +2815,25 @@ function signatureKey(signature: string): string {
   return `signatures : "${signature}"`;
 }
 
-/** Each comparison form of a query, its tokens prepared for scoring as the native words they spell. */
+/** Whose name a record holds: a person's, which a query's initials open words of, or another party's. */
+type NameKind = 'impersonal' | 'personal';
+
+/** The {@link NameKind} of a record's names. The CSL lists type no party, so an untyped name may be a person's. */
+const nameKind = (entityType: string): NameKind =>
+  entityType === 'person' || entityType === 'unknown' ? 'personal' : 'impersonal';
+
+/**
+ * Each comparison form of a query, its tokens prepared for scoring as the native
+ * words they spell, once for each kind of name it is held to ({@link withoutOpenings}).
+ */
 function scoringForms(
   rawQuery: string,
   queryTokens: readonly string[],
-): { normalized: string; scoring: ScoringToken[] }[] {
+): { normalized: string; scoring: Record<NameKind, ScoringToken[]> }[] {
   return comparisonForms(rawQuery).map((normalized) => {
     const tokens = tokenize(normalized);
-    return { normalized, scoring: scoringQuery(tokens, nativeWords(queryTokens, tokens)) };
+    const personal = scoringQuery(tokens, nativeWords(queryTokens, tokens));
+    return { normalized, scoring: { personal, impersonal: withoutOpenings(personal) } };
   });
 }
 

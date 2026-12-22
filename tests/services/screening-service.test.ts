@@ -840,6 +840,21 @@ describe('screenName — initials beside a surname (issue #112)', () => {
     ]);
   });
 
+  it('opens no word of a company’s name in the romanized read either', async () => {
+    await svc.ingestDesignations([
+      // Settles the list, so its transliterated names are reached by the romanized read alone.
+      withAliases('eu', 'ORL-1', 'А. А. Орленко', [], 'person'),
+      withAliases('eu', 'ORL-2', 'Orlenko A. Atom', []),
+      withAliases('eu', 'ORL-3', 'Orlenko A. Artur', [], 'person'),
+    ]);
+    // One `А` takes the letter; the other opens the person's `Artur`, never the company's `Atom`.
+    expect(await rows('А. А. Орленко', { sources: ['eu'] })).toEqual([
+      'eu:ORL-1 exact',
+      'eu:ORL-3 1 3/3',
+      'eu:ORL-2 1 2/3',
+    ]);
+  });
+
   it('still returns a name that is only the letters the query spells', async () => {
     await svc.ingestDesignations([
       withAliases('ofac_sdn', '42337', 'M.S.D.', []),
