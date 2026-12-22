@@ -79,6 +79,17 @@ describe('mergeCrossReferenceHits', () => {
     ]);
   });
 
+  it('keeps a number published both clean and marked as two identifiers, each once, across inputs and OFAC records', () => {
+    const clean = { type: 'Registration Number', value: LEI, country: 'Russia' };
+    const marked = { ...clean, validity: 'Fraudulent' };
+    const merged = mergeCrossReferenceHits([
+      { input: leiInput, identifierHits: [identifierHit('ofac_sdn', '9', [clean])] },
+      { input: registration, identifierHits: [identifierHit('ofac_sdn', '9', [clean, marked])] },
+      { input: other, identifierHits: [identifierHit('ofac_consolidated', '9', [marked, clean])] },
+    ]);
+    expect(merged.map((hit) => hit.matchedIdentifiers)).toEqual([[clean, marked]]);
+  });
+
   it('keeps the first strongest name match and every producer, in input order', () => {
     const [merged] = mergeCrossReferenceHits([
       { input: legal, nameHits: [nameHit('uk', '5', 'strong', 'LEGAL NAME PJSC')] },

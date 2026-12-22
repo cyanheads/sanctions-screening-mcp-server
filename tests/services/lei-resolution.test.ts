@@ -1243,6 +1243,56 @@ describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word
     expect(acme.matches.map((m) => m.lei)).not.toContain(lei('BANCODELSUR'));
   });
 
+  it('scores a dotted form’s namesake by its longer word, and admits none that shares only the letters (issue #112)', async () => {
+    const entity = (id: string, legalName: string) => ({
+      lei: lei(id),
+      legalName,
+      otherNames: [],
+      jurisdiction: 'CH',
+      status: 'ISSUED',
+    });
+    await svc.ingestLeiEntities([
+      entity('LOGAICA', 'LOGAICA,S.A'),
+      entity('LOGARCHEO', 'LOGARCHEO S.A.'),
+      // Pooled by the `log` prefix, and holds an `s` and an `a` alone.
+      entity('LOGISTIK', 'S.A. Logistik'),
+    ]);
+    const res = await resolve({ query: 'Logarcheo S.A.', matchMode: 'fuzzy' });
+    expect(
+      res.matches.map(({ matchedName, score, queryTokenCoverage }) => [
+        matchedName,
+        score,
+        queryTokenCoverage,
+      ]),
+    ).toEqual([
+      // An exact match, unscored.
+      ['LOGARCHEO S.A.', undefined, undefined],
+      // The whole names' similarity, above the 0.854 of `logarcheo` ~ `logaica`.
+      ['LOGAICA,S.A', 0.9021, { covered: 3, total: 3 }],
+    ]);
+  });
+
+  it('never reads the letters of a legal form as initials of an entity’s words (issue #112)', async () => {
+    const entity = (id: string, legalName: string) => ({
+      lei: lei(id),
+      legalName,
+      otherNames: [],
+      jurisdiction: 'CH',
+      status: 'ISSUED',
+    });
+    await svc.ingestLeiEntities([
+      entity('LETTERS', 'Zephyrio S.A. Holding'),
+      entity('WORDS', 'Zephyrio Shipping Agency'),
+    ]);
+    const res = await resolve({ query: 'Zephyria S.A.', matchMode: 'fuzzy' });
+    expect(
+      res.matches.map(({ matchedName, queryTokenCoverage }) => [
+        matchedName,
+        queryTokenCoverage?.covered,
+      ]),
+    ).toEqual([['Zephyrio S.A. Holding', 3]]);
+  });
+
   it('admits a single-occurrence LEI on a repeated-word query via distinct-word requiredCoverage', async () => {
     const res = await resolve({
       query: 'Insurance Company Sberbank Insurance Limited Liability Company',

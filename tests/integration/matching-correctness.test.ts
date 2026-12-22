@@ -11,6 +11,7 @@ import { SCREENING_CAVEAT } from '@/mcp-server/tools/definitions/_shared.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
 import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
+import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
 import { parseUk, parseUn } from '@/services/screening/sanctions-ingest.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
 import { tokenize } from '@/services/screening/text-matching.js';
@@ -633,6 +634,51 @@ describe('legal-form spellings on both tool surfaces (issue #90)', () => {
     ]);
     expect(textOf(result)).toContain('matched "BUOYANT HOLDINGS LIMITED"');
   });
+
+  it('reports a form typed joined for a dotted listing as strong in structuredContent and content (issue #111)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      organization('ofac_sdn:27190', 'TRUST INSURANCE S.A.L.'),
+      organization('ofac_sdn:27192', 'TRUST LIFE INSURANCE COMPANY SAL'),
+    ]);
+    const result = await runToolContract(screenNameTool, { name: 'TRUST INSURANCE SAL' });
+    expect(result.isError).toBeFalsy();
+    const { hits } = result.structuredContent as {
+      hits: { sourceEntryId: string; matchType: string; score?: number }[];
+    };
+    expect(hits.map((hit) => [hit.sourceEntryId, hit.matchType, hit.score])).toEqual([
+      ['27190', 'strong', undefined],
+      ['27192', 'strong', undefined],
+    ]);
+    expect(textOf(result)).toContain('### TRUST INSURANCE S.A.L. — strong\n');
+  });
+
+  it.each([
+    ['254900F23AOTVJF93825', 'Banco VTB Africa S.A.', 'ofac_sdn:18725', 'BANCO VTB AFRICA SA'],
+    ['213800LF6L9EQW7B3547', 'ALTAIR HOLDING S.A.', 'uk:RUS2992', 'ALTAIR HOLDING SA'],
+  ])(
+    'cross-references %s %j to the listing with the form joined, from both tools (issue #111)',
+    async (lei, legalName, id, listedName) => {
+      harness = await seededGlobalService();
+      await harness.service.ingestDesignations([organization(id, listedName)]);
+      await harness.service.ingestLeiEntities([
+        { lei, legalName, otherNames: [], jurisdiction: 'AO', status: 'ISSUED' },
+      ]);
+      const expected = expect.objectContaining({
+        sourceEntryId: id.split(':')[1],
+        matchedName: listedName,
+        matchType: 'strong',
+      });
+      const entity = await runToolContract(getEntityTool, { lei });
+      expect(entity.structuredContent).toMatchObject({ sanctionsHits: [expected] });
+      expect(textOf(entity)).toContain(`matched "${listedName}"`);
+      const ownership = await runToolContract(traceOwnershipTool, { lei, screenNodes: true });
+      expect(ownership.structuredContent).toMatchObject({
+        nodes: [{ lei, sanctionsHits: [expected] }],
+      });
+      expect(textOf(ownership)).toContain(listedName);
+    },
+  );
 });
 
 describe('sound-alike surnames on both tool surfaces (issue #92)', () => {

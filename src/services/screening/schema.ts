@@ -200,15 +200,17 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * (one row per published name/alias) with three FTS indexes over it, kept in
  * lockstep by triggers, and the one-row stamp of the sync run it was built
  * from; and the per-identifier `designation_identifier` index (one row per
- * published identifier, keyed by its category's normalized form, with the label
- * and value as published) with its own stamp; and `source_harvest`, one row per
- * sanctions list, written by the rebuild a sanctions run ends with, before its
- * final state: when its last
- * successful harvest completed (`harvested_at`, UTC) and the publisher's date on
- * that document (`published_at`), plus how its last attempt ended
- * (`attempt_status`, `harvested` or `failed`) and the sync-state `startedAt` of
- * the run that made it (`attempt_started_at`). A failed attempt leaves the two
- * harvest columns as the last success wrote them. Idempotent.
+ * published identifier, keyed by its category's normalized form, with the label,
+ * value, country, and validity as published) with its own stamp; and
+ * `source_harvest`, one row per sanctions list, written by the rebuild a
+ * sanctions run ends with, before its final state: when its last successful
+ * harvest completed (`harvested_at`, UTC) and the publisher's date on that
+ * document (`published_at`), plus how its last attempt ended (`attempt_status`,
+ * `harvested` or `failed`) and the sync-state `startedAt` of the run that made it
+ * (`attempt_started_at`), and the parser version that read the harvest, tied to
+ * the row it was written with (`parser_stamp`, see `source-harvest`; null when a
+ * release through 0.8.0 wrote the row). A failed attempt leaves the two harvest
+ * columns as the last success wrote them. Idempotent.
  *
  * `name_fts` indexes `normalized` (the name's fold tokens) alone, in the shape
  * and under the trigger names every earlier release created: an earlier
@@ -221,6 +223,10 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * reaches every name with a word of that key). Its triggers stay in the file, so
  * an earlier release's writes reach it too; `suffix_terms` defaults to empty, so
  * that release, which writes names without it, still can.
+ *
+ * `designation_identifier.number_key` holds the key of the number alone where a
+ * list prints a label inside the value (`INN: 7831000122`). It and `validity`
+ * are nullable, so an earlier release, which writes neither, can still insert.
  */
 export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
   handle.exec(`
@@ -287,9 +293,13 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       key            TEXT NOT NULL,
       type           TEXT NOT NULL,
       value          TEXT NOT NULL,
-      country        TEXT
+      country        TEXT,
+      number_key     TEXT,
+      validity       TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_identifier_key ON ${IDENTIFIER_TABLE}(key, category);
+    CREATE INDEX IF NOT EXISTS idx_identifier_number_key
+      ON ${IDENTIFIER_TABLE}(number_key, category) WHERE number_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_identifier_designation ON ${IDENTIFIER_TABLE}(designation_id);
     CREATE INDEX IF NOT EXISTS idx_identifier_category ON ${IDENTIFIER_TABLE}(category, designation_id);
 
@@ -303,7 +313,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       harvested_at       TEXT,
       published_at       TEXT,
       attempt_started_at TEXT,
-      attempt_status     TEXT NOT NULL CHECK (attempt_status IN ('harvested', 'failed'))
+      attempt_status     TEXT NOT NULL CHECK (attempt_status IN ('harvested', 'failed')),
+      parser_stamp       TEXT
     );
 
     CREATE TABLE IF NOT EXISTS ${DESIGNATION_RELATIONSHIP_TABLE} (
@@ -320,6 +331,13 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
     CREATE INDEX IF NOT EXISTS idx_designation_relationship_to
       ON ${DESIGNATION_RELATIONSHIP_TABLE}(source, to_entry_id);
   `);
+  // Added in place, not by a rebuild: the harvest dates in this table are recorded nowhere else.
+  const stamped = handle
+    .prepare(
+      `SELECT 1 FROM pragma_table_info('${SOURCE_HARVEST_TABLE}') WHERE name = 'parser_stamp'`,
+    )
+    .get();
+  if (!stamped) handle.exec(`ALTER TABLE ${SOURCE_HARVEST_TABLE} ADD COLUMN parser_stamp TEXT`);
 }
 
 /**
@@ -332,6 +350,16 @@ export function dropNameIndex(handle: SqliteHandle): void {
   handle.exec(
     `DROP TABLE IF EXISTS ${NAME_SUPPLEMENT_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_BLOCKING_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_TABLE};`,
   );
+}
+
+/**
+ * Drop the identifier index, for {@link ensureDesignationAuxSchema} to recreate.
+ * Like the name index, a table in the shape an earlier release wrote is rebuilt
+ * from scratch — and must be, before that DDL runs: it indexes `number_key`,
+ * which releases through 0.8.0 did not create.
+ */
+export function dropIdentifierIndex(handle: SqliteHandle): void {
+  handle.exec(`DROP TABLE IF EXISTS ${IDENTIFIER_TABLE}`);
 }
 
 /**

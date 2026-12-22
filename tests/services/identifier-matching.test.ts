@@ -8,12 +8,15 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  identifierCategory,
   identifierKey,
   identifierProbes,
+  publishedKeys,
 } from '@/services/screening/identifier-matching.js';
 
-describe('identifierCategory', () => {
+/** The category of a published label, over a value that names none unless one is given. */
+const identifierCategory = (label: string, value = 'X1') => publishedKeys(label, value).category;
+
+describe('the category of a published identifier', () => {
   it.each([
     ['Vessel Registration Identification', 'imo'],
     ['IMO Number', 'imo'],
@@ -34,6 +37,25 @@ describe('identifierCategory', () => {
     ['National Identifier', 'national_id'],
     ['National Identification Number', 'national_id'],
     ['Tazkira National ID Card', 'national_id'],
+    // Personal identity numbers OFAC publishes under their local names.
+    ['C.U.R.P.', 'national_id'],
+    ['Cedula No.', 'national_id'],
+    ['D.N.I.', 'national_id'],
+    ['National Foreign ID Number', 'national_id'],
+    ['Personal ID Card', 'national_id'],
+    ['C.U.I.', 'national_id'],
+    ['Turkish Identification Number', 'national_id'],
+    ["Citizen's Card Number", 'national_id'],
+    ['SSN', 'national_id'],
+    ['Numero de Identidad', 'national_id'],
+    ['Kenyan ID No.', 'national_id'],
+    ['Moroccan Personal ID No.', 'national_id'],
+    ['Bosnian Personal ID No.', 'national_id'],
+    ['CNP (Personal Numerical Code)', 'national_id'],
+    ['N.I.E.', 'national_id'],
+    ['Tarjeta de Identidad', 'national_id'],
+    ['Federal ID Card', 'national_id'],
+    ['Social Security Number', 'national_id'],
   ])('maps the published label %j to %s', (label, category) => {
     expect(identifierCategory(label)).toBe(category);
   });
@@ -51,6 +73,40 @@ describe('identifierCategory', () => {
     'Email Address',
     'Temporary Travel Document',
     'Digital Currency Address - ',
+    // Tax numbers.
+    'R.F.C.',
+    'RFC',
+    'C.U.I.T.',
+    'NIT #',
+    'Italian Fiscal Code',
+    // Labels that also, or mostly, carry company numbers.
+    'Identification Number',
+    'UAE Identification',
+    'Other identification number',
+    'United Nations Social Security Number',
+    // Electoral registers.
+    'I.F.E.',
+    'Credencial electoral',
+    'Electoral Registry No.',
+    'LE Number',
+    'Election Card Number',
+    // Residence and refugee status, and documents that aren't an identity number.
+    'Residency Number',
+    "Resident's Permit",
+    'Refugee ID Card',
+    'Stateless Person ID Card',
+    'Romanian Permanent Resident',
+    'C.U.I.P.',
+    'Birth Certificate Number',
+    'Birth certificate',
+    "Driver's License No.",
+    'Driving licence',
+    'Pilot License Number',
+    'Cartilla de Servicio Militar Nacional',
+    'Military Registration Number',
+    'Travel Document Number',
+    'Refugee Travel Document',
+    "Seafarer's Identification Document",
   ])('files %j under other', (label) => {
     expect(identifierCategory(label)).toBe('other');
   });
@@ -71,7 +127,45 @@ describe('identifierCategory', () => {
   });
 });
 
+describe('publishedKeys', () => {
+  it.each([
+    ['National Identifier', 'INN: 673007530451', 'national_id', 'INN673007530451', '673007530451'],
+    [
+      'Passport',
+      'Libyan Passport No. 96/184442',
+      'passport',
+      'LIBYANPASSPORTNO96184442',
+      '96184442',
+    ],
+    ['Business Registration Number', 'BIC 044525204', 'other', 'BIC044525204', '044525204'],
+  ])(
+    'keys %s %j under the whole value and the number alone',
+    (label, value, category, key, numberKey) => {
+      expect(publishedKeys(label, value)).toEqual({ category, key, numberKey });
+    },
+  );
+
+  it.each([
+    ['Business Registration Number', 'SWIFT CODE: BADJRUMM', 'swift_bic', 'BADJRUMM'],
+    ['Vessel Registration Identification', 'IMO 9187629', 'imo', '9187629'],
+    ['Tax ID No.', '7831000122', 'other', '7831000122'],
+    ['Phone Number', 'Fax +7 (495) 967-8133', 'other', 'FAX74959678133'],
+    ['Fax Number', 'Tel. No. 74959678133', 'other', 'TELNO74959678133'],
+    ['Website', 'https: //site.example/1', 'other', 'HTTPSSITEEXAMPLE1'],
+    ['Email Address', 'Email: a1@site.example', 'other', 'EMAILA1@SITEEXAMPLE'],
+  ])('keys %s %j once', (label, value, category, key) => {
+    expect(publishedKeys(label, value)).toEqual({ category, key });
+  });
+});
+
 describe('identifierKey', () => {
+  it('drops every dash, `,:#()+`, and characters that print as nothing', () => {
+    expect(identifierKey('national_id', 'K357514(4)')).toBe('K3575144');
+    expect(identifierKey('other', '+7 (495)\u{2013}718\u{2212}84\u{2011}11')).toBe('74957188411');
+    expect(identifierKey('other', 'BE 454,419,759')).toBe('BE454419759');
+    expect(identifierKey('passport', '\u{FEFF}L\u{200B}19\u{AD}16\u{2060}09')).toBe('L191609');
+  });
+
   it('folds case, spacing, and the separators - . / for every non-wallet category', () => {
     expect(identifierKey('passport', ' l 191-609 ')).toBe('L191609');
     expect(identifierKey('national_id', 'V-6.557.495')).toBe(identifierKey('other', 'V6557495'));

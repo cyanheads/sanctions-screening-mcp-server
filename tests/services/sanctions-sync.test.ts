@@ -35,9 +35,9 @@ import {
 } from '@/services/screening/schema.js';
 import {
   buildScreeningService,
-  type SanctionsFreshness,
   type ScreeningService,
 } from '@/services/screening/screening-service.js';
+import type { SanctionsFreshness } from '@/services/screening/source-harvest.js';
 import {
   type NormalizedDesignation,
   SOURCE_CODES,

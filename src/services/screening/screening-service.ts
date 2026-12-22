@@ -30,14 +30,38 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
 import { poolCandidates } from '@/services/screening/candidate-pool.js';
-import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
+import {
+  type ListDesignationsOptions,
+  type ListDesignationsResult,
+  listDesignations,
+} from '@/services/screening/designation-listing.js';
+import {
+  compareDesignationIdentity,
+  compareNumericId,
+  completeOfacSources,
+  groupOfacCopies,
+  selectedSources,
+} from '@/services/screening/designation-parties.js';
+import {
+  identifierIndexStale,
+  matchingRows,
+  prepareIdentifierInsert,
+  rebuildIdentifierIndex,
+  writeIdentifierStamp,
+  writeIdentifiers,
+} from '@/services/screening/identifier-index.js';
 import {
   type IdentifierCategory,
-  type IdentifierType,
-  identifierCategory,
-  identifierKey,
   identifierProbes,
+  mergeIdentifiers,
 } from '@/services/screening/identifier-matching.js';
+import {
+  builtFor,
+  DESIGNATION_READ_SLICE,
+  type DesignationPayloadRow,
+  syncStamp,
+  walkDesignations,
+} from '@/services/screening/index-build.js';
 import {
   createSanctionsSync,
   type DeferredColumns,
@@ -54,7 +78,6 @@ import {
   ensureDesignationAuxSchema,
   ensureLeiAuxSchema,
   hasLeiNameNormalizedIndex,
-  IDENTIFIER_STAMP_TABLE,
   IDENTIFIER_TABLE,
   LEI_ENTITY_STATUS_STAMP_TABLE,
   LEI_ENTITY_TABLE,
@@ -73,12 +96,19 @@ import {
   NAME_INDEX_STAMP_TABLE,
   NAME_SUPPLEMENT_FTS_TABLE,
   NAME_TABLE,
-  SOURCE_HARVEST_TABLE,
 } from '@/services/screening/schema.js';
+import {
+  readHarvestStates,
+  readSanctionsFreshness,
+  type SanctionsFreshness,
+  type SourceHarvestState,
+  writeHarvestOutcomes,
+} from '@/services/screening/source-harvest.js';
 import {
   buildFtsMatch,
   buildLegalFormFtsMatch,
   comparisonForms,
+  completionWords,
   deletionSignatures,
   doubleMetaphone,
   fold,
@@ -90,11 +120,13 @@ import {
   nativeWords,
   oneToOneCoverage,
   queryWords,
+  type ScoringToken,
   scoreTokenPairs,
   scoringQuery,
   soundKeys,
   splitOnStoplist,
   tokenize,
+  withoutOpenings,
 } from '@/services/screening/text-matching.js';
 import type {
   DesignationPayload,
@@ -106,7 +138,6 @@ import type {
   LeiEntityRecord,
   LeiMatch,
   LeiRelationshipChange,
-  ListedDesignation,
   MatchMode,
   NameRecord,
   NormalizedDesignation,
@@ -119,12 +150,7 @@ import type {
   ScreeningHit,
   SourceCode,
 } from '@/services/screening/types.js';
-import {
-  isOfacSource,
-  LEGAL_NAME_TYPE,
-  SOURCE_CODES,
-  UNKNOWN_NAME_TYPE,
-} from '@/services/screening/types.js';
+import { LEGAL_NAME_TYPE, SOURCE_CODES, UNKNOWN_NAME_TYPE } from '@/services/screening/types.js';
 
 /** A loaded source's provenance + freshness, surfaced by `sanctions_list_sources`. */
 export interface SourceStatus {
@@ -141,46 +167,6 @@ export interface MirrorReadiness {
   ready: boolean;
   status: string;
   total: number;
-}
-
-/** One sanctions list's recorded harvest, from {@link ScreeningService.sanctionsFreshness}. */
-export interface SourceFreshness {
-  code: SourceCode;
-  /**
-   * When the list's last successful harvest completed (UTC ISO 8601). Absent
-   * until a run of this release harvests the list — a mirror an earlier release
-   * wrote records none.
-   */
-  lastHarvestedAt?: string;
-  /**
-   * The publisher's date on the document that harvest read, ISO 8601 at the
-   * precision and offset published (a date stays `YYYY-MM-DD`). Absent with
-   * {@link lastHarvestedAt}, or when that document carried no date this server
-   * reads.
-   */
-  publishedAt?: string;
-}
-
-/**
- * The last sanctions refresh, as the framework sync state records it: `pending`
- * (never run), `in_progress` (running, until its index rebuild commits, or
- * killed while running), `complete` (every list harvested), or `error`. `startedAt` is that run's start, present
- * on every state a run wrote. On `error`, `failedSources` names the lists whose
- * harvest failed in the run that started at `startedAt`, in registry order —
- * empty when the run ended for another reason (a caller abort or time bound),
- * and absent when no list's outcome was recorded for that run (its index rebuild
- * failed, or an earlier release made it).
- */
-export type SanctionsLastRefresh =
-  | { status: 'pending' }
-  | { startedAt?: string; status: 'complete' | 'in_progress' }
-  | { failedSources?: SourceCode[]; startedAt?: string; status: 'error' };
-
-/** Per-list freshness and the last refresh, from {@link ScreeningService.sanctionsFreshness}. */
-export interface SanctionsFreshness {
-  lastRefresh: SanctionsLastRefresh;
-  /** One row per {@link SOURCE_CODES} entry, in that order. */
-  sources: SourceFreshness[];
 }
 
 /**
@@ -240,17 +226,19 @@ export interface ScreenNameOptions {
 
 /** Result of a screening pass — hits plus how matching ran. */
 export interface ScreenNameResult {
-  /** True when a strict pass returned nothing on every selected list and fuzzy was attempted. */
+  /** True when a strict pass settled no selected list and a full fuzzy pass ran. */
   fuzzyFallbackTriggered: boolean;
   /**
    * The selected lists the fuzzy pass or the romanized read searched, in
    * {@link SOURCE_CODES} order; absent when neither ran. Every selected list in
-   * fuzzy mode or after a strict pass that found nothing; otherwise the lists
-   * strict found nothing on, plus the UK and UN lists for a query holding a
-   * letter outside the Latin script, whose candidates are kept only when they
-   * give every distinctive query word a word of their own — and, for a query with a romanization,
-   * every other list strict found something on, whose names are kept only when
-   * one of their forms holds a whole romanized word for each native word.
+   * fuzzy mode or after a strict pass that settled none; otherwise the lists
+   * strict found nothing on or reached only by reading letters as a legal form
+   * (`S.A.` as `SA`), plus the UK and UN lists for a query holding a letter
+   * outside the Latin script, whose candidates are kept only when they give every
+   * distinctive query word a word of their own — and, for a query with a
+   * romanization, every other list strict found something on, whose names are
+   * kept only when one of their forms holds a whole romanized word for each
+   * native word.
    */
   fuzzySources?: SourceCode[];
   hits: ScreeningHit[];
@@ -363,25 +351,6 @@ export interface IdentifierHit {
   sources: SourceCode[];
 }
 
-/** Options for {@link ScreeningService.listDesignations}. */
-export interface ListDesignationsOptions {
-  /** Require at least one published identifier in this category. */
-  identifierType?: IdentifierType;
-  limit: number;
-  /** Zero-based index of the first designation to return; defaults to 0. */
-  offset?: number;
-  /** Trimmed, case-insensitive exact match on one per-source program element. */
-  program?: string;
-  sources: SourceCode[];
-}
-
-/** Result of a paged designation listing. */
-export interface ListDesignationsResult {
-  designations: ListedDesignation[];
-  /** Total matching designations across all pages (OFAC copies collapsed). */
-  totalAvailable: number;
-}
-
 /** Internal row shape from the `name` join used during matching. */
 interface NameJoinRow {
   designation_date: string | null;
@@ -413,6 +382,7 @@ interface IdentifierJoinRow {
   source: string;
   source_entry_id: string;
   type: string;
+  validity: string | null;
   value: string;
 }
 
@@ -496,15 +466,6 @@ const LEGACY_LEI_FUZZY_ROWS_PER_PREFIX = 200;
  * the longest words for 50, and all of them for 95.
  */
 export const LEGACY_LEI_FUZZY_PREFIX_SCANS = 3;
-
-/**
- * Designation rows read per keyset slice by the index rebuilds
- * ({@link ScreeningService.rebuildSearchIndexes}, the identifier rebuild on open) and
- * {@link ScreeningService.staleDesignationIds}. Bounds the rows (and, for the
- * rebuilds, their JSON payloads) resident at once — the whole corpus was
- * previously materialized.
- */
-const DESIGNATION_READ_SLICE = 2000;
 
 /** A bounded strict LEI scan: its ordered results plus whether the bound bound. */
 interface BoundedScan<T> {
@@ -615,55 +576,56 @@ export class ScreeningService {
    *
    * The first open also rebuilds the identifier index from the stored payloads,
    * which hold every identifier, when the index was not built from the data now
-   * stored: a release before the index existed (0.2.0) writes designations and
-   * the name index but never touches the identifier index, so a mirror it wrote —
-   * or synced after a rollback — would otherwise answer identifier lookups from
-   * missing or stale rows, and for a screening aid an empty answer reads as a
-   * clearance. The index carries its classification version and the run it was
-   * built for ({@link syncStamp}). During a sync, an index on the current
-   * classification version serves until the rebuild the run ends with, which
-   * stamps both indexes before the run's final state commits: a first open after
-   * a finished run finds them built for it, and one whose stamp names another run
-   * follows a failed rebuild, a rollback, or an earlier release.
+   * stored or under the current rules ({@link identifierIndexStale}): a release
+   * before the index existed (0.2.0) writes designations and the name index but
+   * never touches the identifier index, so a mirror it wrote — or synced after a
+   * rollback — would otherwise answer identifier lookups from missing or stale
+   * rows, and for a screening aid an empty answer reads as a clearance. The
+   * index carries its rules' version and the run it was built for
+   * ({@link syncStamp}), read before any DDL runs, since an earlier release's
+   * table lacks columns that DDL indexes. During a sync, an index on the current
+   * version serves until the rebuild the run ends with, which stamps both
+   * indexes before the run's final state commits: a first open after a finished
+   * run finds them built for it, and one whose stamp names another run follows a
+   * failed rebuild, a rollback, or an earlier release.
    *
    * The name index follows the same rule, under its own stamp, which only this
    * release and later ones write. An earlier release reads `name_fts` alone and
    * writes names without the suffix terms fuzzy blocking reads, so a mirror it
    * wrote, or wrote to after a rollback, carries no stamp or a stale one, and the
    * first open rebuilds the whole name index and its FTS indexes from the stored
-   * designations, in one transaction with creating any part of it that is
-   * missing, before any screen reads it.
+   * designations. Both rebuilds share one transaction with creating any part of
+   * either index that is missing, before any screen reads it.
    */
   private async designationHandle(): Promise<SqliteHandle> {
     const raw = await this.designationMirror.raw();
     if (!this.designationAuxReady) {
       const state = await this.designationMirror.store.readState();
-      const stamp = syncStamp(state);
-      const namesRebuilt = raw.transaction(() => {
-        ensureDesignationAuxSchema(raw);
+      /**
+       * An open that has to rebuild takes the write lock before it reads. Two
+       * processes opening one upgraded file then queue, and the second finds the
+       * first's stamp; a transaction that read first would fail on that commit
+       * the moment it wrote. An open with nothing to rebuild takes no lock.
+       */
+      const mode = identifierIndexStale(raw, state) ? 'immediate' : 'deferred';
+      const { identifiersRebuilt, namesRebuilt } = raw.transaction(() => {
+        const identifiersStale = identifierIndexStale(raw, state);
+        if (identifiersStale) rebuildIdentifierIndex(raw, state);
+        else ensureDesignationAuxSchema(raw);
         const built = nameIndexStamp(raw);
-        if (
+        const namesCurrent =
           built?.startsWith(NAME_STAMP_VERSION) &&
-          (builtFor(built, NAME_STAMP_VERSION, state) || state.status === 'in_progress')
-        ) {
-          return false;
-        }
-        rebuildNameIndex(raw, stamp);
-        return true;
-      });
+          (builtFor(built, NAME_STAMP_VERSION, state) || state.status === 'in_progress');
+        if (!namesCurrent) rebuildNameIndex(raw, syncStamp(state));
+        return { identifiersRebuilt: identifiersStale, namesRebuilt: !namesCurrent };
+      }, mode);
       if (namesRebuilt) {
         logger.info(
           'Sanctions mirror — name index rebuilt from the stored designations',
           requestContextService.createRequestContext({ operation: 'mirror.nameIndexRebuild' }),
         );
       }
-      const builtIdentifiers = identifierStamp(raw);
-      const stale =
-        !builtIdentifiers?.startsWith(IDENTIFIER_STAMP_VERSION) ||
-        (state.status !== 'in_progress' &&
-          !builtFor(builtIdentifiers, IDENTIFIER_STAMP_VERSION, state));
-      if (stale || identifierIndexUnbuilt(raw)) {
-        raw.transaction(() => rebuildIdentifierIndex(raw, stamp));
+      if (identifiersRebuilt) {
         logger.info(
           'Sanctions mirror — identifier index rebuilt from the stored designations',
           requestContextService.createRequestContext({ operation: 'mirror.identifierBackfill' }),
@@ -1283,13 +1245,15 @@ export class ScreeningService {
    * then all-tokens-present (FTS5), a legal form counting in any spelling of
    * the same form (`LEGAL_FORM_SPELLINGS`). A fuzzy pass adds Jaro-Winkler + phonetic
    * scoring against the per-alias index: over every selected list in fuzzy mode,
-   * or in strict mode when strict found nothing on any of them, and otherwise
-   * over just the lists strict found nothing on — and the UK and UN lists either
-   * way for a query holding a letter outside the Latin script — keeping only the candidates
-   * that give every distinctive query word a word of their own, by spelling or by
-   * sound (see {@link ScreenNameResult.fuzzySources}). Beside them, a strict screen of a
-   * query with a romanization reads every other list strict found something on for
-   * the names holding a whole romanized word for each native word ({@link runRomanizedRead}).
+   * or in strict mode when no strict hit settles one ({@link runStrict}), and otherwise
+   * over just the lists strict found nothing on or reached only by reading letters
+   * as a legal form — and the UK and UN lists either way for a query holding a
+   * letter outside the Latin script — keeping only the candidates that give every
+   * distinctive query word a word of their own, by spelling or by sound (see
+   * {@link ScreenNameResult.fuzzySources}). Beside them, a strict screen of a
+   * query with a romanization reads every other list strict found something on
+   * for the names holding a whole romanized word for each native word
+   * ({@link runRomanizedRead}).
    */
   async screenName(opts: ScreenNameOptions, ctx: Context): Promise<ScreenNameResult> {
     const normalizedQuery = fold(opts.query);
@@ -1309,23 +1273,26 @@ export class ScreeningService {
 
     // Step 1+2: exact-normalized, then strict all-tokens-present (FTS5 AND), a
     // legal form matching any spelling of the same form.
-    const strictHits = this.runStrict(handle, { normalizedQuery, sourceFilter, typeFilter });
+    const { hits: strictHits, settledSources } = this.runStrict(handle, {
+      normalizedQuery,
+      sourceFilter,
+      typeFilter,
+    });
 
     // The lists step 3 searches. Explicit fuzzy searches every selected list, and
-    // so does strict when it found nothing on any of them. Otherwise strict is
+    // so does strict when no strict hit settles any of them. Otherwise strict is
     // completed list by list: one fuzzy pass over the lists no strict hit settles.
     // The pass pools each list on its own (see runFuzzy), so a list's candidates
     // never depend on which other lists were selected. The internal
     // cross-reference screens (autoFallback false) search none.
     //
-    // A strict hit settles its list, except the UK and UN lists for a query
+    // A strict hit settles its list, unless it was reached only by reading letters
+    // as a legal form (see runStrict), and except the UK and UN lists for a query
     // holding a letter of another script (see NATIVE_NAME_COMPLETED). The folded
     // query is the one strict read.
     const otherScript = hasOtherScriptLetter(normalizedQuery);
     const settled = new Set(
-      strictHits
-        .map((hit) => hit.source)
-        .filter((code) => !(otherScript && NATIVE_NAME_COMPLETED.has(code))),
+      [...settledSources].filter((code) => !(otherScript && NATIVE_NAME_COMPLETED.has(code))),
     );
     const fuzzySources =
       queryTokens.length === 0
@@ -1335,11 +1302,13 @@ export class ScreeningService {
           : opts.autoFallback === false
             ? []
             : selected.filter((code) => !settled.has(code));
-    // A completion beside strict hits keeps only the candidates that give every
+    // A completion beside a settled list keeps only the candidates that give every
     // distinctive query word a word of their own, by spelling or by sound — the
     // fuzzy analogue of strict's all-tokens rule: the same name, spelled
-    // differently, on a list strict missed.
-    const completion = opts.matchMode === 'strict' && strictHits.length > 0;
+    // differently, on a list strict missed. Hits that only read letters as a legal
+    // form leave the pass whole: `Tupolev AS` meets `Tupolev, a. s.`, and the Tupolev
+    // listed as a public joint stock company holds no word for `as`.
+    const completion = opts.matchMode === 'strict' && settledSources.size > 0;
 
     // The lists a strict hit settled still hold the records published only in
     // transliteration, which strict, reading the name in its own script, never
@@ -1436,6 +1405,12 @@ export class ScreeningService {
    * a legal form present in any spelling of the same form. Unbounded — the most
    * common token on the lists reaches 6,940 of 102,467 alias rows — so the set it
    * returns is the whole strict set.
+   *
+   * `settledSources` are the lists whose strict hits need no completion: those with
+   * a hit that holds without reading letters as a form. `SA` meets `S.A.` as the
+   * company form, but may be a person's initials: `SA Lebedev` reaches an institute
+   * named after S.A. Lebedev, which must not hide the Sergei Anatolyevich Lebedev on
+   * the same list.
    */
   private runStrict(
     handle: SqliteHandle,
@@ -1444,11 +1419,12 @@ export class ScreeningService {
       sourceFilter: string;
       typeFilter: string;
     },
-  ): ScreeningHit[] {
+  ): { hits: ScreeningHit[]; settledSources: Set<SourceCode> } {
+    const settledSources = new Set<SourceCode>();
     // Every query token, against `name_fts`, which holds fold tokens alone: the
     // suffix and phonetic terms live in the blocking index and never widen a strict hit.
     const match = buildFtsMatch(args.normalizedQuery);
-    if (!match) return [];
+    if (!match) return { hits: [], settledSources };
 
     // FTS over the name index; join back to name + designation.
     const namesMatching = handle.prepare<NameJoinRow>(
@@ -1470,41 +1446,57 @@ export class ScreeningService {
       if (!existing || (isExact && existing.matchType !== 'exact')) {
         byDesignation.set(row.designation_id, hit);
       }
+      settledSources.add(hit.source);
     }
 
     // Then the names a legal-form spelling alone keeps out. The query and each
     // name are read the same way: a public-company spelling of PLC reads as
-    // `plc` in one reading and word by word in the other. The widened
-    // expression reaches every spelling of each form in either query reading, a
-    // multi-word one only as adjacent words; a name it reaches is kept only when
+    // `plc` in one reading and word by word in another, and `S.A.` as `sa` and
+    // as two initials. The widened expression reaches every spelling of each form
+    // in any query reading, a multi-word one only as adjacent words; a name it
+    // reaches is kept only when
     // one of its readings holds every token of one query reading, so a word
     // inside a longer form (`company` in `joint stock company`) never stands in
-    // for the form, and no reading borrows a token from the other. So
+    // for the form, and no reading borrows a token from another. So
     // `Public Company Limited` meets a `PLC` query and a `Ltd` one, never
     // `PLC Ltd`, and the query `X Public Company Limited` meets `X PLC` and
-    // `X Public Co Ltd` alike.
+    // `X Public Co Ltd` alike. A person has no legal form, so letters on either
+    // side of a person's name are initials: `S.A. Hassan` never meets `Sa'id Hassan`.
     // Designations the query's own tokens already reached keep that hit as is.
-    const queryReadings = legalFormReadings(args.normalizedQuery);
-    const widened = queryReadings
+    const queryReadings = {
+      form: legalFormReadings(args.normalizedQuery),
+      initials: legalFormReadings(args.normalizedQuery, 'initials'),
+    };
+    const widened = queryReadings.form
       .flatMap((reading) => buildLegalFormFtsMatch(reading) ?? [])
       .map((expression) => `(${expression})`)
       .join(' OR ');
+    /** Whether a name and the query meet when both read letters as `letters` says. */
+    const meets = (name: string, letters: 'form' | 'initials') =>
+      legalFormReadings(name, letters).some((reading) => {
+        const nameForms = new Set(reading);
+        return queryReadings[letters].some((query) => query.every((token) => nameForms.has(token)));
+      });
     if (widened) {
       for (const row of namesMatching.all(widened)) {
-        if (byDesignation.has(row.designation_id)) continue;
-        const holdsQueryForms = legalFormReadings(row.normalized).some((reading) => {
-          const nameForms = new Set(reading);
-          return queryReadings.some((query) => query.every((token) => nameForms.has(token)));
-        });
-        if (holdsQueryForms) byDesignation.set(row.designation_id, this.rowToHit(row, 'strong'));
+        const held = byDesignation.has(row.designation_id);
+        const source = row.source as SourceCode;
+        if (held && settledSources.has(source)) continue;
+        const withoutLetters = meets(row.normalized, 'initials');
+        if (withoutLetters) settledSources.add(source);
+        if (held) continue;
+        if (withoutLetters || (row.entity_type !== 'person' && meets(row.normalized, 'form'))) {
+          byDesignation.set(row.designation_id, this.rowToHit(row, 'strong'));
+        }
       }
     }
     // Exact hits first, then strong; designation identity breaks same-band ties.
     // Identity is the total order pagination needs — without it, tied hits fall back
     // to incidental row-arrival/Map-insertion order and pages could overlap or drop rows.
-    return [...byDesignation.values()].sort(
+    const hits = [...byDesignation.values()].sort(
       (a, b) => matchRank(b.matchType) - matchRank(a.matchType) || compareDesignationIdentity(a, b),
     );
+    return { hits, settledSources };
   }
 
   /**
@@ -1524,7 +1516,8 @@ export class ScreeningService {
    * prefix only pairs with a block that did not fit. With `fullCoverage`, a
    * candidate must also give every distinct distinctive query word a name word
    * of its own, by spelling or by sound ({@link oneToOneCoverage}), and every
-   * word by spelling when all are stoplisted.
+   * word by spelling when all are stoplisted; the letters of a stoplisted legal
+   * form need none in a name that holds every other word exactly.
    */
   private runFuzzy(
     handle: SqliteHandle,
@@ -1650,23 +1643,29 @@ export class ScreeningService {
     // when identical or for a one-letter word, and a sound match only at
     // SOUND_MIN_SIMILARITY or above. A romanized token's word is the native word
     // it romanizes (`nativeWords`), so `Мэр Мер`, romanized `mer mer`, needs two.
+    // The letters of a stoplisted legal form (`B.V.`) may go without when the name
+    // holds every other word exactly (`completionWords`): the same company listed
+    // without its form. By similarity alone, one near word would complete it.
     // `scoreTokenPairs` applies the same one-to-one matching, stoplist rule
     // (without the one-letter carve-out), and sound floor to admission and the
     // surfaced coverage; `requiredCoverage` caps at distinct distinctive words so
     // repeated-word queries still admit records holding each word once.
     const soundKey = soundKeys();
-    const distinctWords = new Set(distinctive).size;
-    const queries = queryForms.map((normalized) => {
-      const tokens = tokenize(normalized);
-      const scoring = scoringQuery(tokens, nativeWords(args.queryTokens, tokens));
+    const native = scoringQuery(args.queryTokens);
+    const queries = scoringForms(args.rawQuery, args.queryTokens).map(({ normalized, scoring }) => {
       // A comparison form needs as many words as the query: a romanization that
       // drops one (`ъ` alone) never completes on fewer.
-      const completionWords = Math.max(queryWords(scoring).length, distinctWords);
+      const wordCount = Math.max(queryWords(scoring).length, queryWords(native).length);
+      const besideForm = completionWords(scoring);
+      const holdsBesideForm = besideForm.length >= completionWords(native).length;
       return {
         normalized,
-        completionWords,
-        required: requiredCoverage(args.queryTokens.length, completionWords),
-        scoring,
+        completes: (held: readonly ScoringToken[], nameTokens: readonly string[]) =>
+          oneToOneCoverage(held, nameTokens, args.minScore, soundKey) >= wordCount ||
+          (holdsBesideForm && holdsEveryWord(besideForm, nameTokens)),
+        required: requiredCoverage(args.queryTokens.length, wordCount),
+        // The CSL lists type no party, so an untyped name may be a person's.
+        scoring: { personal: scoring, impersonal: withoutOpenings(scoring) },
       };
     });
     const scored: ScreeningHit[] = [];
@@ -1676,15 +1675,11 @@ export class ScreeningService {
         normalized,
         tokens: tokenize(normalized),
       }));
+      const personal = row.entity_type === 'person' || row.entity_type === 'unknown';
       for (const query of queries) {
+        const scoring = personal ? query.scoring.personal : query.scoring.impersonal;
         for (const name of names) {
-          if (
-            args.fullCoverage &&
-            oneToOneCoverage(query.scoring, name.tokens, args.minScore, soundKey) <
-              query.completionWords
-          ) {
-            continue;
-          }
+          if (args.fullCoverage && !query.completes(scoring, name.tokens)) continue;
           // Coverage of every query token is the surfaced ranking key; the token arm
           // counts the distinctive ones covered by spelling only, and they are every
           // token unless the query carries a stoplisted one.
@@ -1693,7 +1688,7 @@ export class ScreeningService {
             covered,
             distinctiveCovered,
             phonetic,
-          } = scoreTokenPairs(query.scoring, name.tokens, args.minScore, soundKey);
+          } = scoreTokenPairs(scoring, name.tokens, args.minScore, soundKey);
           const wholeScore = jaroWinkler(query.normalized, name.normalized);
 
           if (
@@ -1792,10 +1787,7 @@ export class ScreeningService {
       nativeWords(args.queryTokens, args.romanizedTokens),
     );
     const soundKey = soundKeys();
-    const queries = comparisonForms(args.rawQuery).map((normalized) => ({
-      normalized,
-      scoring: scoringQuery(tokenize(normalized)),
-    }));
+    const queries = scoringForms(args.rawQuery, args.queryTokens);
     const byDesignation = new Map<string, ScreeningHit>();
     for (const row of rows) {
       if (args.strictIds.has(row.designation_id)) continue;
@@ -2142,16 +2134,17 @@ export class ScreeningService {
     if (probes.length === 0) return [];
     const handle = await this.designationHandle();
     const selected = selectedSources(opts.sources);
+    const matching = matchingRows(probes);
     const rows = handle
       .prepare<IdentifierJoinRow>(
-        `SELECT i.designation_id, i.type, i.value, i.country,
+        `SELECT i.designation_id, i.type, i.value, i.country, i.validity,
                 d.source, d.source_entry_id, d.entity_type, d.primary_name, d.program
          FROM ${IDENTIFIER_TABLE} i
          JOIN designation d ON d.id = i.designation_id
-         WHERE (${probes.map(() => '(i.key = ? AND i.category = ?)').join(' OR ')})${this.sourceFilterClause(selected)}
+         WHERE i.rowid IN (${matching.sql})${this.sourceFilterClause(selected)}
          ORDER BY i.rowid`,
       )
-      .all(...probes.flatMap((probe) => [probe.key, probe.category]));
+      .all(...matching.params);
 
     const byDesignation = new Map<string, IdentifierHit>();
     for (const row of rows) {
@@ -2159,6 +2152,7 @@ export class ScreeningService {
         type: row.type,
         value: row.value,
         ...(row.country ? { country: row.country } : {}),
+        ...(row.validity ? { validity: row.validity } : {}),
       };
       const hit = byDesignation.get(row.designation_id);
       if (hit) {
@@ -2175,149 +2169,28 @@ export class ScreeningService {
         sources: [row.source as SourceCode],
       });
     }
-    return completeOfacSources(
-      handle,
-      groupOfacCopies([...byDesignation.values()].sort(compareDesignationIdentity)),
-      selected,
+    // Each OFAC file is refreshed on its own, so one record can publish an
+    // identifier, or a mark on one, that the other does not hold yet.
+    const parties = groupOfacCopies(
+      [...byDesignation.values()].sort(compareDesignationIdentity),
+      (kept, other) => ({
+        ...kept,
+        matchedIdentifiers: mergeIdentifiers(kept.matchedIdentifiers, other.matchedIdentifiers),
+      }),
     );
+    return completeOfacSources(handle, parties, selected);
   }
 
   // ─── Designation listing ───────────────────────────────────────────────────
 
-  /**
-   * List designations by optional `sources`, `program` (trimmed, case-insensitive
-   * exact match on one per-source program element: `", "` on OFAC, `"; "` on CSL,
-   * whole value on EU/UK/UN), and `identifierType` (requiring ≥1 published
-   * identifier in that category). Uses a two-phase thin-row scan + page hydration
-   * so full-corpus unfiltered listing stays fast, collapses shared OFAC SDN and
-   * Consolidated copies via {@link groupOfacCopies} + {@link completeOfacSources},
-   * and orders deterministically by {@link compareDesignationIdentity}.
-   */
+  /** List stored designations by the filters in `opts` — see {@link listDesignations}. */
   async listDesignations(opts: ListDesignationsOptions): Promise<ListDesignationsResult> {
-    const targetProgram = opts.program?.trim().toLowerCase();
-    if (targetProgram === '') {
-      return { designations: [], totalAvailable: 0 };
-    }
-
+    const sources = selectedSources(opts.sources);
+    const sourceFilter = this.sourceFilterClause(sources);
     const handle = await this.designationHandle();
-    const selected = selectedSources(opts.sources);
-    const sourceFilter = this.sourceFilterClause(selected);
-
-    interface ThinListedRow {
-      matchingIdentifierCount?: number;
-      source: SourceCode;
-      sourceEntryId: string;
-      sources: SourceCode[];
-    }
-
-    let rows: Array<{
-      matching_count?: number;
-      program?: string | null;
-      source: string;
-      source_entry_id: string;
-    }>;
-    if (opts.identifierType !== undefined) {
-      rows = handle
-        .prepare<{
-          matching_count: number;
-          program: string | null;
-          source: string;
-          source_entry_id: string;
-        }>(
-          `SELECT d.source, d.source_entry_id, d.program, COUNT(*) AS matching_count
-           FROM ${IDENTIFIER_TABLE} i
-           JOIN ${DESIGNATION_TABLE} d ON d.id = i.designation_id
-           WHERE i.category = ?${sourceFilter}${targetProgram !== undefined ? ' AND d.program IS NOT NULL' : ''}
-           GROUP BY i.designation_id`,
-        )
-        .all(opts.identifierType);
-    } else if (targetProgram !== undefined) {
-      rows = handle
-        .prepare<{ program: string | null; source: string; source_entry_id: string }>(
-          `SELECT d.source, d.source_entry_id, d.program
-           FROM ${DESIGNATION_TABLE} d
-           WHERE d.program IS NOT NULL${sourceFilter}`,
-        )
-        .all();
-    } else {
-      const whereClause = sourceFilter ? ` WHERE ${sourceFilter.slice(' AND '.length)}` : '';
-      rows = handle
-        .prepare<{ source: string; source_entry_id: string }>(
-          `SELECT d.source, d.source_entry_id
-           FROM ${DESIGNATION_TABLE} d${whereClause}`,
-        )
-        .all();
-    }
-
-    const candidates: ThinListedRow[] = [];
-    for (const row of rows) {
-      const source = row.source as SourceCode;
-      if (
-        targetProgram !== undefined &&
-        !programMatches(source, row.program ?? null, targetProgram)
-      ) {
-        continue;
-      }
-      candidates.push({
-        source,
-        sourceEntryId: row.source_entry_id,
-        sources: [source],
-        ...(row.matching_count !== undefined
-          ? { matchingIdentifierCount: row.matching_count }
-          : {}),
-      });
-    }
-
-    candidates.sort(compareDesignationIdentity);
-    const grouped = groupOfacCopies(candidates);
-    const totalAvailable = grouped.length;
-    const offset = opts.offset ?? 0;
-    const page = grouped.slice(offset, offset + opts.limit);
-    if (page.length === 0) {
-      return { designations: [], totalAvailable };
-    }
-
-    const completed = completeOfacSources(handle, page, selected);
-    const hydrated = handle
-      .prepare<{
-        designation_date: string | null;
-        entity_type: string;
-        id: string;
-        primary_name: string;
-        program: string | null;
-        reference_number: string | null;
-        source: string;
-        source_entry_id: string;
-        un_reference_number: string | null;
-      }>(
-        `SELECT id, source, source_entry_id, entity_type, primary_name,
-                reference_number, un_reference_number, program, designation_date
-         FROM ${DESIGNATION_TABLE}
-         WHERE id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify(completed.map((entry) => `${entry.source}:${entry.sourceEntryId}`)));
-
-    const byId = new Map(hydrated.map((row) => [row.id, row]));
-    const designations: ListedDesignation[] = [];
-    for (const entry of completed) {
-      const row = byId.get(`${entry.source}:${entry.sourceEntryId}`);
-      if (!row) continue;
-      designations.push({
-        source: row.source as SourceCode,
-        sourceEntryId: row.source_entry_id,
-        sources: entry.sources,
-        entityType: row.entity_type as EntityType,
-        primaryName: row.primary_name,
-        ...(row.reference_number ? { referenceNumber: row.reference_number } : {}),
-        ...(row.un_reference_number ? { unReferenceNumber: row.un_reference_number } : {}),
-        ...(row.program ? { program: row.program } : {}),
-        ...(row.designation_date ? { designationDate: row.designation_date } : {}),
-        ...(entry.matchingIdentifierCount !== undefined
-          ? { matchingIdentifierCount: entry.matchingIdentifierCount }
-          : {}),
-      });
-    }
-    return { designations, totalAvailable };
+    // One snapshot, so a refresh finishing between two of its reads can't make the
+    // rows, their total, and what is said of the program describe different data.
+    return handle.transaction(() => listDesignations(handle, { ...opts, sources }, sourceFilter));
   }
 
   // ─── LEI resolution ──────────────────────────────────────────────────────
@@ -2693,7 +2566,7 @@ export class ScreeningService {
   private rankFuzzy(candidates: LeiCandidateName[][], args: LeiFuzzyArgs): LeiMatch[] {
     const { distinctive } = splitOnStoplist(args.queryTokens);
     const required = requiredCoverage(args.queryTokens.length, new Set(distinctive).size);
-    const query = scoringQuery(args.queryTokens);
+    const query = withoutOpenings(scoringQuery(args.queryTokens));
     const scored: LeiMatch[] = [];
     for (const names of candidates) {
       let best: { covered: number; name: (typeof names)[number]; score: number } | undefined;
@@ -2830,7 +2703,10 @@ export class ScreeningService {
    */
   async sanctionsReadiness(): Promise<MirrorReadiness & SanctionsFreshness> {
     const status = await this.designationMirror.status();
-    return { ...this.toReadiness(status), ...(await this.freshnessAfter(status)) };
+    return {
+      ...this.toReadiness(status),
+      ...readSanctionsFreshness(await this.designationHandle(), status),
+    };
   }
 
   /**
@@ -2839,39 +2715,22 @@ export class ScreeningService {
    * {@link sanctionsReadiness}. A list's values are those of the last run that
    * finished it, also while another run is in progress. Read on every call; the
    * rows change only as a run's index rebuild commits, and the run reads
-   * `in_progress` until then (see {@link lastRefreshOf}).
+   * `in_progress` until then.
    */
   async sanctionsFreshness(): Promise<SanctionsFreshness> {
-    return this.freshnessAfter(await this.designationMirror.store.readState());
+    const state = await this.designationMirror.store.readState();
+    return readSanctionsFreshness(await this.designationHandle(), state);
   }
 
   /**
-   * {@link sanctionsFreshness} for `state`, which must have been read first: a
-   * run commits its rows before its final state, so rows read after the state
-   * that reports the run finished are that run's.
+   * What is known of each selected list's stored entries, for the notices a
+   * result over them carries (`harvestNotices`, `earlierParserNotices`). Call it
+   * before the screen it qualifies: a refresh that finishes in between then
+   * leaves a notice the screen no longer needed, never hides one it did.
    */
-  private async freshnessAfter(
-    state: Pick<SyncState, 'startedAt' | 'status'>,
-  ): Promise<SanctionsFreshness> {
-    const handle = await this.designationHandle();
-    const rows = handle
-      .prepare<HarvestRow>(
-        `SELECT source, harvested_at, published_at, attempt_started_at, attempt_status FROM ${SOURCE_HARVEST_TABLE}`,
-      )
-      .all();
-    const bySource = new Map(rows.map((row) => [row.source, row]));
-    return {
-      lastRefresh: lastRefreshOf(state, bySource),
-      sources: SOURCE_CODES.map((code) => {
-        const row = bySource.get(code);
-        if (!row?.harvested_at) return { code };
-        return {
-          code,
-          lastHarvestedAt: row.harvested_at,
-          ...(row.published_at ? { publishedAt: row.published_at } : {}),
-        };
-      }),
-    };
+  async harvestStates(sources: readonly SourceCode[]): Promise<SourceHarvestState[]> {
+    const state = await this.designationMirror.store.readState();
+    return readHarvestStates(await this.designationHandle(), state, sources);
   }
 
   /**
@@ -2955,6 +2814,17 @@ function prefixKey(prefix: string): string {
 /** A deletion signature is an exact term, never an FTS prefix. */
 function signatureKey(signature: string): string {
   return `signatures : "${signature}"`;
+}
+
+/** Each comparison form of a query, its tokens prepared for scoring as the native words they spell. */
+function scoringForms(
+  rawQuery: string,
+  queryTokens: readonly string[],
+): { normalized: string; scoring: ScoringToken[] }[] {
+  return comparisonForms(rawQuery).map((normalized) => {
+    const tokens = tokenize(normalized);
+    return { normalized, scoring: scoringQuery(tokens, nativeWords(queryTokens, tokens)) };
+  });
 }
 
 /**
@@ -3226,13 +3096,6 @@ function unReferencePaddings(key: string): string[] {
   return forms.filter((form) => form !== digits).map((form) => `${prefix}${form}`);
 }
 
-/** A designation row as the index rebuilds read it. */
-interface DesignationPayloadRow {
-  id: string;
-  payload: string;
-  primary_name: string;
-}
-
 /** Read corroborating details from the retained source record of each paged hit. */
 function withScreeningDetails(handle: SqliteHandle, hits: ScreeningHit[]): ScreeningHit[] {
   if (hits.length === 0) return hits;
@@ -3262,39 +3125,10 @@ function withScreeningDetails(handle: SqliteHandle, hits: ScreeningHit[]): Scree
   });
 }
 
-/**
- * Visit every stored designation with its parsed payload, in keyset slices of
- * {@link DESIGNATION_READ_SLICE} ordered by id, so only one slice of payloads is
- * resident at a time. Synchronous; the caller owns the transaction.
- */
-function walkDesignations(
-  handle: SqliteHandle,
-  visit: (row: DesignationPayloadRow, payload: DesignationPayload) => void,
-): void {
-  const slice = handle.prepare<DesignationPayloadRow>(
-    `SELECT id, primary_name, payload FROM designation
-     WHERE id > ? ORDER BY id LIMIT ${DESIGNATION_READ_SLICE}`,
-  );
-  let cursor = '';
-  for (;;) {
-    const rows = slice.all(cursor);
-    if (rows.length === 0) return;
-    for (const row of rows) visit(row, JSON.parse(row.payload) as DesignationPayload);
-    cursor = rows[rows.length - 1]?.id ?? cursor;
-  }
-}
-
 function prepareNameInsert(handle: SqliteHandle): SqliteStatement {
   return handle.prepare(
     `INSERT INTO ${NAME_TABLE} (designation_id, name, normalized, phonetic, name_type, suffix_terms, comparison_normalized, comparison_phonetic, signatures)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-}
-
-function prepareIdentifierInsert(handle: SqliteHandle): SqliteStatement {
-  return handle.prepare(
-    `INSERT INTO ${IDENTIFIER_TABLE} (designation_id, category, key, type, value, country)
-     VALUES (?, ?, ?, ?, ?, ?)`,
   );
 }
 
@@ -3356,174 +3190,6 @@ function writeNameIndexStamp(handle: SqliteHandle, stamp: string): void {
     .run(`${NAME_STAMP_VERSION}${stamp}`);
 }
 
-/** Index a designation's identifiers under their categories' keys; one that normalizes to nothing is skipped. */
-function writeIdentifiers(
-  insert: SqliteStatement,
-  designationId: string,
-  identifiers: readonly IdentifierRecord[],
-): void {
-  for (const identifier of identifiers) {
-    const category = identifierCategory(identifier.type, identifier.value);
-    const key = identifierKey(category, identifier.value);
-    if (!key) continue;
-    insert.run(
-      designationId,
-      category,
-      key,
-      identifier.type,
-      identifier.value,
-      identifier.country ?? null,
-    );
-  }
-}
-
-/**
- * The run a mirror's designation data came from, as the index stamps name it:
- * its `startedAt`, which every run records fresh and keeps through its final
- * state, so the rebuild a run ends with — taken while the run still reads
- * `in_progress` — names the run its final state describes. A state no run wrote
- * (a seeded mirror, {@link ScreeningService.markSanctionsReady}) is named by its
- * `completedAt`.
- */
-function syncStamp(state: SyncState): string {
-  return state.startedAt ?? `|${state.completedAt ?? ''}`;
-}
-
-/**
- * Whether `built`, an index stamp under the `version` build rules, records a
- * build for the run `state` describes. 0.7.0 stamped a run's indexes after its
- * final state as `startedAt|completedAt`, so a mirror it wrote names the same run
- * that way.
- */
-function builtFor(built: string, version: string, state: SyncState): boolean {
-  return (
-    built === `${version}${syncStamp(state)}` ||
-    built === `${version}${state.startedAt ?? ''}|${state.completedAt ?? ''}`
-  );
-}
-
-/** Stamp prefix for the current identifier classification rules. */
-const IDENTIFIER_STAMP_VERSION = 'v1:';
-
-/** The stamp the identifier index was last built under, or undefined when it never was. */
-function identifierStamp(handle: SqliteHandle): string | undefined {
-  return handle
-    .prepare<{ stamp: string }>(`SELECT stamp FROM ${IDENTIFIER_STAMP_TABLE} WHERE id = 1`)
-    .get()?.stamp;
-}
-
-function writeIdentifierStamp(handle: SqliteHandle, stamp: string): void {
-  handle
-    .prepare(`INSERT OR REPLACE INTO ${IDENTIFIER_STAMP_TABLE} (id, stamp) VALUES (1, ?)`)
-    .run(`${IDENTIFIER_STAMP_VERSION}${stamp}`);
-}
-
-/**
- * Record each list's result in a run under that run's `startedAt`. A harvested
- * list replaces its harvest time and publisher date; a failed one records only
- * the attempt, so both keep what its last success wrote. The caller owns the
- * transaction.
- */
-function writeHarvestOutcomes(
-  handle: SqliteHandle,
-  outcomes: readonly HarvestOutcome[],
-  startedAt: string | undefined,
-): void {
-  if (outcomes.length === 0) return;
-  const harvested = handle.prepare(
-    `INSERT INTO ${SOURCE_HARVEST_TABLE} (source, harvested_at, published_at, attempt_started_at, attempt_status) VALUES (?, ?, ?, ?, 'harvested') ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status`,
-  );
-  const failed = handle.prepare(
-    `INSERT INTO ${SOURCE_HARVEST_TABLE} (source, attempt_started_at, attempt_status) VALUES (?, ?, 'failed') ON CONFLICT(source) DO UPDATE SET attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status`,
-  );
-  for (const outcome of outcomes) {
-    if (outcome.status === 'harvested') {
-      harvested.run(
-        outcome.source,
-        outcome.harvestedAt,
-        outcome.publishedAt ?? null,
-        startedAt ?? null,
-      );
-    } else {
-      failed.run(outcome.source, startedAt ?? null);
-    }
-  }
-}
-
-/** A `source_harvest` row as stored. */
-interface HarvestRow {
-  attempt_started_at: string | null;
-  attempt_status: 'failed' | 'harvested';
-  harvested_at: string | null;
-  published_at: string | null;
-  source: string;
-}
-
-/**
- * The last refresh from the sync state, with the lists that failed in it when
- * any list's outcome was recorded under its `startedAt`.
- *
- * A run's index rebuild records its outcomes before the run writes `complete`
- * or `error` (see {@link ScreeningService.syncSanctions}), so the state reads as
- * recorded: `in_progress` until the rebuild has committed, and a final state
- * only beside that run's rows. An `error` with no row of the run is one whose
- * rebuild failed, or one an earlier release made, and names no list.
- */
-function lastRefreshOf(
-  state: Pick<SyncState, 'startedAt' | 'status'>,
-  rows: ReadonlyMap<string, HarvestRow>,
-): SanctionsLastRefresh {
-  const { startedAt, status } = state;
-  const started = startedAt ? { startedAt } : {};
-  switch (status) {
-    case 'pending':
-      return { status };
-    case 'complete':
-    case 'in_progress':
-      return { status, ...started };
-    case 'error': {
-      const ofRun = (code: string) => {
-        const row = rows.get(code);
-        return startedAt !== undefined && row?.attempt_started_at === startedAt ? row : undefined;
-      };
-      if (![...rows.keys()].some(ofRun)) return { status, ...started };
-      return {
-        status,
-        ...started,
-        failedSources: SOURCE_CODES.filter((code) => ofRun(code)?.attempt_status === 'failed'),
-      };
-    }
-    default: {
-      const unreachable: never = status;
-      throw new Error(`Unknown sanctions sync status ${String(unreachable)}`);
-    }
-  }
-}
-
-/** Rebuild the identifier index alone from the stored payloads. The caller owns the transaction. */
-function rebuildIdentifierIndex(handle: SqliteHandle, stamp: string): void {
-  handle.exec(`DELETE FROM ${IDENTIFIER_TABLE}`);
-  const insert = prepareIdentifierInsert(handle);
-  walkDesignations(handle, (row, payload) => writeIdentifiers(insert, row.id, payload.identifiers));
-  writeIdentifierStamp(handle, stamp);
-}
-
-/**
- * True when the identifier index holds nothing although a stored designation
- * publishes an identifier — a mirror written before the index existed, or one
- * whose index was never built.
- */
-function identifierIndexUnbuilt(handle: SqliteHandle): boolean {
-  if (handle.prepare(`SELECT 1 FROM ${IDENTIFIER_TABLE} LIMIT 1`).get()) return false;
-  return (
-    handle
-      .prepare(
-        `SELECT 1 FROM designation WHERE json_array_length(payload, '$.identifiers') > 0 LIMIT 1`,
-      )
-      .get() !== undefined
-  );
-}
-
 /** Rank for sorting match types (exact > strong > approximate). */
 function matchRank(type: ScreeningHit['matchType']): number {
   return type === 'exact' ? 3 : type === 'strong' ? 2 : 1;
@@ -3561,14 +3227,6 @@ function compareFuzzyRank(
   );
 }
 
-/** Compares digit runs by value, so `2677` sorts before `26079`. */
-const ENTRY_ID_COLLATOR = new Intl.Collator('en', { numeric: true });
-
-/** Numeric-aware ID order with a code-unit tie-break so zero-padded variants (`RUS0251`, `RUS251`) stay totally ordered. */
-function compareNumericId(a: string, b: string): number {
-  return ENTRY_ID_COLLATOR.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
-}
-
 interface DesignationRelationshipJoinRow {
   direction: 'from' | 'to';
   entry_id: string;
@@ -3594,146 +3252,6 @@ function compareDesignationRelationshipRows(
     compareNumericId(a.entry_id, b.entry_id) ||
     compareNumericId(a.relationship_id, b.relationship_id)
   );
-}
-
-/**
- * The identity order every designation sort ends on: source in
- * {@link SOURCE_CODES} order, then entry ID by numeric collation, then entry ID
- * by code units. Numeric collation equates zero-padded variants (`RUS0251`,
- * `RUS251`); the last key separates them, keeping the order total for offset
- * pagination. It carries no match signal — it only fixes where tied candidates fall.
- */
-export function compareDesignationIdentity(
-  a: Pick<ScreeningHit, 'source' | 'sourceEntryId'>,
-  b: Pick<ScreeningHit, 'source' | 'sourceEntryId'>,
-): number {
-  return (
-    SOURCE_CODES.indexOf(a.source) - SOURCE_CODES.indexOf(b.source) ||
-    compareNumericId(a.sourceEntryId, b.sourceEntryId)
-  );
-}
-
-/** The six BIS/State CSL lists, whose multi-program strings join on `"; "`. */
-const CSL_SOURCE_SET: ReadonlySet<SourceCode> = new Set(CSL_SOURCE_CODES);
-
-/**
- * Exact case-insensitive match of one program element split per source's join
- * delimiter (`", "` on OFAC, `"; "` on CSL, whole trimmed value on EU/UK/UN).
- * Never matches prefixes or substrings.
- */
-function programMatches(
-  source: SourceCode,
-  rawProgram: string | null,
-  normalizedTarget: string,
-): boolean {
-  if (!rawProgram) return false;
-  if (isOfacSource(source)) {
-    return rawProgram.split(', ').some((part) => part.trim().toLowerCase() === normalizedTarget);
-  }
-  if (CSL_SOURCE_SET.has(source)) {
-    return rawProgram.split('; ').some((part) => part.trim().toLowerCase() === normalizedTarget);
-  }
-  return rawProgram.trim().toLowerCase() === normalizedTarget;
-}
-
-/**
- * Fold a ranked hit list's records of one OFAC entry into one hit. OFAC
- * publishes a party on both the SDN List and a non-SDN list (SSI, NS-PLC) in
- * `SDN_ADVANCED.XML` and `CONS_ADVANCED.XML` under the same entry ID, so a
- * screen of both lists reaches one party twice. The better-ranked record — the
- * first, which is the SDN record on a tie, since every sort ends on
- * {@link compareDesignationIdentity} — keeps its position and every field, so
- * the hit is attributable to its `source`; the other record adds its list to
- * `sources`. The two records can differ (each file dates the party from its own
- * lists), and the other record stays reachable by entry ID under its own list.
- * A list holding one hit per entry is returned as is, so grouping applies only
- * when both OFAC lists were selected.
- *
- * `absorb` is for a hit that records what matched it rather than only the
- * record (the cross-reference's producers and identifiers): it folds those of
- * the other record into the kept hit. Which records group, which is kept, where
- * it sits, and `sources` stay this function's rule.
- */
-export function groupOfacCopies<
-  T extends Pick<ScreeningHit, 'source' | 'sourceEntryId' | 'sources'>,
->(ranked: readonly T[], absorb: (kept: T, other: T) => T = (kept) => kept): T[] {
-  /** Each OFAC entry's kept hit and its position in `grouped`. */
-  const groups = new Map<string, { at: number; kept: T }>();
-  const grouped: T[] = [];
-  for (const hit of ranked) {
-    const ofac = isOfacSource(hit.source);
-    const group = ofac ? groups.get(hit.sourceEntryId) : undefined;
-    if (!group) {
-      if (ofac) {
-        groups.set(hit.sourceEntryId, { at: grouped.length, kept: hit });
-      }
-      grouped.push(hit);
-      continue;
-    }
-    const { kept } = group;
-    group.kept = {
-      ...absorb(kept, hit),
-      sources: SOURCE_CODES.filter(
-        (code) => kept.sources.includes(code) || hit.sources.includes(code),
-      ),
-    };
-    grouped[group.at] = group.kept;
-  }
-  return grouped;
-}
-
-/** The other OFAC list, for an OFAC list; undefined for any other list. */
-function otherOfacList(source: SourceCode): SourceCode | undefined {
-  if (source === 'ofac_sdn') return 'ofac_consolidated';
-  if (source === 'ofac_consolidated') return 'ofac_sdn';
-  return undefined;
-}
-
-/**
- * Add the other OFAC list to each hit's `sources` when that list is selected and
- * stores the hit's entry, so `sources` names every selected list the party is
- * on. {@link groupOfacCopies} folds only the records a pass reached, and a pass
- * can reach one record of a party and not the other: the strict completion
- * skips an OFAC list strict found a hit on, a list's pool budget
- * can keep one record and leave the other, and the two files can publish
- * different names or identifiers for the party. One query covers every hit;
- * `source` and every other field stay the reached record's.
- */
-function completeOfacSources<T extends Pick<ScreeningHit, 'source' | 'sourceEntryId' | 'sources'>>(
-  handle: SqliteHandle,
-  hits: T[],
-  selected: readonly SourceCode[],
-): T[] {
-  const missing = new Map<T, SourceCode>();
-  for (const hit of hits) {
-    const other = otherOfacList(hit.source);
-    if (other && selected.includes(other) && !hit.sources.includes(other)) missing.set(hit, other);
-  }
-  if (missing.size === 0) return hits;
-  const stored = new Set(
-    handle
-      .prepare<{ id: string }>(
-        `SELECT id FROM designation WHERE id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify([...missing].map(([hit, other]) => `${other}:${hit.sourceEntryId}`)))
-      .map((row) => row.id),
-  );
-  return hits.map((hit) => {
-    const other = missing.get(hit);
-    return other && stored.has(`${other}:${hit.sourceEntryId}`)
-      ? {
-          ...hit,
-          sources: SOURCE_CODES.filter((code) => code === other || hit.sources.includes(code)),
-        }
-      : hit;
-  });
-}
-
-/** The selected lists in {@link SOURCE_CODES} order, each once; every list when none is named. */
-function selectedSources(sources: readonly SourceCode[]): SourceCode[] {
-  return sources.length > 0
-    ? SOURCE_CODES.filter((code) => sources.includes(code))
-    : [...SOURCE_CODES];
 }
 
 /**

@@ -854,6 +854,74 @@ describe('sanctions parser sparsity and alias quality', () => {
     expect(designation?.payload.datesOfBirth).toEqual([]);
   });
 
+  it('types each UK name by its AliasStrength: low quality is weak, good quality and none are aka', () => {
+    const doc = parseXml<Record<string, unknown>>(`
+      <Designations><Designation>
+        <UniqueID>AFG0009</UniqueID>
+        <Names>
+          <Name><Name6>ABDUL GHANI</Name6><NameType>Primary Name</NameType></Name>
+          <Name><Name6>BARADAR AKHUND</Name6><NameType>Alias</NameType><AliasStrength>Good quality a.k.a</AliasStrength></Name>
+          <Name><Name6>Mudir</Name6><NameType>Alias</NameType><AliasStrength>Low quality a.k.a</AliasStrength></Name>
+          <Name><Name6>GHANI</Name6><NameType>Primary Name Variation</NameType><AliasStrength>Low quality a.k.a</AliasStrength></Name>
+          <Name><Name6>Baradar</Name6><NameType>Alias</NameType><AliasStrength/></Name>
+          <Name><Name6>Brother</Name6><NameType>Alias</NameType></Name>
+        </Names>
+        <NonLatinNames><NonLatinName><NameNonLatinScript>عبدالغنی برادر</NameNonLatinScript></NonLatinName></NonLatinNames>
+        <IndividualEntityShip>Individual</IndividualEntityShip>
+      </Designation></Designations>
+    `);
+    const [designation] = parseUk(doc);
+    expect(designation?.primaryName).toBe('ABDUL GHANI');
+    expect(designation?.payload.aliases).toEqual([
+      { name: 'BARADAR AKHUND', nameType: 'aka' },
+      { name: 'Mudir', nameType: 'low-quality-aka' },
+      { name: 'GHANI', nameType: 'low-quality-aka' },
+      { name: 'Baradar', nameType: 'aka' },
+      { name: 'Brother', nameType: 'aka' },
+      { name: 'عبدالغنی برادر', nameType: 'aka' },
+    ]);
+  });
+
+  it('types a UN alias by its QUALITY: f.k.a. is a former name, Low is weak, every other value is aka', () => {
+    const doc = parseXml<Record<string, unknown>>(`
+      <CONSOLIDATED_LIST><ENTITIES><ENTITY>
+        <DATAID>690752</DATAID><FIRST_NAME>TANCHON COMMERCIAL BANK</FIRST_NAME><REFERENCE_NUMBER>KPe.003</REFERENCE_NUMBER>
+        <ENTITY_ALIAS><QUALITY>f.k.a.</QUALITY><ALIAS_NAME>CHANGGWANG CREDIT BANK</ALIAS_NAME></ENTITY_ALIAS>
+        <ENTITY_ALIAS><QUALITY>a.k.a.</QUALITY><ALIAS_NAME>Tanchon Bank</ALIAS_NAME></ENTITY_ALIAS>
+        <ENTITY_ALIAS><QUALITY>Low</QUALITY><ALIAS_NAME>TCB</ALIAS_NAME></ENTITY_ALIAS>
+        <ENTITY_ALIAS><QUALITY>Good</QUALITY><ALIAS_NAME>Danchon Bank</ALIAS_NAME></ENTITY_ALIAS>
+        <ENTITY_ALIAS><QUALITY/><ALIAS_NAME>Tanchon</ALIAS_NAME></ENTITY_ALIAS>
+      </ENTITY></ENTITIES></CONSOLIDATED_LIST>
+    `);
+    expect(parseUn(doc)[0]?.payload.aliases).toEqual([
+      { name: 'CHANGGWANG CREDIT BANK', nameType: 'fka' },
+      { name: 'Tanchon Bank', nameType: 'aka' },
+      { name: 'TCB', nameType: 'low-quality-aka' },
+      { name: 'Danchon Bank', nameType: 'aka' },
+      { name: 'Tanchon', nameType: 'aka' },
+    ]);
+  });
+
+  it('types an OFAC standard f.k.a. as a former name, unless the list calls it weak', () => {
+    const doc = parseXml<Record<string, unknown>>(`
+      <sdnList><sdnEntry>
+        <uid>9640</uid><lastName>EXAMPLE TRADING</lastName><sdnType>Entity</sdnType>
+        <akaList>
+          <aka><uid>1</uid><type>a.k.a.</type><category>strong</category><lastName>EXAMPLE CO</lastName></aka>
+          <aka><uid>2</uid><type>f.k.a.</type><category>strong</category><lastName>FORMER TRADING</lastName></aka>
+          <aka><uid>3</uid><type>f.k.a.</type><category>weak</category><lastName>FORMER</lastName></aka>
+          <aka><uid>4</uid><category>strong</category><lastName>UNTYPED</lastName></aka>
+        </akaList>
+      </sdnEntry></sdnList>
+    `);
+    expect(parseOfac(doc, 'ofac_sdn')[0]?.payload.aliases).toEqual([
+      { name: 'EXAMPLE CO', nameType: 'aka' },
+      { name: 'FORMER TRADING', nameType: 'fka' },
+      { name: 'FORMER', nameType: 'low-quality-aka' },
+      { name: 'UNTYPED', nameType: 'aka' },
+    ]);
+  });
+
   it('normalizes a sparse OFAC standard entry carrying only a uid and a surname', () => {
     const [designation] = parseOfac(
       parseXml(
@@ -1197,6 +1265,7 @@ const DETAIL_OFAC_ADVANCED_XML = `<?xml version="1.0" encoding="utf-8"?>
       <LocPartType ID="1456">POSTAL CODE</LocPartType>
     </LocPartTypeValues>
     <PartySubTypeValues><PartySubType ID="4" PartyTypeID="1">Unknown</PartySubType></PartySubTypeValues>
+    <ValidityValues><Validity ID="1">Valid</Validity><Validity ID="2">Fraudulent</Validity></ValidityValues>
   </ReferenceValueSets>
   <Locations>
     <Location ID="80">
@@ -1257,7 +1326,7 @@ const DETAIL_OFAC_ADVANCED_XML = `<?xml version="1.0" encoding="utf-8"?>
       <Comment />
       <IDRegistrationNo>TZ0981234</IDRegistrationNo>
     </IDRegDocument>
-    <IDRegDocument ID="20002" IDRegDocTypeID="1571" IdentityID="7000" ValidityID="2">
+    <IDRegDocument ID="20002" IDRegDocTypeID="1571" IdentityID="7000" ValidityID="1">
       <Comment />
       <IDRegistrationNo>TZ0981234</IDRegistrationNo>
     </IDRegDocument>
@@ -2932,7 +3001,7 @@ describe('descriptive features (issue #64)', () => {
     }
   });
 
-  it('EU, UN, and the OFAC standard schema publish no features', () => {
+  it('EU entities with no function, UN records with no DESIGNATION, and the OFAC standard schema carry no features', () => {
     for (const records of [
       parseEu(parseXml(DETAIL_EU_XML)),
       parseUn(parseXml(DETAIL_UN_XML)),
@@ -3000,6 +3069,7 @@ const MULTI_OFAC_ADVANCED_XML = `<?xml version="1.0" encoding="utf-8"?>
       <PartySubType ID="1" PartyTypeID="4">Vessel</PartySubType>
       <PartySubType ID="4" PartyTypeID="1">Unknown</PartySubType>
     </PartySubTypeValues>
+    <ValidityValues><Validity ID="1">Valid</Validity><Validity ID="2">Fraudulent</Validity></ValidityValues>
   </ReferenceValueSets>
   <Locations>
     <Location ID="1">
@@ -4602,7 +4672,7 @@ describe('UK measures and designation source; UK and EU UN references (issue #89
     expect(placeholders).not.toHaveProperty('unReferenceNumber');
   });
 
-  it('EU: unitedNationId as published, absent when empty or unpublished; still no features', () => {
+  it('EU: unitedNationId as published, absent when empty or unpublished, and never a feature', () => {
     const records = eu();
     expect(byEntryId(records, '118593')).toMatchObject({
       referenceNumber: 'EU.4801.12',
@@ -5002,7 +5072,7 @@ describe('UK entity details, statement of reasons, and last-updated date (issue 
     }
   });
 
-  it('never populates UK-only detail fields on OFAC, EU, or UN designations', () => {
+  it('never populates UK-only detail fields on other lists, nor lastUpdated on a record that publishes none', () => {
     const nonUk = [
       ...parseOfac(parseXml(MULTI_OFAC_ADVANCED_XML), 'ofac_sdn'),
       ...parseEu(parseXml(MULTI_EU_XML)),
@@ -5105,4 +5175,257 @@ describe('OFAC ProfileRelationship extraction (issue #106)', () => {
       expect(state.relationships, `OFAC chunk size ${size}`).toEqual(oracle);
     }
   });
+});
+
+// ─── Document validity: the marks OFAC and the EU put on an identifier ──────────
+
+const VALIDITY_OFAC_XML = `<Sanctions>
+  <ReferenceValueSets>
+    <AliasTypeValues><AliasType ID="1403">Name</AliasType></AliasTypeValues>
+    <CountryValues><Country ID="11143" ISO2="MX">Mexico</Country></CountryValues>
+    <IDRegDocTypeValues>
+      <IDRegDocType ID="1571">Passport</IDRegDocType>
+      <IDRegDocType ID="1626">Vessel Registration Identification</IDRegDocType>
+    </IDRegDocTypeValues>
+    <PartySubTypeValues><PartySubType ID="4" PartyTypeID="1">Unknown</PartySubType></PartySubTypeValues>
+    <ValidityValues><Validity ID="2">Valid</Validity><Validity ID="1">Fraudulent</Validity></ValidityValues>
+  </ReferenceValueSets>
+  <IDRegDocuments>
+    <IDRegDocument ID="1" IDRegDocTypeID="1571" IdentityID="6746" IssuedBy-CountryID="11143" ValidityID="1"><IDRegistrationNo>040070827</IDRegistrationNo></IDRegDocument>
+    <IDRegDocument ID="2" IDRegDocTypeID="1571" IdentityID="6746" IssuedBy-CountryID="11143" ValidityID="2"><IDRegistrationNo>040070827</IDRegistrationNo></IDRegDocument>
+    <IDRegDocument ID="3" IDRegDocTypeID="1571" IdentityID="6746" IssuedBy-CountryID="11143" ValidityID="1"><IDRegistrationNo>040070827</IDRegistrationNo></IDRegDocument>
+    <IDRegDocument ID="4" IDRegDocTypeID="1626" IdentityID="6746" ValidityID="1"><IDRegistrationNo>IMO 9187629</IDRegistrationNo></IDRegDocument>
+    <IDRegDocument ID="5" IDRegDocTypeID="1571" IdentityID="6746"><IDRegistrationNo>NO-MARK</IDRegistrationNo></IDRegDocument>
+    <IDRegDocument ID="6" IDRegDocTypeID="1571" IdentityID="6746" ValidityID="3"><IDRegistrationNo>UNDEFINED-MARK</IDRegistrationNo></IDRegDocument>
+  </IDRegDocuments>
+  <DistinctParties>${ofacParty('15002', '6746', 'EXAMPLE PARTY', [])}</DistinctParties>
+</Sanctions>`;
+
+/** One EU `<identification>` with the flags the list writes on every one, `on` set. */
+const euDocument = (number: string, ...on: string[]) => {
+  const flags = ['knownExpired', 'knownFalse', 'reportedLost', 'revokedByIssuer']
+    .map((flag) => `${flag}="${on.includes(flag)}"`)
+    .join(' ');
+  return `<identification diplomatic="false" ${flags} issuedBy="" validTo="2006-12-29" nameOnDocument="" number="${number}" identificationTypeDescription="National passport" countryDescription="KUWAIT"/>`;
+};
+
+const VALIDITY_EU_XML = `<export>
+  ${euEntity('537', 'person', [
+    euAlias('Example Person'),
+    euDocument('347834', 'knownExpired'),
+    euDocument('347834'),
+    euDocument('A-333602', 'revokedByIssuer'),
+    euDocument('20645897', 'knownFalse'),
+    euDocument('LOST-1', 'reportedLost'),
+    euDocument('BOTH-1', 'revokedByIssuer', 'knownExpired'),
+    '<identification number="FLAGLESS" identificationTypeDescription="National passport" countryDescription="UNKNOWN"/>',
+  ])}
+</export>`;
+
+describe('document validity', () => {
+  const passport = (value: string, validity?: string) => ({
+    type: 'Passport',
+    value,
+    country: 'Mexico',
+    ...(validity ? { validity } : {}),
+  });
+
+  it('OFAC: maps ValidityID by the label its own file gives it, on documents and vessel numbers alike', () => {
+    const [party] = parseOfac(parseXml(VALIDITY_OFAC_XML), 'ofac_sdn');
+    expect(party?.payload.identifiers).toEqual([
+      passport('040070827', 'Fraudulent'),
+      // The same number published once marked and once valid stays two identifiers.
+      passport('040070827'),
+      {
+        type: 'Vessel Registration Identification',
+        value: 'IMO 9187629',
+        validity: 'Fraudulent',
+      },
+      { type: 'Passport', value: 'NO-MARK' },
+      // An ID the file never defines is not known to mean valid.
+      { type: 'Passport', value: 'UNDEFINED-MARK', validity: 'unknown (ValidityID 3)' },
+    ]);
+  });
+
+  it('EU: names each flag that is set, several joined, and never reads an expiry date as a mark', () => {
+    const kuwait = (value: string, validity?: string) => ({
+      type: 'National passport',
+      value,
+      country: 'KUWAIT',
+      ...(validity ? { validity } : {}),
+    });
+    const [entity] = parseEu(parseXml(VALIDITY_EU_XML));
+    expect(entity?.payload.identifiers).toEqual([
+      kuwait('347834', 'knownExpired'),
+      kuwait('347834'),
+      kuwait('A-333602', 'revokedByIssuer'),
+      kuwait('20645897', 'knownFalse'),
+      kuwait('LOST-1', 'reportedLost'),
+      kuwait('BOTH-1', 'knownExpired; revokedByIssuer'),
+      { type: 'National passport', value: 'FLAGLESS' },
+    ]);
+  });
+
+  it('streams the same marks at every chunk size', async () => {
+    const ofac = parseOfac(parseXml(VALIDITY_OFAC_XML), 'ofac_sdn');
+    const eu = parseEu(parseXml(VALIDITY_EU_XML));
+    for (const size of CHUNK_SIZES) {
+      const label = `chunk size ${size}`;
+      const read = (chunks: AsyncIterable<string>, state: HarvestState) =>
+        streamOfacFromText(chunks, 'ofac_sdn', state);
+      expect((await streamAll(read, VALIDITY_OFAC_XML, size)).records, label).toEqual(ofac);
+      expect((await streamAll(streamEuFromText, VALIDITY_EU_XML, size)).records, label).toEqual(eu);
+    }
+  });
+});
+
+// ─── EU contacts, remarks, and functions; UN roles and last-updated dates ───────
+
+const EU_ATTRS = 'zipCode="" region="" place="" asAtListingTime="false" regulationLanguage="en"';
+
+const EU_EXTRA_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<export xmlns="http://eu.europa.ec/fpi/fsd/export">
+  <sanctionEntity designationDate="2001-10-06" designationDetails="" unitedNationId="" euReferenceNumber="EU.522.39" logicalId="330">
+    <subjectType code="enterprise" classificationCode="E"/>
+    ${euAlias('Al-Rashid Trust', { language: 'EN' })}
+    <nameAlias firstName="" lastName="" wholeName="Al Rashid Trust" function="" nameLanguage="EN" strong="true"><remark>Banned in Pakistan since October 2001.
+Associated with Jaish-i-Mohammed.</remark></nameAlias>
+    <address city="Karachi" street="Kitab Ghar, Nazimbad No 4" poBox="" ${EU_ATTRS} countryIso2Code="PK" countryDescription="PAKISTAN">
+      <contactInfo key="PHONE" value="668 33 01; 0300- 820 91 99"/>
+      <contactInfo key="FAX" value="662 38 14"/>
+    </address>
+    <address city="Lahore" street="Jamia Masjid" poBox="" ${EU_ATTRS} countryIso2Code="PK" countryDescription="PAKISTAN">
+      <contactInfo key="FAX" value=" 662 38 14 "/>
+    </address>
+    <identification identificationTypeDescription="Registration Number" number="R-1" countryDescription="PAKISTAN"/>
+  </sanctionEntity>
+  <sanctionEntity designationDetails="" unitedNationId="" logicalId="6141">
+    <remark>Reason for listing.</remark>
+    <subjectType code="enterprise" classificationCode="E"/>
+    <nameAlias firstName="" lastName="" wholeName="Libyan Jamahiriya Broadcasting" function="" nameLanguage="" strong="true"><remark>formerly known as</remark></nameAlias>
+    <nameAlias firstName="" lastName="" wholeName="LJBC" function="" nameLanguage="" strong="true"><remark>low quality alias</remark><remark>Reason for listing.</remark></nameAlias>
+    <nameAlias firstName="" lastName="" wholeName="Ljbc News" function="" nameLanguage="" strong="true"><remark>formerly known as</remark></nameAlias>
+    <nameAlias firstName="" lastName="" wholeName="" function="" nameLanguage="" strong="true"><remark>Printed on a nameless alias.</remark></nameAlias>
+    <address city="" street="" poBox="" ${EU_ATTRS} countryIso2Code="00" countryDescription="UNKNOWN">
+      <remark>Address note.</remark>
+      <contactInfo key="WEB" value="http://www.ljbc.net"/>
+      <contactInfo key="EMAIL" value="info@ljbc.net"/>
+      <contactInfo key="PAGER" value="555-0100"/>
+      <contactInfo key="PHONE" value="N/A"/>
+      <contactInfo key="" value="555-0101"/>
+    </address>
+    <birthdate circa="false" year="" countryDescription="UNKNOWN"><remark>Birth note.</remark></birthdate>
+  </sanctionEntity>
+  <sanctionEntity designationDetails="" unitedNationId="" logicalId="33">
+    <subjectType code="person" classificationCode="P"/>
+    ${euAlias('Izzat Ibrahim', { fn: 'Vice Chairman, Revolutionary Command Council', language: 'EN' })}
+    ${euAlias('Izzat Ibrahim al-Duri', { fn: 'Vice-président du Conseil', language: 'FR' })}
+    ${euAlias('Izzat Ibrahim ad-Douri', { fn: 'Vice Chairman, Revolutionary Command Council', language: 'EN' })}
+  </sanctionEntity>
+  <sanctionEntity designationDetails="" unitedNationId="" logicalId="34">
+    <remark/>
+    <subjectType code="person" classificationCode="P"/>
+    ${euAlias('Quiet Entry')}
+    <address city="Yangon" street="" poBox="" ${EU_ATTRS} countryIso2Code="MM" countryDescription="MYANMAR"/>
+  </sanctionEntity>
+</export>`;
+
+const UN_EXTRA_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<CONSOLIDATED_LIST>
+  <INDIVIDUALS>
+    <INDIVIDUAL>
+      <DATAID>6907995</DATAID><FIRST_NAME>GASTON</FIRST_NAME><SECOND_NAME>IYAMUREMYE</SECOND_NAME>
+      <REFERENCE_NUMBER>CDi.003</REFERENCE_NUMBER><LISTED_ON>2010-12-01</LISTED_ON>
+      <DESIGNATION><VALUE>FDLR Interim President</VALUE><VALUE>FDLR-FOCA 1st Vice-President</VALUE><VALUE>FDLR Interim President</VALUE></DESIGNATION>
+      <LAST_DAY_UPDATED><VALUE>2016-10-13</VALUE></LAST_DAY_UPDATED>
+    </INDIVIDUAL>
+    <INDIVIDUAL>
+      <DATAID>6908001</DATAID><FIRST_NAME>MANY</FIRST_NAME><SECOND_NAME>UPDATES</SECOND_NAME>
+      <DESIGNATION><VALUE/></DESIGNATION>
+      <LAST_DAY_UPDATED><VALUE>2011-07-21</VALUE><VALUE>2021-04-06-04:00</VALUE><VALUE>2019-02-01</VALUE></LAST_DAY_UPDATED>
+    </INDIVIDUAL>
+  </INDIVIDUALS>
+  <ENTITIES>
+    <ENTITY><DATAID>6908003</DATAID><FIRST_NAME>NEVER UPDATED</FIRST_NAME><LAST_DAY_UPDATED/></ENTITY>
+  </ENTITIES>
+</CONSOLIDATED_LIST>`;
+
+describe('EU contacts, remarks, and functions; UN roles and last-updated dates', () => {
+  const eu = (id: string) => byEntryId(parseEu(parseXml(EU_EXTRA_XML)), id).payload;
+  const un = (id: string) => byEntryId(parseUn(parseXml(UN_EXTRA_XML)), id).payload;
+
+  it('EU: a contact is an identifier after the documents, whole, without the country of its address', () => {
+    expect(eu('330').identifiers).toEqual([
+      { type: 'Registration Number', value: 'R-1', country: 'PAKISTAN' },
+      { type: 'Phone Number', value: '668 33 01; 0300- 820 91 99' },
+      { type: 'Fax Number', value: '662 38 14' },
+    ]);
+    expect(eu('330').addresses).toHaveLength(2);
+  });
+
+  it('EU: reads the contacts of an address that publishes no component, and still no address', () => {
+    const payload = eu('6141');
+    expect(payload.identifiers).toEqual([
+      { type: 'Website', value: 'http://www.ljbc.net' },
+      { type: 'Email Address', value: 'info@ljbc.net' },
+      // A kind the list adds later keeps the list's own key.
+      { type: 'PAGER', value: '555-0100' },
+    ]);
+    expect(payload.addresses).toEqual([]);
+  });
+
+  it('EU: remarks join the entity text, then the name notes, each distinct text once', () => {
+    expect(eu('6141').remarks).toBe(
+      'Reason for listing.\nformerly known as\nlow quality alias\nPrinted on a nameless alias.',
+    );
+    expect(eu('330').remarks).toBe(
+      'Banned in Pakistan since October 2001.\nAssociated with Jaish-i-Mohammed.',
+    );
+  });
+
+  it('EU: each distinct function is one feature, in every language published', () => {
+    expect(eu('33').features).toEqual([
+      { type: 'function', value: 'Vice Chairman, Revolutionary Command Council' },
+      { type: 'function', value: 'Vice-président du Conseil' },
+    ]);
+    expect(eu('33')).not.toHaveProperty('remarks');
+  });
+
+  it('EU: an entity that publishes none of them gains none of them', () => {
+    expect(eu('34')).toEqual({
+      aliases: [],
+      identifiers: [],
+      addresses: [{ full: 'Yangon, MYANMAR', country: 'MYANMAR' }],
+      datesOfBirth: [],
+      nationalities: [],
+      features: [],
+    });
+  });
+
+  it('UN: each distinct DESIGNATION is a feature, and lastUpdated is the latest LAST_DAY_UPDATED', () => {
+    expect(un('6907995')).toMatchObject({
+      features: [
+        { type: 'DESIGNATION', value: 'FDLR Interim President' },
+        { type: 'DESIGNATION', value: 'FDLR-FOCA 1st Vice-President' },
+      ],
+      lastUpdated: '2016-10-13',
+    });
+    expect(un('6908001')).toMatchObject({ features: [], lastUpdated: '2021-04-06' });
+    expect(un('6908003').features).toEqual([]);
+    expect(un('6908003')).not.toHaveProperty('lastUpdated');
+  });
+
+  it.each([
+    ['EU', EU_EXTRA_XML, parseEu, streamEuFromText],
+    ['UN', UN_EXTRA_XML, parseUn, streamUnFromText],
+  ] as const)(
+    '%s: streams the same records at every chunk size',
+    async (_l, xml, parse, stream) => {
+      const oracle = parse(parseXml(xml));
+      for (const size of CHUNK_SIZES) {
+        const { records } = await streamAll(stream, xml, size);
+        expect(records, `chunk size ${size}`).toEqual(oracle);
+      }
+    },
+  );
 });

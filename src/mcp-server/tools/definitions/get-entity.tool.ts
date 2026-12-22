@@ -17,15 +17,19 @@ import { canonicalLei, LeiInputSchema } from '@/mcp-server/normalize-inputs.js';
 import { crossReferenceEntity } from '@/services/screening/cross-reference.js';
 import { leiChecksumValid } from '@/services/screening/lei-checksum.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
+import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
 import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
   alsoListedText,
+  CSL_ENTRY_ID_TEXT,
   crossReferencePointer,
   entryRefText,
   gleifNameTypeText,
+  HARVEST_AND_PARSER_NOTICE_TEXT,
   HitSourcesSchema,
   MatchedIdentifierSchema,
   matchedIdentifierText,
+  renderNotice,
   SCREENING_CAVEAT,
   ScreenedInputSchema,
   screenedInputText,
@@ -136,7 +140,9 @@ export const getEntityTool = tool('sanctions_get_entity', {
             sourceLabel: z.string().describe('Human-readable source list name.'),
             sourceEntryId: z
               .string()
-              .describe('Source entry ID — pass to sanctions_get_designation.'),
+              .describe(
+                `Source entry ID — pass to sanctions_get_designation. ${CSL_ENTRY_ID_TEXT}`,
+              ),
             sources: HitSourcesSchema,
             primaryName: z.string().describe('Primary published name of the designation.'),
             matchedName: z
@@ -203,6 +209,15 @@ export const getEntityTool = tool('sanctions_get_entity', {
         'Decision-support caveat — the screening cross-reference is an aid, not a determination.',
       ),
   }),
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        `What the cross-reference's lists may not reflect; absent when it did not run. ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
+      ),
+  },
+  enrichmentTrailer: { notice: { render: renderNotice } },
   errors: [
     {
       reason: 'lei_not_found',
@@ -249,9 +264,15 @@ export const getEntityTool = tool('sanctions_get_entity', {
     // screen that never ran must not read like a clean one.
     const sanctionsReady = await svc.sanctionsReady();
     const screeningStatus: 'screened' | 'not_ready' = sanctionsReady ? 'screened' : 'not_ready';
+    const harvestStates = sanctionsReady ? await svc.harvestStates(SOURCE_CODES) : [];
     const screen = sanctionsReady
       ? await crossReferenceEntity(svc, entity, CROSS_REFERENCE_SCREEN_LIMIT, ctx)
       : undefined;
+    const notices = [
+      ...harvestNotices(harvestStates),
+      ...earlierParserNotices(harvestStates, 'identifiers'),
+    ];
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
       lei: entity.lei,

@@ -318,14 +318,26 @@ export interface ScoringToken {
   readonly codePoints: CodePoints;
   /** Whether it is one of {@link splitOnStoplist}'s distinctive tokens. */
   readonly distinctive: boolean;
+  /** Whether it is read as an initial, which admits nothing alone ({@link scoreTokenPairs}). */
+  readonly initial: boolean;
+  /** Whether it is an initial that covers a name word starting with it ({@link opensWithInitial}). */
+  readonly opensWords: boolean;
   readonly text: string;
   /** The query word it spells ({@link nativeWords}); {@link queryWords} and {@link holdsEveryWord} count each once. */
   readonly word: string;
 }
 
+/** One letter of a script that writes a person's initials: not a digit, nor a one-character word of Han or Arabic. */
+const INITIAL = /^[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]$/u;
+
 /**
  * A fuzzy query's tokens prepared for {@link scoreTokenPairs}, in query order,
  * each spelling the word at its position in `words` — itself unless given.
+ *
+ * A lone letter beside a distinctive word that is not one is an initial. It is
+ * read on the word, so the `yu` that romanizes `Ю` is one and a typed `Yu` is
+ * not. A query with no such word (`V.V. LLC`) has nothing else to match on, so
+ * its letters are words like any other.
  */
 export function scoringQuery(
   queryTokens: readonly string[],
@@ -333,12 +345,35 @@ export function scoringQuery(
 ): ScoringToken[] {
   // splitOnStoplist's rule: a query made only of stoplisted tokens counts every one as distinctive.
   const allDistinctive = queryTokens.every(isStoplistToken);
-  return queryTokens.map((text, i) => ({
-    text,
-    codePoints: codePoints(text),
-    distinctive: allDistinctive || !isStoplistToken(text),
-    word: words[i] ?? text,
-  }));
+  const tokens = queryTokens.map((text, i) => {
+    const word = words[i] ?? text;
+    const distinctive = allDistinctive || !isStoplistToken(text);
+    return { text, codePoints: codePoints(text), distinctive, word, letter: INITIAL.test(word) };
+  });
+  const besideWord = tokens.some((token) => token.distinctive && !token.letter);
+  return tokens.map(({ letter, ...token }) => {
+    const initial = besideWord && token.distinctive && letter;
+    return { ...token, initial, opensWords: initial };
+  });
+}
+
+/**
+ * A query as it is held to the name of a company, a vessel, or an aircraft: an
+ * initial stands for a person's name, so here it is compared like any other token
+ * and opens no word. Otherwise the `S` and `A` of `Kazan Helicopter Plant S.A.`
+ * would take two words of any `Southern Helicopter Services Aviation`, and tie it
+ * with the plant.
+ */
+export function withoutOpenings(query: readonly ScoringToken[]): ScoringToken[] {
+  return query.map((token) => ({ ...token, opensWords: false }));
+}
+
+/** Whether a query token is an initial `nameWord`, off {@link FUZZY_STOPLIST}, may open with, and does: `v` takes `vladimir`. */
+function opensWithInitial(
+  query: ScoringToken,
+  nameWord: { stoplisted: boolean; text: string },
+): boolean {
+  return query.opensWords && !nameWord.stoplisted && nameWord.text.startsWith(query.text);
 }
 
 /**
@@ -415,11 +450,11 @@ export function soundKeys(): SoundKey {
 
 /** One candidate's token-pair measurements against a query — see {@link scoreTokenPairs}. */
 export interface TokenPairScores {
-  /** {@link bestTokenScore} of the query and candidate tokens. */
+  /** {@link bestTokenScore} of the query and candidate tokens, an initial's pairs left out but in the two cases {@link scoreTokenPairs} names. */
   best: number;
   /** Maximum query tokens covered one-to-one by spelling or by sound. */
   covered: number;
-  /** Maximum distinctive query tokens covered one-to-one by spelling alone. */
+  /** Maximum distinctive query tokens covered one-to-one by spelling alone, the count admission reads: 0 when initials are all the candidate covers and it holds other words. */
   distinctiveCovered: number;
   /** Minimum tokens in `covered` matched by sound alone; every one is distinctive. 0 without a {@link SoundKey}. */
   phonetic: number;
@@ -431,7 +466,7 @@ export interface TokenPairScores {
  * into code points once, and each candidate token covers at most one query
  * token.
  *
- * `best` is the raw maximum Jaro-Winkler over every pair, unchanged. A spelling
+ * `best` is the raw maximum Jaro-Winkler over every pair. A spelling
  * edge exists when `score >= threshold` and either the query token is
  * stoplisted, the two tokens are identical, or the candidate token is off
  * {@link FUZZY_STOPLIST} (no one-letter carve-out — that stays in
@@ -439,13 +474,22 @@ export interface TokenPairScores {
  * are seated by spelling first for exact maximum `distinctiveCovered`, then
  * stoplisted query tokens by spelling for exact maximum spelled coverage.
  *
+ * An initial also takes a candidate token that starts with it
+ * ({@link opensWithInitial}), and says little alone: `V.` is in every `S.A. DE
+ * C.V.`. So a candidate that covers initials and no longer word counts 0 toward
+ * `distinctiveCovered`, and an initial's pair never sets `best`. Two cases read
+ * both: a longer word covered by sound alone, never admitted by itself (`M.
+ * Gaddafi` admits `M. Qadhafi` on its `m`), and a name of two letters or more
+ * and no longer word, every one of them in the query (`M.S.D. Group` admits
+ * `M.S.D.`), which has nothing else to be matched on.
+ *
  * With a `soundKey`, a distinctive query token and a candidate token sharing a
  * key at Jaro-Winkler {@link SOUND_MIN_SIMILARITY} or above (and below
  * `threshold`) form a cost-1 sound edge. Successive shortest 0/1-cost augmenting
  * paths then maximize total `covered` while minimizing `phonetic` among
- * maximum-cardinality matchings. Sound edges never affect `best` or
- * `distinctiveCovered`, so a gate on `distinctiveCovered` admits nothing by
- * sound.
+ * maximum-cardinality matchings. Beside no initial, sound edges never affect
+ * `best` or `distinctiveCovered`, so a gate on `distinctiveCovered` admits
+ * nothing by sound.
  */
 export function scoreTokenPairs(
   query: readonly ScoringToken[],
@@ -463,19 +507,23 @@ export function scoreTokenPairs(
   }));
   const n = query.length;
   const m = candidate.length;
-  let best = 0;
+  let bestOfWords = 0;
+  let bestOfInitials = 0;
   let hasSoundEdge = false;
   const spellAdj: number[][] = [];
   const soundAdj: number[][] = [];
 
   for (const q of query) {
-    const qKey = soundKey && q.distinctive ? soundKey(q.text) : undefined;
+    const qKey = soundKey && q.distinctive && !q.initial ? soundKey(q.text) : undefined;
     const spells: number[] = [];
     const sounds: number[] = [];
     for (const [j, c] of candidate.entries()) {
       const score = q.text === c.text ? 1 : jaroWinklerOf(q.codePoints, c.codePoints);
-      if (score > best) best = score;
-      if (score >= threshold) {
+      if (q.initial) bestOfInitials = Math.max(bestOfInitials, score);
+      else bestOfWords = Math.max(bestOfWords, score);
+      if (opensWithInitial(q, c)) {
+        spells.push(j);
+      } else if (score >= threshold) {
         if (!q.distinctive || q.text === c.text || !c.stoplisted) spells.push(j);
       } else if (
         qKey !== undefined &&
@@ -509,18 +557,22 @@ export function scoreTokenPairs(
     return false;
   };
 
-  let distinctiveCovered = 0;
-  for (const [i, q] of query.entries()) {
-    if (!q.distinctive) continue;
-    visited.fill(false);
-    if (seat(i)) distinctiveCovered++;
-  }
-  let covered = distinctiveCovered;
-  for (const [i, q] of query.entries()) {
-    if (q.distinctive) continue;
-    visited.fill(false);
-    if (seat(i)) covered++;
-  }
+  /** Seats every query token `wanted` keeps that a spelling edge has room for, and counts them. */
+  const seatAll = (wanted: (q: ScoringToken) => boolean): number => {
+    let seated = 0;
+    for (const [i, q] of query.entries()) {
+      if (!wanted(q)) continue;
+      visited.fill(false);
+      if (seat(i)) seated++;
+    }
+    return seated;
+  };
+
+  // An augmenting path never unseats a token, so each group keeps its own maximum:
+  // longer words, then initials, then stoplisted tokens.
+  const wordsSpelled = seatAll((q) => q.distinctive && !q.initial);
+  const initialsCovered = seatAll((q) => q.initial);
+  let covered = wordsSpelled + initialsCovered + seatAll((q) => !q.distinctive);
 
   let phonetic = 0;
   if (hasSoundEdge && covered < n && covered < m) {
@@ -598,7 +650,21 @@ export function scoreTokenPairs(
     }
   }
 
-  return { best, covered, distinctiveCovered, phonetic };
+  // Only a longer word is covered by sound, so `phonetic` counts longer words.
+  const bySoundAlone = wordsSpelled === 0 && phonetic > 0;
+  // A letter is opened by the same letter alone, so covering as many as the name has takes them all.
+  const nameWords = candidate.filter((c) => !c.stoplisted);
+  const allItsLetters =
+    initialsCovered > 1 &&
+    initialsCovered === nameWords.length &&
+    nameWords.every((c) => INITIAL.test(c.text));
+  const readsInitials = bySoundAlone || allItsLetters;
+  return {
+    best: readsInitials ? Math.max(bestOfWords, bestOfInitials) : bestOfWords,
+    covered,
+    distinctiveCovered: wordsSpelled > 0 || readsInitials ? wordsSpelled + initialsCovered : 0,
+    phonetic,
+  };
 }
 
 /**
@@ -614,10 +680,13 @@ export const SOUND_MIN_SIMILARITY = 0.65;
  * How many of the query's distinct distinctive words ({@link queryWords}) a
  * candidate name covers one to one: the size of a maximum matching between
  * those words and the name's words, each name word taken by at most one query
- * word. A strict screen's completion keeps a candidate only when every word
- * gets one (see `ScreeningService.runFuzzy`). A query word, through the token
- * that spells it, and a name word pair when:
+ * word. A strict screen's completion keeps a candidate when every word gets
+ * one, or when the name holds exactly every word beside a legal form's letters
+ * ({@link completionWords}; see `ScreeningService.runFuzzy`). A query word,
+ * through the token that spells it, and a name word pair when:
  *
+ *  - the query word is an initial the name word starts with
+ *    ({@link opensWithInitial}: `v` takes `vladimir`);
  *  - their Jaro-Winkler clears `threshold`, unless the name word is on
  *    {@link FUZZY_STOPLIST}, the two differ, and the query word is longer than
  *    one letter (`an` never takes `and`). A lone letter, which the fold makes of
@@ -653,9 +722,10 @@ export function oneToOneCoverage(
     for (const [j, c] of candidate.entries()) {
       const score = q.text === c.text ? 1 : jaroWinklerOf(q.codePoints, c.codePoints);
       const paired =
-        score >= threshold
+        opensWithInitial(q, c) ||
+        (score >= threshold
           ? q.text === c.text || !c.stoplisted || letter
-          : key !== undefined && score >= SOUND_MIN_SIMILARITY && soundKey(c.text) === key;
+          : key !== undefined && score >= SOUND_MIN_SIMILARITY && soundKey(c.text) === key);
       if (paired) reachable.push(j);
     }
     return reachable;
@@ -781,10 +851,10 @@ export function splitOnStoplist(tokens: readonly string[]): {
 // ─── Legal-form spellings ─────────────────────────────────────────────────────
 
 /**
- * Each legal form strict matching reads as one word, keyed by its canonical
- * token, with every folded spelling of it — the canonical first. A
- * transliterated or Cyrillic Russian form is a spelling of its English form:
- * `OOO`, `ООО`, and `Obshchestvo s Ogranichennoi Otvetstvennostyu` are `LLC`.
+ * The legal forms spelled in more than their letters, keyed by canonical token,
+ * the canonical first. A transliterated or Cyrillic Russian form is a spelling
+ * of its English form: `OOO`, `ООО`, and `Obshchestvo s Ogranichennoi
+ * Otvetstvennostyu` are `LLC`.
  *
  * Built from the alias pairs of one designation that differ only in how a form
  * is spelled, over the 2026-11-19 lists; every spelling here is paired so at
@@ -795,7 +865,7 @@ export function splitOnStoplist(tokens: readonly string[]): {
  * row: JSC, PJSC, OJSC, and CJSC are four forms, LLC and Ltd two, Company and
  * Corporation two.
  *
- * The public-company spellings of PLC ({@link WORD_BY_WORD_SPELLINGS}) are a
+ * The public-company spellings of PLC ({@link PUBLIC_COMPANY_SPELLINGS}) are a
  * semantic call rather than a pairing: the lists publish them beside a
  * `Limited` or `Ltd` alias of the same entity and never beside `PLC`, and a
  * public company limited by shares is the PLC form. A name holding one, the
@@ -803,13 +873,8 @@ export function splitOnStoplist(tokens: readonly string[]): {
  * so a `Ltd` query still reaches it, as it reaches the entity's `Limited`
  * alias, and a query spelling one still reaches a name that holds the same
  * words but spells no PLC (`X Public Co Ltd`).
- *
- * Every canonical is on {@link FUZZY_STOPLIST}. The table reaches strict
- * matching only, through {@link legalFormReadings} and
- * {@link buildLegalFormFtsMatch}; the normalized query, the stored name index,
- * and GLEIF name resolution never see it.
  */
-export const LEGAL_FORM_SPELLINGS: ReadonlyMap<string, readonly string[]> = new Map([
+const SPELLINGS_IN_WORDS: ReadonlyMap<string, readonly string[]> = new Map([
   ['ltd', ['ltd', 'limited']],
   ['co', ['co', 'company']],
   ['corp', ['corp', 'corporation']],
@@ -894,24 +959,89 @@ export const LEGAL_FORM_SPELLINGS: ReadonlyMap<string, readonly string[]> = new 
       'закрытое акционерное общество',
     ],
   ],
+  // The Polish and Hebrew limited companies, cut where the fold cuts `Sp. z o.o.` and `בע"מ`.
+  ['zoo', ['zoo', 'z o o', 'z oo', 'sp z o o', 'sp z oo', 'sp zoo', 'spzoo']],
+  ['בעמ', ['בעמ', 'בע מ']],
 ]);
 
 /**
- * The spellings of `plc` ({@link LEGAL_FORM_SPELLINGS}) a name is also read
- * word by word, as `public co ltd` and `public ltd`. `public limited company`
- * is not among them, so `Ltd` never reads inside it.
+ * The forms also spelled letter by letter, as the fold leaves one written with
+ * dots or spaces (`S.A.L.` is `s a l`): every legal form the lists publish that
+ * way for an organization, and `gmbh`, `spa`, `wll`, and the joint stock and
+ * partnership forms they publish joined but a caller may dot.
  */
-const WORD_BY_WORD_SPELLINGS: ReadonlySet<string> = new Set([
+const LETTERED_FORMS: readonly string[] = [
+  // Also in SPELLINGS_IN_WORDS, which holds the dotted LLC itself.
+  'ltd plc pjsc jsc ojsc cjsc ag llp lp',
+  // Romance
+  'sa sas sasu sarl srl srls spa sl sc sca scs cv rl pr spr sapi sac saca ca ac eirl',
+  // German, Dutch, Belgian, Nordic
+  'gmbh ohg ek ev eu bv nv ua vzw asbl ab as',
+  // Czech, Slovak, Balkan
+  'sro doo dd',
+  // Gulf, Iranian, Yemeni, Japanese
+  'sal fze wll psc bsc pjs ysc kk',
+  // Arabic
+  'شذمم ذمم ممح مدمس شمح شمل شمم شمخ شمي',
+]
+  .join(' ')
+  .split(' ');
+
+/** A form spelled letter by letter: `s a l` for `sal`. */
+const lettered = (form: string): string => [...form].join(' ');
+
+/**
+ * Each legal form strict matching reads as one word, keyed by its canonical
+ * token, with every folded spelling of it, the canonical first: its spellings
+ * in words ({@link SPELLINGS_IN_WORDS}), then its letters
+ * ({@link LETTERED_FORMS}). Forms are distinct whatever they share, so `S.A.`
+ * and `S.A.L.` are two.
+ *
+ * The table reaches strict matching, through {@link legalFormReadings} and
+ * {@link buildLegalFormFtsMatch}, and the words a strict screen's completion
+ * needs ({@link completionWords}). The normalized query, the stored name index,
+ * the fuzzy score, and GLEIF name resolution never see it.
+ */
+export const LEGAL_FORM_SPELLINGS: ReadonlyMap<string, readonly string[]> = new Map(
+  [...new Set([...SPELLINGS_IN_WORDS.keys(), ...LETTERED_FORMS])].map((form) => [
+    form,
+    [
+      ...(SPELLINGS_IN_WORDS.get(form) ?? [form]),
+      ...(LETTERED_FORMS.includes(form) ? [lettered(form)] : []),
+    ],
+  ]),
+);
+
+/**
+ * Why a spelling is also read word by word ({@link legalFormReadings}): its
+ * words hold another form, or its letters are as likely a person's initials.
+ */
+type WordByWord = 'initials' | 'public-company';
+
+/**
+ * The spellings of `plc` a name is also read word by word, as `public co ltd`
+ * and `public ltd`. `public limited company` is not among them, so `Ltd` never
+ * reads inside it.
+ */
+const PUBLIC_COMPANY_SPELLINGS: ReadonlySet<string> = new Set([
   'public company limited',
   'public company ltd',
   'public ltd',
 ]);
 
-/** One spelling's tokens, its form's canonical token, and whether it is also read word by word. */
+/** The spellings a name is also read letter by letter. `l l c` is not among them: it spells no one's initials. */
+const INITIALS_SPELLINGS: ReadonlySet<string> = new Set(
+  [
+    ...LETTERED_FORMS.map(lettered),
+    ...['zoo', 'בעמ'].flatMap((form) => SPELLINGS_IN_WORDS.get(form) ?? []),
+  ].filter((spelling) => spelling.includes(' ')),
+);
+
+/** One spelling's tokens, its form's canonical token, and why it is also read word by word, if it is. */
 interface LegalFormSpelling {
   readonly canonical: string;
   readonly tokens: readonly string[];
-  readonly wordByWord: boolean;
+  readonly wordByWord: WordByWord | undefined;
 }
 
 /** Every spelling, keyed by its first token, the longest first within a key. */
@@ -921,7 +1051,12 @@ for (const [canonical, spellings] of LEGAL_FORM_SPELLINGS) {
     // `split` always returns at least one element.
     const tokens = spelling.split(' ') as [string, ...string[]];
     const bucket = SPELLINGS_BY_FIRST_TOKEN.get(tokens[0]) ?? [];
-    bucket.push({ canonical, tokens, wordByWord: WORD_BY_WORD_SPELLINGS.has(spelling) });
+    const wordByWord = PUBLIC_COMPANY_SPELLINGS.has(spelling)
+      ? 'public-company'
+      : INITIALS_SPELLINGS.has(spelling)
+        ? 'initials'
+        : undefined;
+    bucket.push({ canonical, tokens, wordByWord });
     SPELLINGS_BY_FIRST_TOKEN.set(tokens[0], bucket);
   }
 }
@@ -929,31 +1064,36 @@ for (const bucket of SPELLINGS_BY_FIRST_TOKEN.values()) {
   bucket.sort((a, b) => b.tokens.length - a.tokens.length);
 }
 
+/** One step of {@link scanLegalForms}: the legal-form spelling that opens at token `at`, or that token alone. */
+interface ScannedWord {
+  readonly at: number;
+  readonly spelling: LegalFormSpelling | undefined;
+  /** The form's canonical token, or the token itself. */
+  readonly text: string;
+}
+
 /**
  * One left-to-right scan of `tokens`, taking the longest spelling that opens at
- * each token; with `wordByWord`, a {@link WORD_BY_WORD_SPELLINGS} spelling is
- * passed over, so its words fold one by one. `tookWordByWord` says whether the
- * fold took one of those spellings as its form.
+ * each token and passing over those of a kind in `wordByWord`, whose words are
+ * then scanned one by one.
  */
 function scanLegalForms(
   tokens: readonly string[],
-  wordByWord: boolean,
-): { folded: string[]; tookWordByWord: boolean } {
-  const folded: string[] = [];
-  let tookWordByWord = false;
+  wordByWord: readonly WordByWord[] = [],
+): ScannedWord[] {
+  const scanned: ScannedWord[] = [];
   let next = 0;
-  for (const [i, token] of tokens.entries()) {
-    if (i < next) continue;
+  for (const [at, token] of tokens.entries()) {
+    if (at < next) continue;
     const spelling = SPELLINGS_BY_FIRST_TOKEN.get(token)?.find(
       (candidate) =>
-        !(wordByWord && candidate.wordByWord) &&
-        candidate.tokens.every((part, k) => tokens[i + k] === part),
+        !(candidate.wordByWord && wordByWord.includes(candidate.wordByWord)) &&
+        candidate.tokens.every((part, k) => tokens[at + k] === part),
     );
-    if (spelling?.wordByWord) tookWordByWord = true;
-    folded.push(spelling?.canonical ?? token);
-    next = i + (spelling?.tokens.length ?? 1);
+    scanned.push({ at, spelling, text: spelling?.canonical ?? token });
+    next = at + (spelling?.tokens.length ?? 1);
   }
-  return { folded, tookWordByWord };
+  return scanned;
 }
 
 /**
@@ -962,19 +1102,54 @@ function scanLegalForms(
  * form's canonical token ({@link LEGAL_FORM_SPELLINGS}): the scan runs left to
  * right and takes the longest spelling that opens at each token, so `limited
  * liability company` is `llc`, never `ltd liability co`, and `public joint stock
- * company` is `pjsc`, never `public jsc`. A second reading follows only when
- * that scan took a public-company spelling of PLC ({@link WORD_BY_WORD_SPELLINGS}):
- * the tokens read those words one by one (`public co ltd`). A scan that took
- * none equals the word-by-word one, since every token then takes the same
- * spelling in both. Each reading reads every such spelling the same way, so no
- * reading holds both `plc` and a `ltd` one of them spells. At most two scans,
- * each linear in the tokens: a token tries only the few spellings that open with
- * it, each at most five tokens long.
+ * company` is `pjsc`, never `public jsc`.
+ *
+ * Another reading follows for each kind of {@link WordByWord} spelling that scan
+ * took, its words read one by one: `public co ltd` for a public-company spelling
+ * of PLC, and `a s yakovlev` for `as yakovlev`, so one initial still reaches a
+ * name that holds two. A name with both kinds is read all four ways. A scan that
+ * took none of a kind equals the one passing it over, since every token then
+ * takes the same spelling in both. Each reading reads every spelling of a kind
+ * the same way, so no reading holds both `plc` and a `ltd` one of them spells.
+ *
+ * With `letters: 'initials'`, for a person's name, letters are never a form:
+ * `S.A. Hassan` stays `s a hassan`, which a `Sa'id Hassan` (`sa id hassan`)
+ * does not hold.
+ *
+ * At most four scans, each linear in the tokens: a token tries only the few
+ * spellings that open with it, each at most five tokens long.
  */
-export function legalFormReadings(normalized: string): string[][] {
+export function legalFormReadings(
+  normalized: string,
+  letters: 'form' | 'initials' = 'form',
+): string[][] {
   const tokens = tokenize(normalized);
-  const { folded, tookWordByWord } = scanLegalForms(tokens, false);
-  return tookWordByWord ? [folded, scanLegalForms(tokens, true).folded] : [folded];
+  const never: WordByWord[] = letters === 'initials' ? ['initials'] : [];
+  const first = scanLegalForms(tokens, never);
+  const took = [...new Set(first.flatMap(({ spelling }) => spelling?.wordByWord ?? []))];
+  const others = [...took.map((kind) => [kind]), ...(took.length > 1 ? [took] : [])];
+  return [
+    first,
+    ...others.map((wordByWord) => scanLegalForms(tokens, [...never, ...wordByWord])),
+  ].map((scan) => scan.map(({ text }) => text));
+}
+
+/**
+ * The words that name a query's company beside its legal form: its distinct
+ * distinctive words ({@link queryWords}) less the letters of a form on
+ * {@link FUZZY_STOPLIST} spelled letter by letter, so `B.V.` adds none, as `BV`
+ * adds none. A strict screen's completion keeps a name that holds them all
+ * ({@link holdsEveryWord}). A query with no other word keeps its letters.
+ */
+export function completionWords(query: readonly ScoringToken[]): ScoringToken[] {
+  const formLetters = new Set<number>();
+  for (const { at, spelling } of scanLegalForms(query.map((q) => q.word))) {
+    if (!spelling || spelling.tokens.length === 1 || !isStoplistToken(spelling.canonical)) continue;
+    if (!spelling.tokens.every((token) => token.length === 1)) continue;
+    for (const k of spelling.tokens.keys()) formLetters.add(at + k);
+  }
+  const words = queryWords(query.filter((_, i) => !formLetters.has(i)));
+  return words.length > 0 ? words : queryWords(query);
 }
 
 /**

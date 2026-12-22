@@ -800,7 +800,7 @@ describe('a 0.6.1 mirror (schema version 2) opened by the current service', () =
 });
 
 describe('a 0.7.0 mirror opened by the current service', () => {
-  it('rebuilds neither index on first open after the run that wrote it, and reads that run as it ended', async () => {
+  it('keeps the name index of the run that wrote it, rebuilds the identifier index under the current rules, and reads that run as it ended', async () => {
     serveLookupCorpus();
     await getScreeningService().syncSanctions('refresh', new AbortController().signal);
     await getScreeningService().close();
@@ -832,7 +832,165 @@ describe('a 0.7.0 mirror opened by the current service', () => {
     expect(count("SELECT COUNT(*) AS n FROM name WHERE designation_id = 'ofac_sdn:7203'")).toBe(0);
     expect(
       count(`SELECT COUNT(*) AS n FROM ${IDENTIFIER_TABLE} WHERE designation_id = 'ofac_sdn:4243'`),
-    ).toBe(0);
+    ).toBe(1);
+    expect(
+      upgraded.prepare<{ stamp: string }>('SELECT stamp FROM designation_identifier_stamp').get(),
+    ).toEqual({ stamp: `v2:${startedAt}` });
+  });
+});
+
+/** The identifier index and its stamp as 0.8.0 creates them. */
+const V080_IDENTIFIER_DDL = `
+  CREATE TABLE IF NOT EXISTS designation_identifier (
+    designation_id TEXT NOT NULL,
+    category       TEXT NOT NULL,
+    key            TEXT NOT NULL,
+    type           TEXT NOT NULL,
+    value          TEXT NOT NULL,
+    country        TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_identifier_key ON designation_identifier(key, category);
+  CREATE INDEX IF NOT EXISTS idx_identifier_designation ON designation_identifier(designation_id);
+  CREATE INDEX IF NOT EXISTS idx_identifier_category ON designation_identifier(category, designation_id);
+  CREATE TABLE IF NOT EXISTS designation_identifier_stamp (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    stamp TEXT NOT NULL
+  );
+`;
+
+/** A vessel whose payload marks one of its two identifiers. */
+const MARKED_VESSEL: NormalizedDesignation = {
+  id: 'ofac_sdn:MARKED-1',
+  source: 'ofac_sdn',
+  sourceEntryId: 'MARKED-1',
+  entityType: 'vessel',
+  primaryName: 'Marked Voyager',
+  payload: {
+    aliases: [],
+    identifiers: [
+      {
+        type: 'Vessel Registration Identification',
+        value: 'IMO 9900112',
+        validity: 'Fraudulent',
+      },
+      { type: 'MMSI', value: '990011200' },
+    ],
+    addresses: [],
+    datesOfBirth: [],
+    nationalities: [],
+  },
+};
+
+describe('a 0.8.0 mirror opened by the current service', () => {
+  /**
+   * What 0.8.0's open leaves of the identifier index when its stamp is not one
+   * it wrote: its own DDL over whatever table is there, every row deleted, and
+   * one six-column row per stored identifier, stamped `v1:`.
+   */
+  function openAsV080(handle: SqliteHandle): void {
+    handle.exec(V080_IDENTIFIER_DDL);
+    handle.exec('DELETE FROM designation_identifier');
+    const insert = handle.prepare(
+      'INSERT INTO designation_identifier (designation_id, category, key, type, value, country) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const rows = handle
+      .prepare<{ id: string; payload: string }>('SELECT id, payload FROM designation')
+      .all();
+    for (const { id, payload } of rows) {
+      for (const { type, value, country } of (
+        JSON.parse(payload) as NormalizedDesignation['payload']
+      ).identifiers) {
+        const key = value
+          .normalize('NFKC')
+          .toUpperCase()
+          .replace(/[\s\-./]/gu, '');
+        const imo = /^IMO[0-9]{7}$/u.test(key);
+        insert.run(
+          id,
+          imo ? 'imo' : 'other',
+          imo ? key.slice(3) : key,
+          type,
+          value,
+          country ?? null,
+        );
+      }
+    }
+    handle.exec(
+      "INSERT OR REPLACE INTO designation_identifier_stamp (id, stamp) VALUES (1, 'v1:|2026-09-24T04:00:00.000Z')",
+    );
+  }
+
+  /** Close the service, hand the file to `write` under 0.8.0's spec, and reopen it unopened. */
+  async function betweenReleases(write: (handle: SqliteHandle) => void): Promise<void> {
+    await getScreeningService().close();
+    resetScreeningService();
+    const store = sqliteMirrorStore({
+      path: process.env.SANCTIONS_MIRROR_PATH ?? path,
+      ...designationStoreSpec,
+    });
+    write(await store.raw());
+    await store.close();
+    initScreeningService();
+  }
+
+  const markedRows = (handle: SqliteHandle) =>
+    handle
+      .prepare(
+        `SELECT category, key, type, value, validity FROM ${IDENTIFIER_TABLE} WHERE designation_id = 'ofac_sdn:MARKED-1' ORDER BY rowid`,
+      )
+      .all();
+  const stamp = (handle: SqliteHandle) =>
+    handle
+      .prepare<{ stamp: string }>('SELECT stamp FROM designation_identifier_stamp WHERE id = 1')
+      .get()?.stamp;
+  const MARKED_ROWS = [
+    {
+      category: 'imo',
+      key: '9900112',
+      type: 'Vessel Registration Identification',
+      value: 'IMO 9900112',
+      validity: 'Fraudulent',
+    },
+    { category: 'other', key: '990011200', type: 'MMSI', value: '990011200', validity: null },
+  ];
+
+  beforeEach(async () => {
+    await switchToV1Mirror(join(dir, 'v080.db'), [...FIXTURE_DESIGNATIONS, MARKED_VESSEL]);
+    await betweenReleases((handle) => {
+      handle.exec('DROP TABLE IF EXISTS designation_identifier');
+      openAsV080(handle);
+    });
+  });
+
+  it('gives the identifier table its current columns on first open and fills them from the stored payloads', async () => {
+    expect(await screenIdentifier('IMO 9900112')).toEqual(['ofac_sdn:MARKED-1']);
+    const handle = await getScreeningService().designations.raw();
+    expect(markedRows(handle)).toEqual(MARKED_ROWS);
+    expect(stamp(handle)).toBe('v2:|2026-09-24T04:00:00.000Z');
+
+    // The mark reaches the lookup's hit; an unmarked identifier has no such field.
+    const lookUp = (value: string) =>
+      getScreeningService().screenIdentifier({ value, type: 'any', sources: ['ofac_sdn'] });
+    expect((await lookUp('9900112'))[0]?.matchedIdentifiers).toEqual([
+      MARKED_VESSEL.payload.identifiers[0],
+    ]);
+    expect((await lookUp('990011200'))[0]?.matchedIdentifiers).toEqual([
+      MARKED_VESSEL.payload.identifiers[1],
+    ]);
+  });
+
+  it('stays writable by 0.8.0 after a rollback, and is rebuilt when upgraded again', async () => {
+    expect(await screenIdentifier('IMO 9900112')).toEqual(['ofac_sdn:MARKED-1']);
+
+    await betweenReleases((handle) => {
+      openAsV080(handle);
+      expect(markedRows(handle)).toEqual(MARKED_ROWS.map((row) => ({ ...row, validity: null })));
+    });
+
+    expect(await screenIdentifier('IMO 9900112')).toEqual(['ofac_sdn:MARKED-1']);
+    const handle = await getScreeningService().designations.raw();
+    expect(markedRows(handle)).toEqual(MARKED_ROWS);
+    expect(stamp(handle)).toBe('v2:|2026-09-24T04:00:00.000Z');
   });
 });
 

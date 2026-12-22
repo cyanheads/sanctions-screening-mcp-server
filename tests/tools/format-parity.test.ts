@@ -218,6 +218,8 @@ describe('sanctions_get_designation format()', () => {
       identifiers: [
         { type: 'Passport', value: 'X1234567', country: 'RU' },
         { type: 'Tax ID', value: 'TIN-88' },
+        { type: 'Passport', value: 'X1234567', country: 'RU', validity: 'Fraudulent' },
+        { type: 'MMSI', value: '572469210', validity: 'Fraudulent' },
       ],
       addresses: [{ full: '1 Tverskaya St, Moscow', country: 'RU' }, { full: 'PO Box 9' }],
       datesOfBirth: [
@@ -242,6 +244,14 @@ describe('sanctions_get_designation format()', () => {
     expect(text).toContain('**Passport:** X1234567 (RU)');
     expect(text).toContain('**Tax ID:** TIN-88');
     expect(text).not.toContain('TIN-88 (');
+    // The list's mark follows the country, or stands alone; an unmarked number shows none.
+    expect(text.split('\n')).toEqual(
+      expect.arrayContaining([
+        '- **Passport:** X1234567 (RU)',
+        '- **Passport:** X1234567 (RU; validity: Fraudulent)',
+        '- **MMSI:** 572469210 (validity: Fraudulent)',
+      ]),
+    );
     expect(text).toContain('- 1 Tverskaya St, Moscow — RU');
     expect(text).toContain('- PO Box 9');
     expect(text).toContain('- 1971-04-02 at Leningrad');
@@ -388,9 +398,11 @@ describe('sanctions_get_designation format()', () => {
 
     expect(text).toContain('**Designated:** 2022-03-24\n**Last updated:** 2025-04-09');
     expect(text).toContain(
-      '- from: **Property in the interest of** — JOINT STOCK COMPANY SOVCOMFLOT (entry 34741)',
+      '- this entry — **Property in the interest of** → JOINT STOCK COMPANY SOVCOMFLOT (entry 34741)',
     );
-    expect(text).toContain('- to: **Owned or Controlled By** — NS ANTARCTIC (entry 46972, former)');
+    expect(text).toContain(
+      '- NS ANTARCTIC (entry 46972, former) — **Owned or Controlled By** → this entry',
+    );
     expect(text).not.toContain('`34741`');
     expect(text).not.toContain('`46972`');
 
@@ -411,6 +423,29 @@ describe('sanctions_get_designation format()', () => {
     const renderedText = readText(text);
     expect(renderedText).toContain('<<STROYGAZMONTAZH>>');
     expect(renderedText).toContain('Line one [Date].\nLine two.');
+  });
+
+  it('reads each relationship subject first in both directions, with the peer name as published', () => {
+    const name = '1. *AL_NOOR* [Trading] <Co> & Sons';
+    const related = { type: 'Associate Of', entryId: '7', name };
+    const text = render(getDesignationTool, {
+      ...base,
+      relationships: [
+        { ...related, direction: 'from', former: false },
+        { ...related, direction: 'from', former: true },
+        { ...related, direction: 'to', former: false },
+        { ...related, direction: 'to', former: true },
+      ],
+    });
+    const rendered = readText(text).split('\n');
+    expect(rendered).toContain('Direction: subject — relationship → object.');
+    const items = rendered.filter((line) => line.includes('Associate Of'));
+    expect(items).toEqual([
+      `this entry — Associate Of → ${name} (entry 7)`,
+      `this entry — Associate Of → ${name} (entry 7, former)`,
+      `${name} (entry 7) — Associate Of → this entry`,
+      `${name} (entry 7, former) — Associate Of → this entry`,
+    ]);
   });
 
   it('omits ## Relationships heading when relationships is an empty array', () => {
@@ -1835,7 +1870,7 @@ describe('sanctions_screen_identifier format()', () => {
 
   it('renders the empty result as an absence of matches, never as a clearance', () => {
     const text = render(screenIdentifierTool, { hits: [], caveat: SCREENING_CAVEAT });
-    expect(text).toContain('**No designation publishes a matching identifier.**');
+    expect(text).toContain('**No stored designation publishes a matching identifier.**');
     expect(text).toMatch(/an empty result is not a clearance/i);
   });
 });
@@ -1973,7 +2008,8 @@ describe('GLEIF tool text in content[] (issue #96)', () => {
     matchType: 'exact',
     matchedIdentifiers: [
       { type: fill(), value: fill() },
-      { type: fill(), value: fill(), country: fill() },
+      { type: fill(), value: fill(), country: fill(), validity: fill() },
+      { type: fill(), value: fill(), validity: fill() },
     ],
     matchedOn,
   });
@@ -2390,6 +2426,8 @@ describe('sanctions list text in content[] (issue #96)', () => {
         matchedIdentifiers: [
           { type: fill(), value: fill() },
           { type: fill(), value: fill(), country: fill() },
+          { type: fill(), value: fill(), country: fill(), validity: fill() },
+          { type: fill(), value: fill(), validity: fill() },
         ],
       },
       {
@@ -2425,6 +2463,8 @@ describe('sanctions list text in content[] (issue #96)', () => {
     identifiers: [
       { type: fill(), value: fill(), country: fill() },
       { type: fill(), value: fill() },
+      { type: fill(), value: fill(), country: fill(), validity: fill() },
+      { type: fill(), value: fill(), validity: fill() },
     ],
     addresses: [{ full: fill(), country: fill() }, { full: fill() }],
     datesOfBirth: [

@@ -14,6 +14,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { clampPageLimit, pageLimitSchema } from '@/mcp-server/normalize-inputs.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
+import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
 import {
   type DesignationRelationship,
   isOfacSource,
@@ -21,14 +22,22 @@ import {
   SOURCE_LABELS,
   type SourceCode,
 } from '@/services/screening/types.js';
-import { renderNotice, SCREENING_CAVEAT } from './_shared.js';
+import {
+  CSL_ENTRY_ID_TEXT,
+  designationNotFound,
+  HARVEST_AND_PARSER_NOTICE_TEXT,
+  identifierValueText,
+  renderNotice,
+  SCREENING_CAVEAT,
+  ValiditySchema,
+} from './_shared.js';
 
 const RELATIONSHIPS_PAGE_LIMIT = 100;
 
 export const getDesignationTool = tool('sanctions_get_designation', {
   title: 'sanctions-screening-mcp-server: get designation',
   description:
-    "Fetch the full record for one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — the drill-in after sanctions_screen_name or sanctions_screen_identifier surfaces a candidate, or the lookup for a reference a notice cites (UN QDe.004, EU EU.27.28, UK OFSI Group ID, or UN TAe.010 on the UK list). Returns all published aliases, identifiers (passport, national ID, tax and registration numbers, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone numbers, email addresses, websites), addresses, dates and places of birth at the precision the source published, nationalities, descriptive features (a vessel's flag, type, and tonnage; an aircraft's model and operator; a title or gender; sanctions notes; the UK measures imposed and designation source), sanctioning program, legal basis, designation date, the UN reference number a UK or EU designation implements, UK last-updated date, statement of reasons, parent companies, and subsidiaries (on uk), and paged bidirectional OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). The record reflects exactly what the source published; missing fields mean the source omitted them. This is a screening aid — the designation record supports a compliance review, it is not itself a determination.",
+    "Fetch the full record for one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — the drill-in after sanctions_screen_name or sanctions_screen_identifier surfaces a candidate, or the lookup for a reference a notice cites (UN QDe.004, EU EU.27.28, UK OFSI Group ID, or UN TAe.010 on the UK list). Returns all published aliases, identifiers (passport, national ID, tax and registration numbers, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone and fax numbers, email addresses, websites; validity carries the mark OFAC or the EU puts on one it knows to be fraudulent, false, expired, lost, or revoked), addresses, dates and places of birth at the precision the source published, nationalities, descriptive features (a vessel's flag, type, and tonnage; an aircraft's model and operator; a title or gender on OFAC; a person's functions or roles on eu and un; sanctions notes; the UK measures imposed and designation source), sanctioning program, legal basis, designation date, the UN reference number a UK or EU designation implements, last-updated date (on uk and un), remarks, statement of reasons, parent companies, and subsidiaries (on uk), and paged bidirectional OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). Values are as the source published them, but the server does not read every published field (document issue and expiry dates, for example), so a missing field does not show that the source omitted it. This is a screening aid — the designation record supports a compliance review, it is not itself a determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     source: z.enum(SOURCE_CODES).describe('Which source list the entry belongs to.'),
@@ -36,7 +45,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .string()
       .min(1)
       .describe(
-        "The source list's own entry ID (the sourceEntryId from sanctions_screen_name), the reference number the list publishes for the entry (UN QDe.004, EU EU.27.28, UK OFSI Group ID 14196), or, on uk and eu, the UN reference number the entry implements (TAe.010). Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028).",
+        `The source list's own entry ID (the sourceEntryId from sanctions_screen_name), the reference number the list publishes for the entry (UN QDe.004, EU EU.27.28, UK OFSI Group ID 14196), or, on uk and eu, the UN reference number the entry implements (TAe.010). Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028). ${CSL_ENTRY_ID_TEXT}`,
       ),
     relationshipsLimit: pageLimitSchema(
       RELATIONSHIPS_PAGE_LIMIT,
@@ -55,7 +64,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
   output: z.object({
     source: z.enum(SOURCE_CODES).describe('Source list the entry belongs to.'),
     sourceLabel: z.string().describe('Human-readable name of the source list.'),
-    sourceEntryId: z.string().describe("The source list's own entry ID."),
+    sourceEntryId: z.string().describe(`The source list's own entry ID. ${CSL_ENTRY_ID_TEXT}`),
     referenceNumber: z
       .string()
       .optional()
@@ -89,7 +98,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .string()
       .optional()
       .describe(
-        'Per-record last-updated date in YYYY-MM-DD when known to day precision, or published date text otherwise (UK Sanctions List only; absent when unpublished or on non-UK lists).',
+        'When the list last updated this record, in YYYY-MM-DD when known to day precision, or published date text otherwise (uk and un only, the latest date where un prints several; absent when unpublished or on any other list).',
       ),
     aliases: z
       .array(
@@ -98,7 +107,9 @@ export const getDesignationTool = tool('sanctions_get_designation', {
             name: z.string().describe('Alias as published.'),
             nameType: z
               .enum(['primary', 'aka', 'fka', 'low-quality-aka'])
-              .describe('Alias provenance: a.k.a., f.k.a., or a low-quality a.k.a.'),
+              .describe(
+                'Alias provenance: a.k.a., f.k.a., or a low-quality a.k.a. The EU list notes a weak or former name in remarks instead, so an EU aka can be either.',
+              ),
           })
           .describe('One published alias.'),
       )
@@ -110,17 +121,18 @@ export const getDesignationTool = tool('sanctions_get_designation', {
             type: z
               .string()
               .describe(
-                'Identifier category as the source labels it (e.g. Passport, National ID, SWIFT/BIC, Digital Currency Address - XBT, Phone Number, Website).',
+                'Identifier category as the source labels it (e.g. Passport, National ID, SWIFT/BIC, Digital Currency Address - XBT). Contact details are labelled alike on every list that publishes them: Website, Email Address, Phone Number, Fax Number.',
               ),
             value: z
               .string()
               .describe('Identifier value exactly as published, letter case included.'),
             country: z.string().optional().describe('Issuing country/authority, when published.'),
+            validity: ValiditySchema,
           })
           .describe('One structured identifier.'),
       )
       .describe(
-        'Published identifiers: identity documents (passport, national ID, tax, registration) and, where the source publishes them, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone numbers, email addresses, and websites.',
+        'Published identifiers: identity documents (passport, national ID, tax, registration) and, where the source publishes them, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone and fax numbers, email addresses, and websites.',
       ),
     addresses: z
       .array(
@@ -161,7 +173,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
             type: z
               .string()
               .describe(
-                "The source's own label for the value, verbatim (e.g. Vessel Flag, VESSEL TYPE, Secondary sanctions risk:, CurrentBelievedFlagOfShip).",
+                "The source's own label for the value, verbatim (e.g. Vessel Flag, VESSEL TYPE, Secondary sanctions risk:, CurrentBelievedFlagOfShip; function on eu and DESIGNATION on un both name a role or office).",
               ),
             value: z
               .string()
@@ -176,7 +188,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
           .describe('One published descriptive value.'),
       )
       .describe(
-        "Values the source publishes to describe the party rather than identify it, in published order: OFAC's vessel flag, type, and tonnage, aircraft model and operator, title, gender, and sanctions notes; the UK list's designation source and measures imposed (DesignationSource, SanctionsImposed), then its ship details. Empty when the source publishes none. Screening never matches on them.",
+        "Values the source publishes to describe the party rather than identify it, in published order: OFAC's vessel flag, type, and tonnage, aircraft model and operator, title, gender, and sanctions notes; the EU list's functions, in each language it writes them; the UN list's roles or offices; the UK list's designation source and measures imposed (DesignationSource, SanctionsImposed), then its ship details. Empty when the source publishes none of these. Screening never matches on them.",
       ),
     parentCompanies: z
       .array(z.string())
@@ -223,7 +235,9 @@ export const getDesignationTool = tool('sanctions_get_designation', {
     remarks: z
       .string()
       .optional()
-      .describe('Free-form remarks published by the source, when present.'),
+      .describe(
+        'Free-form remarks published by the source, when present. On eu, the remark on the entity, then the notes the list prints on single names ("low quality alias", "formerly known as"), each distinct text once and separated by a line break; a name note does not say which alias it describes. EU remarks on documents, addresses, birth details, and citizenships are not read.',
+      ),
     caveat: z
       .string()
       .describe(
@@ -251,7 +265,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .string()
       .optional()
       .describe(
-        'Guidance when relationshipsOffset sits past the end of the relationship list, or when relationshipsLimit was clamped.',
+        `Guidance when relationshipsOffset sits past the end of the relationship list, or when relationshipsLimit was clamped. ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -285,6 +299,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       throw ctx.fail('mirror_not_ready', 'The local sanctions mirror is not yet populated.');
     }
 
+    const harvestStates = await svc.harvestStates([input.source]);
     const lookup = await svc.resolveDesignation(input.source as SourceCode, input.entryId);
     if (lookup.kind === 'ambiguous') {
       const held =
@@ -298,17 +313,15 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       );
     }
     if (lookup.kind === 'not_found') {
-      throw ctx.fail(
-        'designation_not_found',
-        `No ${input.source} designation with entry ID, reference number, or UN reference number "${input.entryId}".`,
-      );
+      const { message, data } = designationNotFound(input.source, input.entryId, harvestStates);
+      throw ctx.fail('designation_not_found', message, data);
     }
 
     const d = lookup.designation;
     let relationships: DesignationRelationship[] | undefined;
+    const notices: string[] = [];
 
     if (isOfacSource(d.source)) {
-      const notices: string[] = [];
       const limit = clampPageLimit(
         input.relationshipsLimit,
         RELATIONSHIPS_PAGE_LIMIT,
@@ -331,9 +344,13 @@ export const getDesignationTool = tool('sanctions_get_designation', {
           `Offset ${input.relationshipsOffset} is past the end of this designation's relationships, which holds ${page.total} relationship(s). Re-request from relationshipsOffset 0 and page forward with nextOffset.`,
         );
       }
-      if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
       relationships = page.relationships;
     }
+    notices.push(
+      ...harvestNotices(harvestStates),
+      ...earlierParserNotices(harvestStates, 'record'),
+    );
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
       source: d.source,
@@ -386,9 +403,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
     if (r.identifiers.length > 0) {
       lines.push('\n## Identifiers');
       for (const i of r.identifiers) {
-        lines.push(
-          `- **${esc(i.type)}:** ${esc(i.value)}${i.country ? ` (${esc(i.country)})` : ''}`,
-        );
+        lines.push(`- **${esc(i.type)}:** ${esc(identifierValueText(i))}`);
       }
     }
     if (r.addresses.length > 0) {
@@ -431,10 +446,14 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       for (const sub of r.subsidiaries) lines.push(`- ${esc(sub)}`);
     }
     if (r.relationships && r.relationships.length > 0) {
-      lines.push('\n## Relationships');
+      lines.push('\n## Relationships\n\nDirection: subject — relationship → object.\n');
+      // OFAC reads a link From, type, To; an incoming one has the linked entry as its subject.
       for (const rel of r.relationships) {
+        const peer = `${esc(rel.name)} (entry ${esc(rel.entryId)}${rel.former ? ', former' : ''})`;
         lines.push(
-          `- ${rel.direction}: **${esc(rel.type)}** — ${esc(rel.name)} (entry ${esc(rel.entryId)}${rel.former ? ', former' : ''})`,
+          rel.direction === 'from'
+            ? `- this entry — **${esc(rel.type)}** → ${peer}`
+            : `- ${peer} — **${esc(rel.type)}** → this entry`,
         );
       }
     }

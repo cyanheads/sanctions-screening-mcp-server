@@ -26,6 +26,7 @@ import {
 import { leiChecksumValid } from '@/services/screening/lei-checksum.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
+import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
 import {
   type NormalizedLeiRelationship,
   SOURCE_CODES,
@@ -33,11 +34,14 @@ import {
 } from '@/services/screening/types.js';
 import {
   alsoListedText,
+  CSL_ENTRY_ID_TEXT,
   crossReferencePointer,
   entryRefText,
+  HARVEST_AND_PARSER_NOTICE_TEXT,
   HitSourcesSchema,
   MatchedIdentifierSchema,
   matchedIdentifierText,
+  renderNotice,
   SCREENING_CAVEAT,
   ScreenedInputSchema,
   screenedInputText,
@@ -520,7 +524,9 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
                     sourceLabel: z.string().describe('Human-readable source list name.'),
                     sourceEntryId: z
                       .string()
-                      .describe('Source entry ID — pass to sanctions_get_designation.'),
+                      .describe(
+                        `Source entry ID — pass to sanctions_get_designation. ${CSL_ENTRY_ID_TEXT}`,
+                      ),
                     sources: HitSourcesSchema,
                     primaryName: z.string().describe('Primary published name of the designation.'),
                     matchedName: z
@@ -652,8 +658,14 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       .describe('Decision-support caveat — node screening is an aid, not a determination.'),
   }),
   enrichment: {
-    notice: z.string().optional().describe('Input normalization notice when limit was clamped.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        `Says when limit was clamped. When this page screened at least one node: ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
+      ),
   },
+  enrichmentTrailer: { notice: { render: renderNotice } },
   errors: [
     {
       reason: 'invalid_cursor',
@@ -721,8 +733,9 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       (a, b) => a.depth - b.depth || lexical(a.lei, b.lei),
     );
     const limit = Math.min(input.limit, PAGE_LIMIT);
+    const notices: string[] = [];
     if (input.limit > PAGE_LIMIT) {
-      ctx.enrich.notice(`Requested limit ${input.limit} clamped to ${PAGE_LIMIT} records.`);
+      notices.push(`Requested limit ${input.limit} clamped to ${PAGE_LIMIT} records.`);
     }
     const query = {
       lei,
@@ -802,7 +815,12 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       reportingExceptionsLoaded,
     );
     const screensByLei = new Map<string, CrossReferenceResult>();
-    if (screened) {
+    if (screened && pageNodes.length > 0) {
+      const harvestStates = await svc.harvestStates(SOURCE_CODES);
+      notices.push(
+        ...harvestNotices(harvestStates),
+        ...earlierParserNotices(harvestStates, 'identifiers'),
+      );
       for (const node of pageNodes) {
         ctx.signal.throwIfAborted();
         screensByLei.set(
@@ -817,6 +835,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       }
     }
     const flaggedNodeCount = [...screensByLei.values()].filter((s) => s.hits.length > 0).length;
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
       rootLei: lei,

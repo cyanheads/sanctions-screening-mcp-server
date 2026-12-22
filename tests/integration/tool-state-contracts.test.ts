@@ -29,6 +29,7 @@ import {
   SOURCE_CODES,
   type SourceCode,
 } from '@/services/screening/types.js';
+import { DAY_1, harvested, recordRun, storeOnEach } from '../services/_harvests.js';
 import {
   emptyGlobalService,
   holdRebuild,
@@ -810,6 +811,9 @@ describe('capped result disclosure and retrieval', () => {
   it('stays silent about overflow when the whole set fits inside the limit', async () => {
     global = await seededGlobalService();
     await global.service.ingestDesignations(overflowDesignations);
+    // Every list stored and current, so nothing else has anything to say either.
+    await storeOnEach(global.service);
+    await recordRun(global.service, DAY_1, 'complete', harvested(DAY_1));
 
     const ctx = ctxFor(screenNameTool.errors);
     await screenNameTool.handler(

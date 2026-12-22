@@ -26,6 +26,7 @@ import {
 } from '@/services/screening/sanctions-ingest.js';
 import { LEI_STRICT_SCAN_BOUND } from '@/services/screening/screening-service.js';
 import { parseXml } from '@/services/screening/xml.js';
+import { DAY_1, harvested, recordRun } from '../services/_harvests.js';
 import {
   emptyGlobalService,
   type SeededService,
@@ -337,6 +338,7 @@ describe('GLEIF entity status and successor entities (issue #94)', () => {
       sanctionsScreen: _screen,
       screeningStatus: _status,
       caveat: _caveat,
+      notice: _notice,
       ...entity
     } = result.structuredContent as Record<string, unknown>;
     expect(entity).toStrictEqual({
@@ -871,6 +873,7 @@ describe('published designation details on both surfaces (issue #22)', () => {
             <LocPartTypeValues>
               <LocPartType ID="1">Unknown</LocPartType><LocPartType ID="1454">CITY</LocPartType><LocPartType ID="1455">STATE/PROVINCE</LocPartType>
             </LocPartTypeValues>
+            <ValidityValues><Validity ID="1">Valid</Validity><Validity ID="2">Fraudulent</Validity></ValidityValues>
           </ReferenceValueSets>
           <Locations>
             <Location ID="34442"><LocationCountry CountryID="11216" CountryRelevanceID="1413" />
@@ -1891,6 +1894,7 @@ describe('OFAC ProfileRelationship links and UK entity details on sanctions_get_
         former: false,
       },
     ]);
+    await recordRun(seeded.service, DAY_1, 'complete', harvested(DAY_1));
   });
 
   afterEach(async () => {
@@ -1922,7 +1926,7 @@ describe('OFAC ProfileRelationship links and UK entity details on sanctions_get_
     const outText = contentOf(outgoing);
     expect(outText).toContain('## Relationships');
     expect(outText).toContain(
-      '- from: **Property in the interest of** — JOINT STOCK COMPANY SOVCOMFLOT (entry 34741)',
+      '- this entry — **Property in the interest of** → JOINT STOCK COMPANY SOVCOMFLOT (entry 34741)',
     );
 
     // Paging incoming edges on 34741: 3 total (2 current, 1 former).
@@ -1956,7 +1960,7 @@ describe('OFAC ProfileRelationship links and UK entity details on sanctions_get_
     expect(page2.structuredContent).not.toHaveProperty('nextOffset');
     const page2Text = contentOf(page2);
     expect(page2Text).toContain(
-      '- to: **Property in the interest of** — NS CORAL (entry 46974, former)',
+      '- NS CORAL (entry 46974, former) — **Property in the interest of** → this entry',
     );
 
     // ofac_consolidated works independently with an overlapping relationship ID.

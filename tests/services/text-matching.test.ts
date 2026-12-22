@@ -12,6 +12,7 @@ import {
   buildFtsMatch,
   buildLegalFormFtsMatch,
   comparisonForms,
+  completionWords,
   deletionSignatures,
   doubleMetaphone,
   FUZZY_STOPLIST,
@@ -446,8 +447,13 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
     candidate: readonly string[],
     threshold: number,
     withSound: boolean,
-  ): { covered: number; distinctiveCovered: number; phonetic: number } => {
+  ): { best: number; covered: number; distinctiveCovered: number; phonetic: number } => {
+    // The one-letter words of these vocabularies are Latin: initials beside a longer distinctive word.
+    const longer = query.filter((q) => q.distinctive && q.text.length > 1);
+    const isInitial = (q: { distinctive: boolean; text: string }): boolean =>
+      q.distinctive && q.text.length === 1 && longer.length > 0;
     const spellPairs = (q: { distinctive: boolean; text: string }, c: string): boolean => {
+      if (isInitial(q) && !isStoplistToken(c) && c.startsWith(q.text)) return true;
       const s = jaroWinkler(q.text, c);
       return s >= threshold && (!q.distinctive || q.text === c || !isStoplistToken(c));
     };
@@ -499,7 +505,23 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
       return best;
     };
     const { covered, phonetic } = maxAll(0);
-    return { covered, distinctiveCovered, phonetic };
+    const score = (tokens: readonly { text: string }[]) =>
+      bestTokenScore(
+        tokens.map((q) => q.text),
+        [...candidate],
+      );
+    // Beside initials, they count toward admission and set the score only by the longer words' leave.
+    if (!query.some(isInitial)) {
+      return { best: score(query), covered, distinctiveCovered, phonetic };
+    }
+    const wordSpelled = longer.some((q) => candidate.some((c) => spellPairs(q, c)));
+    const bySoundAlone = !wordSpelled && phonetic > 0;
+    return {
+      best: score(bySoundAlone ? query : query.filter((q) => !isInitial(q))),
+      covered,
+      distinctiveCovered: wordSpelled || bySoundAlone ? distinctiveCovered : 0,
+      phonetic,
+    };
   };
 
   it('matches an exhaustive one-to-one search over 20,000 random token lists, with and without sound, in any order', () => {
@@ -514,6 +536,8 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
       belowFloor: 0,
       soundCovered: 0,
       soundReassigned: 0,
+      initialsAlone: 0,
+      initialBesideSound: 0,
     };
     const key = soundKeys();
     for (let i = 0; i < 20_000; i++) {
@@ -523,11 +547,7 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
       const threshold = pick([0.7, 0.85, 0.85, 0.9, 1]);
       const withSound = i % 2 === 1;
       const prepared = scoringQuery(queryTokens);
-      const expectedBest = bestTokenScore(queryTokens, candidateTokens);
-      const expected = {
-        best: expectedBest,
-        ...bruteForce(prepared, candidateTokens, threshold, withSound),
-      };
+      const expected = bruteForce(prepared, candidateTokens, threshold, withSound);
       const actual = scoreTokenPairs(
         prepared,
         candidateTokens,
@@ -571,6 +591,11 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
       if (expected.phonetic > 0) exercised.soundCovered++;
       if (withSound && expected.covered - expected.phonetic < expected.distinctiveCovered) {
         exercised.soundReassigned++;
+      }
+      if (prepared.some((q) => q.initial) && expected.covered > 0) {
+        if (expected.phonetic > 0 && expected.distinctiveCovered > 0) {
+          exercised.initialBesideSound++;
+        } else if (expected.distinctiveCovered === 0) exercised.initialsAlone++;
       }
       for (const q of prepared) {
         for (const c of candidateTokens) {
@@ -662,7 +687,7 @@ describe('scoreTokenPairs — words that sound alike (issue #92)', () => {
     ]);
   });
 
-  it('leaves best and distinctiveCovered unchanged when sound keys are supplied over 20,000 random lists', () => {
+  it('leaves best and distinctiveCovered unchanged when sound keys are supplied over 20,000 random lists, but for an initial beside a word covered by sound', () => {
     const random = seeded(92);
     const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)] as T;
     // Sound-alike families on both sides of 0.65, stoplisted and short-key words, and a non-Latin one.
@@ -676,6 +701,7 @@ describe('scoreTokenPairs — words that sound alike (issue #92)', () => {
       Array.from({ length: min + Math.floor(random() * (max - min + 1)) }, () => pick(VOCABULARY));
     const mismatches: unknown[] = [];
     let soundCovered = 0;
+    let besideInitial = 0;
     const key = soundKeys();
     for (let i = 0; i < 20_000; i++) {
       const queryTokens = tokens(1, 5);
@@ -684,9 +710,15 @@ describe('scoreTokenPairs — words that sound alike (issue #92)', () => {
       const prepared = scoringQuery(queryTokens);
       const spelled = scoreTokenPairs(prepared, candidateTokens, threshold);
       const sounded = scoreTokenPairs(prepared, candidateTokens, threshold, key);
+      // `x` beside a longer word, none of them spelled and one covered by sound.
+      const raised =
+        prepared.some((token) => token.text === 'x') &&
+        spelled.distinctiveCovered === 0 &&
+        sounded.phonetic > 0;
+      if (raised && sounded.distinctiveCovered > 0) besideInitial++;
       if (
-        !Object.is(sounded.best, spelled.best) ||
-        sounded.distinctiveCovered !== spelled.distinctiveCovered ||
+        (!raised && !Object.is(sounded.best, spelled.best)) ||
+        (!raised && sounded.distinctiveCovered !== spelled.distinctiveCovered) ||
         sounded.covered < spelled.covered ||
         sounded.covered > Math.min(queryTokens.length, candidateTokens.length) ||
         sounded.phonetic < sounded.covered - spelled.covered ||
@@ -699,6 +731,7 @@ describe('scoreTokenPairs — words that sound alike (issue #92)', () => {
     }
     expect(mismatches.slice(0, 5)).toEqual([]);
     expect(soundCovered).toBeGreaterThan(1_000);
+    expect(besideInitial).toBeGreaterThan(0);
   });
 
   it.each([
@@ -917,8 +950,11 @@ describe('oneToOneCoverage — each query word takes a name word of its own (iss
       Array.from({ length: min + Math.floor(random() * (max - min + 1)) }, () =>
         pick(random() < 0.85 ? family : VOCABULARY),
       );
-    /** The pairing rule, restated over the primitives: spelling, then sound at the floor. */
+    /** The query's one-letter words, when a longer distinctive word is beside them. */
+    let initials: readonly string[] = [];
+    /** The pairing rule, restated over the primitives: an initial's word, spelling, then sound at the floor. */
     const pairs = (q: string, c: string, threshold: number): boolean => {
+      if (initials.includes(q) && !isStoplistToken(c) && c.startsWith(q)) return true;
       const score = jaroWinkler(q, c);
       if (score >= threshold) return q === c || !isStoplistToken(c) || [...q].length === 1;
       const key = doubleMetaphone(q);
@@ -954,6 +990,7 @@ describe('oneToOneCoverage — each query word takes a name word of its own (iss
       belowFloor: 0,
       stoplistRefused: 0,
       letterOnStoplisted: 0,
+      initialByPrefix: 0,
     };
     for (let i = 0; i < 20_000; i++) {
       family = pick(FAMILIES);
@@ -961,6 +998,14 @@ describe('oneToOneCoverage — each query word takes a name word of its own (iss
       const candidateTokens = tokens(0, 5);
       const threshold = pick([0.7, 0.85, 0.85, 0.9, 1]);
       const words = [...new Set(splitOnStoplist(queryTokens).distinctive)];
+      initials = words.some((word) => word.length > 1) ? words.filter((w) => w.length === 1) : [];
+      if (
+        initials.some((q) =>
+          candidateTokens.some((c) => pairs(q, c, threshold) && jaroWinkler(q, c) < threshold),
+        )
+      ) {
+        exercised.initialByPrefix++;
+      }
       const expected = largest(words, candidateTokens, threshold);
       const actual = count(queryTokens, candidateTokens, threshold);
       const reordered = count(
@@ -1064,14 +1109,16 @@ describe('scoreTokenPairs — one-to-one coverage, stoplist guard, and sound flo
     });
     // No one-letter carve-out in scoreTokenPairs (`a` ~ `al` 0.85, `o` ~ `of` 0.85, `s` ~ `sa` 0.85):
     // `n` still matches non-stoplisted `na` (0.85), while `a` ~ `al` (stoplisted) is refused (1/3, not 2/3).
+    // Beside `petrov`, uncovered, the letters count nothing toward admission.
     expect(score(['a', 'n', 'petrov'], ['al', 'kaida', 'na', 'subkontynencie'])).toMatchObject({
       covered: 1,
-      distinctiveCovered: 1,
+      distinctiveCovered: 0,
     });
+    // `s` opens `sur`; `sa` and `al` are stoplisted.
     expect(
       score(['acme', 'trading', 's', 'a'], ['banco', 'del', 'sur', 'sa', 'al', 'baraka']),
     ).toMatchObject({
-      covered: 0,
+      covered: 1,
       distinctiveCovered: 0,
     });
     expect(score(['o', 'brien', 'sons'], ['sons', 'of', 'abyan'])).toMatchObject({
@@ -1172,6 +1219,139 @@ describe('scoreTokenPairs — one-to-one coverage, stoplist guard, and sound flo
     expect(stoplistAndSound.distinctiveCovered).toBe(0);
     expect(stoplistAndSound.phonetic).toBe(1);
     expect(stoplistAndSound.best).toBeGreaterThanOrEqual(0.85);
+  });
+});
+
+describe('initials — a letter beside a longer word (issue #112)', () => {
+  const pairs = (query: string, name: string, opts: { sound?: boolean } = {}) =>
+    scoreTokenPairs(
+      scoringQuery(tokenize(fold(query))),
+      tokenize(fold(name)),
+      0.85,
+      opts.sound === false ? undefined : soundKeys(),
+    );
+  const completed = (query: string, name: string) =>
+    oneToOneCoverage(scoringQuery(tokenize(fold(query))), tokenize(fold(name)), 0.85, soundKeys());
+
+  it.each([
+    ['V. Putin', 'Vladimir Vladimirovich PUTIN', 2, 2],
+    ['V. Putin', 'Igor Alexandrovich PUTIN', 1, 1],
+    ['V. V. Putin', 'Vladimir Vladimirovich PUTIN', 3, 2],
+    ['Putin V.V.', 'Vladimir Vladimirovich PUTIN', 3, 2],
+    ['V. V. Putin', 'Maria Vladimirovna PUTINA', 2, 2],
+    ['V. V. Putin', 'Vladimir PUTIN', 2, 2],
+    ['В. В. Путин', 'Владимир Владимирович Путин', 3, 2],
+    ['Β. Πούτιν', 'Βλαντιμίρ Πούτιν', 2, 2],
+    // One name word, taken by the longer query word it spells, never by both.
+    ['P. Putin', 'PUTIN', 1, 1],
+    ['P. Putin', 'Putin Petr', 2, 2],
+    // Never a stoplisted word, which only a completion lets a letter take, nor a word the letter is inside.
+    ['D. Ivanov', 'de la Ivanov', 1, 2],
+    ['L. Ivanov', 'Pavel Ivanov', 1, 1],
+  ])('covers a word that starts with the letter: %j ~ %j', (query, name, covered, words) => {
+    expect(pairs(query, name)).toEqual({
+      best: name.endsWith('PUTINA') ? jaroWinkler('putin', 'putina') : 1,
+      covered,
+      distinctiveCovered: covered,
+      phonetic: 0,
+    });
+    expect(completed(query, name)).toBe(words);
+  });
+
+  it('reads the letters of a name that holds nothing else as its words', () => {
+    // `M.S.D.` has no longer word to cover, and the query holds all of it.
+    expect(pairs('M.S.D. Group', 'M.S.D.')).toEqual({
+      best: 1,
+      covered: 3,
+      distinctiveCovered: 3,
+      phonetic: 0,
+    });
+    expect(pairs('Boiler Plant T.E.M.', 'T.E.M. Co.')).toMatchObject({
+      best: 1,
+      distinctiveCovered: 3,
+    });
+    // One letter of its own the query lacks, or one letter in all, is no name match.
+    expect(pairs('S.M. Gadzhiev', 'S.M.G.').distinctiveCovered).toBe(0);
+    expect(pairs('V. Putin', 'V.').distinctiveCovered).toBe(0);
+  });
+
+  it('counts nothing toward admission when letters are all a name covers', () => {
+    const { best, ...counts } = pairs('V. Putin', 'ACCESOS ELECTRONICOS S.A.DE C.V.');
+    expect(counts).toEqual({ covered: 1, distinctiveCovered: 0, phonetic: 0 });
+    // The letter's identical pair is no measure of the name.
+    expect(best).toBeLessThan(0.85);
+    expect(pairs('LLC V. V. Putin', 'LLC V. V. Ivanov')).toMatchObject({
+      covered: 3,
+      distinctiveCovered: 0,
+    });
+  });
+
+  it('scores the longer word, not the letter, once the longer word is spelled', () => {
+    expect(pairs('Logarcheo S.A.', 'LOGAICA,S.A')).toEqual({
+      best: jaroWinkler('logarcheo', 'logaica'),
+      covered: 3,
+      distinctiveCovered: 3,
+      phonetic: 0,
+    });
+    expect(jaroWinkler('logarcheo', 'logaica')).toBeCloseTo(0.854, 3);
+  });
+
+  it('counts a letter beside a longer word covered by sound, and lets it set the score', () => {
+    expect(pairs('M. Gaddafi', 'M. Qadhafi')).toEqual({
+      best: 1,
+      covered: 2,
+      distinctiveCovered: 1,
+      phonetic: 1,
+    });
+    // By prefix the letter's pair is weak, and the sound pair is under the floor.
+    expect(pairs('M. Gaddafi', 'QADHAFI Muammar')).toEqual({
+      best: jaroWinkler('gaddafi', 'qadhafi'),
+      covered: 2,
+      distinctiveCovered: 1,
+      phonetic: 1,
+    });
+    // No letter, or no sound key: nothing beside the longer word, or no longer word.
+    expect(pairs('M. Gaddafi', 'Hannibal Qadhafi').distinctiveCovered).toBe(0);
+    expect(pairs('M. Gaddafi', 'M. Qadhafi', { sound: false }).distinctiveCovered).toBe(0);
+  });
+
+  it('reads a letter on the native word, so a romanized `yu` is the initial Ю', () => {
+    const query = scoringQuery(['yu', 'borisov'], ['ю', 'борисов']);
+    expect(query.map((token) => token.initial)).toEqual([true, false]);
+    expect(scoreTokenPairs(query, ['yuriy', 'borisov'], 0.85)).toEqual({
+      best: 1,
+      covered: 2,
+      distinctiveCovered: 2,
+      phonetic: 0,
+    });
+    expect(scoreTokenPairs(query, ['du', 'yu', 'rong'], 0.85).distinctiveCovered).toBe(0);
+    // Typed in Latin, `Yu` is a word.
+    expect(scoringQuery(['yu', 'borisov']).some((token) => token.initial)).toBe(false);
+  });
+
+  it('leaves a query alone that has no other distinctive word, or whose one-character word is no letter', () => {
+    const initials = (query: string) =>
+      scoringQuery(tokenize(fold(query)))
+        .filter((token) => token.initial)
+        .map((token) => token.text);
+    expect(initials('V. Putin')).toEqual(['v']);
+    expect(initials('Zverev S.A.')).toEqual(['s', 'a']);
+    expect(initials('Ж. Борисов')).toEqual(['ж']);
+    for (const query of ['V. V.', 'S.A. Ltd', 'X', '7 Putin', '王 Putin', 'ش بنك', 'Putin']) {
+      expect(initials(query), query).toEqual([]);
+    }
+    // As before: the letter is a word like any other.
+    expect(pairs('S.A. Ltd', 'Sur SA Ltd')).toMatchObject({ covered: 1, distinctiveCovered: 0 });
+    expect(pairs('7 Putin', '7 Brigade')).toEqual({
+      best: 1,
+      covered: 1,
+      distinctiveCovered: 1,
+      phonetic: 0,
+    });
+  });
+
+  it('keeps the completion’s one-letter reach to a stoplisted two-letter word', () => {
+    expect(completed('A Emmeh Industries', 'Al Emmeh Industries')).toBe(3);
   });
 });
 
@@ -1308,15 +1488,19 @@ describe('fuzzy stoplist (issue #55)', () => {
 });
 
 describe('legal-form spellings (issue #90)', () => {
-  it('keys each form by its canonical spelling, and every canonical is on the fuzzy stoplist', () => {
-    expect([...LEGAL_FORM_SPELLINGS.keys()]).toEqual([
-      ...['ltd', 'co', 'corp', 'inc', 'llp', 'lp', 'plc', 'ag'],
-      ...['llc', 'jsc', 'pjsc', 'ojsc', 'cjsc'],
-    ]);
+  it('keys each form by its canonical spelling, and every form with a spelling in words is on the fuzzy stoplist', () => {
     for (const [canonical, spellings] of LEGAL_FORM_SPELLINGS) {
       expect(spellings[0], canonical).toBe(canonical);
-      expect(isStoplistToken(canonical), canonical).toBe(true);
     }
+    const inWords = [
+      ...['ltd', 'co', 'corp', 'inc', 'llp', 'lp', 'plc', 'ag'],
+      ...['llc', 'jsc', 'pjsc', 'ojsc', 'cjsc'],
+    ];
+    expect([...LEGAL_FORM_SPELLINGS.keys()]).toEqual(expect.arrayContaining(inWords));
+    expect(inWords.filter((canonical) => !isStoplistToken(canonical))).toEqual([]);
+    // Forms the stoplist never held stay off it: some are words of a name (`as`, `kk`).
+    const offStoplist = ['sal', 'as', 'kk', 'zoo', 'cv', 'rl', 'ca', 'ab', 'eu', 'dd', 'sc'];
+    expect(offStoplist.filter(isStoplistToken)).toEqual([]);
   });
 
   it('holds folded spellings, each in exactly one form', () => {
@@ -1473,16 +1657,16 @@ describe('legal-form spellings (issue #90)', () => {
 
   it('widens each legal form of a fold to every spelling, quoted like the literal match', () => {
     expect(buildLegalFormFtsMatch(['stg', 'holdings', 'ltd'])).toBe(
-      '"stg" AND "holdings" AND ("ltd" OR "limited")',
+      '"stg" AND "holdings" AND ("ltd" OR "limited" OR "l t d")',
     );
     expect(buildLegalFormFtsMatch(['jsc', 'vtb', 'bank'])).toBe(
-      '("jsc" OR "joint stock company" OR "non public joint stock company" OR "ao" OR "aktsionernoe obshchestvo" OR "aktsionernoye obshchestvo" OR "aktsionernoe obschestvo" OR "ао" OR "акционерное общество" OR "непубличное акционерное общество") AND "vtb" AND "bank"',
+      '("jsc" OR "joint stock company" OR "non public joint stock company" OR "ao" OR "aktsionernoe obshchestvo" OR "aktsionernoye obshchestvo" OR "aktsionernoe obschestvo" OR "ао" OR "акционерное общество" OR "непубличное акционерное общество" OR "j s c") AND "vtb" AND "bank"',
     );
   });
 
   it('quotes each repeated token once, and widens nothing without a legal form', () => {
     expect(buildLegalFormFtsMatch(['ltd', 'acme', 'ltd', 'ltd'])).toBe(
-      '("ltd" OR "limited") AND "acme"',
+      '("ltd" OR "limited" OR "l t d") AND "acme"',
     );
     expect(buildLegalFormFtsMatch(['ivan', 'volkov'])).toBeNull();
     expect(buildLegalFormFtsMatch([])).toBeNull();
@@ -1632,7 +1816,7 @@ describe('public-company spellings of PLC (issue #101)', () => {
 
   it('widens plc to every spelling of it, the public-company ones among them', () => {
     expect(buildLegalFormFtsMatch(legalFormFold('evraz public ltd'))).toBe(
-      '"evraz" AND ("plc" OR "public limited company" OR "public company limited" OR "public company ltd" OR "public ltd")',
+      '"evraz" AND ("plc" OR "public limited company" OR "public company limited" OR "public company ltd" OR "public ltd" OR "p l c")',
     );
   });
 
@@ -1663,6 +1847,143 @@ describe('public-company spellings of PLC (issue #101)', () => {
     'reading a name’s legal forms stays linear in its length: $label',
     async ({ make, largest }) => {
       await expectLinearTime((text) => legalFormReadings(fold(text)), make, largest, 250);
+    },
+    0,
+  );
+});
+
+describe('legal forms spelled letter by letter (issue #111)', () => {
+  /** Every form the table reads joined and letter by letter, by the script it is written in. */
+  const LATIN =
+    'ltd plc pjsc jsc ojsc cjsc ag llp lp sa cv as rl sas srl ca sal sro bv doo sarl spr sc ev sapi kk sl sac dd scs sca fze eu nv eirl asbl ysc ab psc bsc vzw ohg spa gmbh wll sasu srls saca pjs pr ac ek ua'.split(
+      ' ',
+    );
+  const ARABIC = 'شذمم ذمم ممح مدمس شمح شمل شمم شمخ شمي'.split(' ');
+  const dotted = (form: string) => `${[...form.toUpperCase()].join('.')}.`;
+  const spaced = (form: string) => [...form].join(' ');
+
+  it.each([...LATIN, ...ARABIC])('reads %s dotted, spaced, and joined as one form', (form) => {
+    for (const spelling of [form, dotted(form), spaced(form)]) {
+      expect(legalFormFold(fold(`Acme ${spelling}`)), spelling).toEqual(['acme', form]);
+    }
+  });
+
+  it.each([
+    ['Sp. z o.o.'],
+    ['sp. z o. o.'],
+    ['Sp z OO'],
+    ['SP ZOO'],
+    ['Spzoo'],
+    ['z o.o.'],
+    ['z oo'],
+    ['Z.O.O.'],
+  ])('reads the Polish form %j as zoo', (spelling) => {
+    expect(legalFormFold(fold(`Lake Forest ${spelling}`))).toEqual(['lake', 'forest', 'zoo']);
+  });
+
+  it('reads the Hebrew form with and without its quote mark as one', () => {
+    expect(legalFormFold(fold('ליבי בע"מ'))).toEqual(['ליבי', 'בעמ']);
+    expect(legalFormFold(fold('ליבי בעמ'))).toEqual(['ליבי', 'בעמ']);
+  });
+
+  it('takes the longest form a run of letters opens with', () => {
+    const forms = ['S.A.', 'S.A.L.', 'S.A.R.L.', 'S.A.S.', 'S.A.S.U.', 'S.A.C.A.', 'S.R.L.S.'];
+    expect(forms.map((raw) => legalFormFold(fold(raw)).join(' '))).toEqual([
+      ...['sa', 'sal', 'sarl', 'sas', 'sasu', 'saca', 'srls'],
+    ]);
+    expect(legalFormFold(fold('S.A.S. E.U.'))).toEqual(['sas', 'eu']);
+    expect(legalFormFold(fold('REEF ADMINISTRACION AVANZADA, S. DE R.L. DE C.V.'))).toEqual([
+      ...['reef', 'administracion', 'avanzada', 's', 'de', 'rl', 'de', 'cv'],
+    ]);
+  });
+
+  it.each([
+    // The form, then its letters one by one: they are often a person's initials.
+    [
+      'trust insurance s a l',
+      [
+        ['trust', 'insurance', 'sal'],
+        ['trust', 'insurance', 's', 'a', 'l'],
+      ],
+    ],
+    [
+      'jsc a s yakovlev design bureau',
+      [
+        ['jsc', 'as', 'yakovlev', 'design', 'bureau'],
+        ['jsc', 'a', 's', 'yakovlev', 'design', 'bureau'],
+      ],
+    ],
+    [
+      'lake forest sp z oo',
+      [
+        ['lake', 'forest', 'zoo'],
+        ['lake', 'forest', 'sp', 'z', 'oo'],
+      ],
+    ],
+    // Joined, or `l l c`: one reading.
+    ['trust insurance sal', [['trust', 'insurance', 'sal']]],
+    ['edm l l c fz', [['edm', 'llc', 'fz']]],
+    // Beside a public-company spelling of PLC, each is read both ways on its own.
+    [
+      'a s yakovlev public ltd',
+      [
+        ['as', 'yakovlev', 'plc'],
+        ['as', 'yakovlev', 'public', 'ltd'],
+        ['a', 's', 'yakovlev', 'plc'],
+        ['a', 's', 'yakovlev', 'public', 'ltd'],
+      ],
+    ],
+  ])('reads %j as %j', (normalized, expected) => {
+    const readings = legalFormReadings(normalized);
+    expect(readings).toHaveLength(expected.length);
+    expect(readings).toEqual(expect.arrayContaining(expected));
+    // The first is the fold, every form taken.
+    expect(readings[0]).toEqual(expected[0]);
+  });
+
+  it('reads the letters of a person’s name as initials, never as a form', () => {
+    expect(legalFormReadings('hassan s a', 'initials')).toEqual([['hassan', 's', 'a']]);
+    // Joined forms, `l l c`, and the PLC spellings read as they do for any name.
+    expect(legalFormReadings('a s hassan public ltd l l c', 'initials')).toEqual([
+      ['a', 's', 'hassan', 'plc', 'llc'],
+      ['a', 's', 'hassan', 'public', 'ltd', 'llc'],
+    ]);
+  });
+
+  it.each([
+    // The letters of a stoplisted form go, as the joined form does.
+    ['european technical trading b v', ['european', 'technical', 'trading']],
+    ['european technical trading bv', ['european', 'technical', 'trading']],
+    ['edm l l c fz', ['edm']],
+    // `sal`, `cv`, and `zoo` are off the stoplist, so theirs stay, as the joined forms do.
+    ['trust insurance s a l', ['trust', 'insurance', 's', 'a', 'l']],
+    ['lake forest sp z o o', ['lake', 'forest', 'sp', 'z', 'o']],
+    // A letter outside the form, and letters that spell none.
+    ['b yakovlev b v', ['b', 'yakovlev']],
+    ['v v putin', ['v', 'putin']],
+    // Nothing else to match on: the letters are the query.
+    ['b v', ['b', 'v']],
+    ['s a ltd', ['s', 'a']],
+  ])('a completion needs a name word for these words of %j: %j', (normalized, expected) => {
+    const words = completionWords(scoringQuery(tokenize(normalized)));
+    expect(words.map((word) => word.text)).toEqual(expected);
+  });
+
+  it.each([
+    { label: 'letters of nested forms', make: (n: number) => 's a s '.repeat(n / 6) },
+    { label: 'a letter run with no form', make: (n: number) => 's s '.repeat(n / 4) },
+    { label: 'overlapping openers', make: (n: number) => 'sp z o '.repeat(n / 7) },
+    { label: 'dotted forms on many lines', make: (n: number) => 'S.A.\r\n'.repeat(n / 6) },
+  ])(
+    'reading letters as forms and initials stays linear in the name: $label',
+    async ({ make }) => {
+      await expectLinearTime((text) => legalFormReadings(fold(text)), make, 80_000, 250);
+      await expectLinearTime(
+        (text) => completionWords(scoringQuery(tokenize(fold(text)))),
+        make,
+        80_000,
+        250,
+      );
     },
     0,
   );

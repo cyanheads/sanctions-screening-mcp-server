@@ -229,15 +229,56 @@ describe('sanctions_screen_identifier (seeded)', () => {
     expect(result.caveat).toMatch(/an empty result is not a clearance/i);
     expect(result.notice).toContain('NOT a clearance');
     expect(result.notice).toContain('retry with type "any"');
-    expect(result.text).toContain('**No designation publishes a matching identifier.**');
+    expect(result.text).toContain('**No stored designation publishes a matching identifier.**');
     expect(result.text).toContain('NOT a clearance');
+  });
+
+  it('sets a label aside on either surface, whoever wrote it, and shows the value as published', async () => {
+    const result = await screen({ value: 'IMO No. 7406784' });
+    expect(result.ids).toEqual(['ofac_sdn:4243']);
+    expect(result.notice ?? '').not.toContain('label');
+    expect(result.text).toContain('- **Vessel Registration Identification:** IMO 7406784');
+    expect((await screen({ value: 'Passport No.: L 191609', type: 'passport' })).ids).toEqual([
+      'ofac_sdn:7203',
+      'eu:927',
+      'uk:AQD0239',
+    ]);
+  });
+
+  it('says to pass the identifier alone only when an empty lookup held words it did not read as a label', async () => {
+    const hint =
+      'If the value holds a label or other words beside the identifier, pass the identifier without them.';
+    const unread = await screen({ value: 'zq 9999999' });
+    expect(unread.hits).toEqual([]);
+    expect(unread.notice).toContain(hint);
+    expect(unread.text).toContain(hint);
+    for (const value of ['ZZ9999999', 'INN: 9999999', '99 99 999']) {
+      const read = await screen({ value });
+      expect(read.hits, value).toEqual([]);
+      expect(read.notice, value).not.toContain(hint);
+    }
+  });
+
+  it('names the category a label points to when the requested type leaves it out', async () => {
+    const result = await screen({ value: 'IMO: 7406784', type: 'passport' });
+    expect(result.hits).toEqual([]);
+    const sentence =
+      'The label in the value names the imo category, which type "passport" leaves out.';
+    expect(result.notice).toContain(sentence);
+    expect(result.text).toContain('names the imo category');
+    expect((await screen({ value: 'IMO: 9999999', type: 'imo' })).notice).not.toContain(
+      'leaves out',
+    );
+    expect((await screen({ value: 'IMO: 9999999' })).notice).not.toContain('leaves out');
   });
 
   it.each([
     ['---', 'any'],
     ['   ', 'any'],
     ['. / -', 'swift_bic'],
+    [',:#()+–', 'any'],
     ['IMO', 'imo'],
+    ['IMO No.', 'imo'],
   ])('fails identifier_not_searchable for %j (type %s)', async (value, type) => {
     const result = await runToolContract(screenIdentifierTool, { value, type } as never);
     expect(result.isError).toBe(true);

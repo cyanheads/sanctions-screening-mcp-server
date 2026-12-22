@@ -10,8 +10,13 @@
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { SCREENING_CAVEAT } from '@/mcp-server/tools/definitions/_shared.js';
+import {
+  CSL_ENTRY_ID_TEXT,
+  designationNotFound,
+  SCREENING_CAVEAT,
+} from '@/mcp-server/tools/definitions/_shared.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
+import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
 import {
   isOfacSource,
   SOURCE_CODES,
@@ -38,7 +43,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
   name: 'sanctions-screening-mcp-server: designation',
   title: 'sanctions-screening-mcp-server: designation',
   description:
-    "Fetch one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — a read-only URI mirror of sanctions_get_designation, including UK last-updated date, statement of reasons, parent companies, and subsidiaries (on uk) and full unpaged OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). The record is what the source published; a screening aid, not a determination.",
+    "Fetch one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — a read-only URI mirror of sanctions_get_designation, including last-updated date (on uk and un), statement of reasons, parent companies, and subsidiaries (on uk) and full unpaged OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). On each link, direction says which side this entry is on: from, this entry is the subject of type (this entry, type, linked entry); to, the linked entry is the subject (linked entry, type, this entry). notice, when present, says that the list's latest refresh did not complete, that no harvest of it is recorded, or that an earlier version of this server harvested it, with the fields its entries may be missing. Values are as the source published them, but the server does not read every published field, so a missing field does not show that the source omitted it. A screening aid, not a determination.",
   mimeType: 'application/json',
   // A designation only changes when its source list republishes, which this
   // server picks up on the daily refresh cron. Scoped private, not public: the
@@ -51,7 +56,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       .string()
       .min(1)
       .describe(
-        "The source list's own entry ID, the reference number the list publishes for the entry, or, on uk and eu, the UN reference number the entry implements, percent-encoded as a URI segment. Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028).",
+        `The source list's own entry ID, the reference number the list publishes for the entry, or, on uk and eu, the UN reference number the entry implements, percent-encoded as a URI segment. Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028). ${CSL_ENTRY_ID_TEXT}`,
       ),
   }),
   errors: [
@@ -85,6 +90,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
     if (!(await svc.sanctionsReady())) {
       throw ctx.fail('mirror_not_ready', 'The local sanctions mirror is not yet populated.');
     }
+    const harvestStates = await svc.harvestStates([params.source]);
     const entryId = decodeVariable(params.entryId);
     const lookup = entryId
       ? await svc.resolveDesignation(params.source as SourceCode, entryId)
@@ -101,15 +107,21 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       );
     }
     if (lookup.kind === 'not_found') {
-      throw ctx.fail(
-        'designation_not_found',
-        `No ${params.source} designation with entry ID, reference number, or UN reference number "${entryId ?? params.entryId}".`,
+      const { message, data } = designationNotFound(
+        params.source,
+        entryId ?? params.entryId,
+        harvestStates,
       );
+      throw ctx.fail('designation_not_found', message, data);
     }
     const d = lookup.designation;
     const relationships = isOfacSource(d.source)
       ? (await svc.getDesignationRelationships(d.source, d.sourceEntryId)).relationships
       : undefined;
+    const notice = [
+      ...harvestNotices(harvestStates),
+      ...earlierParserNotices(harvestStates, 'record'),
+    ].join(' ');
     return {
       source: d.source,
       sourceLabel: SOURCE_LABELS[d.source],
@@ -134,6 +146,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       ...(relationships !== undefined ? { relationships } : {}),
       ...(d.payload.statementOfReasons ? { statementOfReasons: d.payload.statementOfReasons } : {}),
       remarks: d.payload.remarks,
+      ...(notice ? { notice } : {}),
       caveat: SCREENING_CAVEAT,
     };
   },

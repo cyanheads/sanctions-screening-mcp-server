@@ -114,7 +114,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
                   .number()
                   .int()
                   .describe(
-                    "Query tokens matched one-to-one by the matched name's tokens (each name token covering at most one query token) at the applied score floor.",
+                    "Query tokens matched one-to-one by the matched name's tokens (each name token covering at most one query token) at the applied score floor. A lone Latin, Cyrillic, or Greek letter beside a longer word that is not a common legal form, article, or other function word (the S and A of Acme S.A.) is compared like any other token, never read as an initial of a longer one, and such letters alone admit no candidate by its words, unless they are all the words it has (M.S.D.).",
                   ),
                 total: z.number().int().describe('Total tokens in the normalized query.'),
               })

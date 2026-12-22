@@ -11,12 +11,18 @@
  * @module tests/tools/reference-lookup.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { type ErrorContract, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { designationResource } from '@/mcp-server/resources/definitions/designation.resource.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
+import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
+import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
+import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
+import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
+import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import { parseEu, parseUk, parseUn } from '@/services/screening/sanctions-ingest.js';
 import type { NormalizedDesignation, SourceCode } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
@@ -595,6 +601,45 @@ describe('designation_not_found recovery on every source', () => {
       ).toBe(RESOURCE_RECOVERY);
     },
   );
+
+  it.each(CSL_SOURCE_CODES)(
+    'says a %s entry ID can change on an edit, so a miss is no delisting',
+    async (source) => {
+      const hint =
+        'An entry ID on this list can change when the record is edited, so a miss does not show a delisting. Screen the name again with sanctions_screen_name, which returns the sourceEntryId each hit is stored under.';
+      const { error, text: wireText } = await wireError(source, 'e0f5f1bf72796fe58210cc68');
+      expect(error.data).toMatchObject({ reason: 'designation_not_found', recovery: { hint } });
+      expect(wireText).toContain(hint);
+      await expect(readResource(source, 'e0f5f1bf72796fe58210cc68')).rejects.toMatchObject({
+        data: { reason: 'designation_not_found', recovery: { hint } },
+      });
+    },
+  );
+
+  it('keeps the declared hint on every list that is not a CSL one', async () => {
+    for (const source of ['ofac_sdn', 'ofac_consolidated', 'eu', 'uk', 'un'] as const) {
+      const { error } = await wireError(source, 'NO-SUCH-ENTRY');
+      expect(error.data, source).toMatchObject({ recovery: { hint: TOOL_RECOVERY } });
+    }
+  });
+
+  it('says so wherever an entry ID is described or asked for', () => {
+    const clause = 'can change when the record is edited';
+    const schemas = Object.entries({
+      'screen_name output': screenNameTool.output,
+      'screen_identifier output': screenIdentifierTool.output,
+      'list_designations output': listDesignationsTool.output,
+      'get_designation output': getDesignationTool.output,
+      'get_designation input': getDesignationTool.input,
+      'get_entity output': getEntityTool.output,
+      'trace_ownership output': traceOwnershipTool.output,
+      'designation resource': designationResource.params,
+    });
+    const missing = schemas.filter(
+      ([, schema]) => !JSON.stringify(z.toJSONSchema(schema as z.ZodType)).includes(clause),
+    );
+    expect(missing.map(([name]) => name)).toEqual([]);
+  });
 });
 
 describe('a UN reference before a refresh stores the column', () => {

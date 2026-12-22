@@ -1,0 +1,422 @@
+/**
+ * @fileoverview What each sanctions list's stored entries came from, and what a
+ * caller has to be told about it. `source_harvest` holds one row per list: its
+ * last successful harvest, its last attempt, and the parser version that read it,
+ * written by the rebuild a sanctions run ends with. Read beside the sync state,
+ * it says which lists a refresh left behind, which have no recorded harvest or
+ * nothing stored, and which an earlier release harvested without reading every
+ * field this one does. The notices here put each of those into one sentence.
+ * @module services/screening/source-harvest
+ */
+
+import type { SqliteHandle, SyncState } from '@cyanheads/mcp-ts-core/mirror';
+import type { HarvestOutcome } from '@/services/screening/sanctions-ingest.js';
+import { DESIGNATION_TABLE, SOURCE_HARVEST_TABLE } from '@/services/screening/schema.js';
+import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
+
+/** What one parser version began to read on a list, as a notice names it. */
+interface ParserAddition {
+  /** Fields of a published identifier, or identifiers themselves. */
+  identifiers?: readonly string[];
+  /** The marks that type a name (former, low-quality). */
+  names?: readonly string[];
+  /** Everything else on the record. */
+  record?: readonly string[];
+}
+
+/**
+ * What each parser version reads that the ones before it did not, per list:
+ * version 1 first. A harvest that records no version came from a release before
+ * version 1, which read none of it. A parser change that fills a field on
+ * entries it left empty before appends a version here, so the lists harvested
+ * without it are named until each is harvested again.
+ */
+const PARSER_ADDITIONS: readonly Partial<Record<SourceCode, ParserAddition>>[] = [
+  {
+    ofac_sdn: { identifiers: ['document validity'] },
+    ofac_consolidated: { identifiers: ['document validity'] },
+    eu: {
+      identifiers: ['document validity', 'contact details'],
+      record: ['remarks', 'functions'],
+    },
+    uk: { names: ['low-quality alias marks'] },
+    un: { names: ['former-name marks'], record: ['roles', 'last-updated dates'] },
+  },
+];
+
+/** The parser version this release records on each list it harvests. */
+export const LIST_PARSER_VERSION = PARSER_ADDITIONS.length;
+
+/** One sanctions list's recorded harvest, from {@link readSanctionsFreshness}. */
+export interface SourceFreshness {
+  code: SourceCode;
+  /**
+   * When the list's last successful harvest completed (UTC ISO 8601). Absent
+   * until a run that records harvests completes the list — a mirror a release
+   * before 0.7.0 wrote records none.
+   */
+  lastHarvestedAt?: string;
+  /**
+   * The publisher's date on the document that harvest read, ISO 8601 at the
+   * precision and offset published (a date stays `YYYY-MM-DD`). Absent with
+   * {@link lastHarvestedAt}, or when that document carried no date this server
+   * reads.
+   */
+  publishedAt?: string;
+}
+
+/**
+ * The last sanctions refresh, as the framework sync state records it: `pending`
+ * (never run), `in_progress` (running, until its index rebuild commits, or
+ * killed while running), `complete` (every list harvested), or `error`.
+ * `startedAt` is that run's start, present on every state a run wrote. On
+ * `error`, `failedSources` names the lists whose harvest failed in the run that
+ * started at `startedAt`, in registry order — empty when the run ended for
+ * another reason (a caller abort or time bound), and absent when no list's
+ * outcome was recorded for that run (its index rebuild failed, or an earlier
+ * release made it).
+ */
+export type SanctionsLastRefresh =
+  | { status: 'pending' }
+  | { startedAt?: string; status: 'complete' | 'in_progress' }
+  | { failedSources?: SourceCode[]; startedAt?: string; status: 'error' };
+
+/** Per-list freshness and the last refresh, from {@link readSanctionsFreshness}. */
+export interface SanctionsFreshness {
+  lastRefresh: SanctionsLastRefresh;
+  /** One row per {@link SOURCE_CODES} entry, in that order. */
+  sources: SourceFreshness[];
+}
+
+/**
+ * How far a list's stored entries can be relied on to be current:
+ *
+ * - `current`: the last refresh that ran harvested it.
+ * - `behind`: its last successful harvest is recorded, and a later refresh failed
+ *   on it or ended before finishing it.
+ * - `unrecorded`: it has entries, and no run recorded harvesting them.
+ *   `lastCompleteAt` is the end of the last refresh in which every list
+ *   succeeded; `refreshFailed`, whether the latest one did not complete.
+ * - `not_stored`: it has no entries at all, whatever its record says.
+ */
+export type HarvestStanding =
+  | { status: 'behind'; harvestedAt: string }
+  | { status: 'current' }
+  | { status: 'not_stored' }
+  | { status: 'unrecorded'; lastCompleteAt?: string; refreshFailed: boolean };
+
+/** One list's {@link HarvestStanding}, and what its harvest did not read. */
+export interface SourceHarvestState {
+  code: SourceCode;
+  /**
+   * The parser version its stored entries were harvested by, 0 for a release
+   * that recorded none; {@link LIST_PARSER_VERSION} for a list with no entries.
+   */
+  parserVersion: number;
+  standing: HarvestStanding;
+}
+
+/** A `source_harvest` row as stored. */
+interface HarvestRow {
+  attempt_started_at: string | null;
+  attempt_status: 'failed' | 'harvested';
+  harvested_at: string | null;
+  parser_stamp: string | null;
+  published_at: string | null;
+  source: string;
+}
+
+/** Every recorded row by list. A list no run has recorded has none. */
+function readRows(handle: SqliteHandle): Map<string, HarvestRow> {
+  const rows = handle
+    .prepare<HarvestRow>(
+      `SELECT source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp FROM ${SOURCE_HARVEST_TABLE}`,
+    )
+    .all();
+  return new Map(rows.map((row) => [row.source, row]));
+}
+
+/**
+ * The rows that describe what is stored now. A completed run harvested every
+ * list, so a row of another run beside it is history: a release that records
+ * nothing (before 0.7.0) refreshed the mirror after a rollback.
+ */
+function readCurrentRows(
+  handle: SqliteHandle,
+  state: Pick<SyncState, 'startedAt' | 'status'>,
+): Map<string, HarvestRow> {
+  const rows = readRows(handle);
+  if (state.status !== 'complete') return rows;
+  return new Map([...rows].filter(([, row]) => attemptOf(row) === state.startedAt));
+}
+
+/** The start of the run that last attempted a list; undefined when none is recorded. */
+const attemptOf = (row: HarvestRow | undefined): string | undefined =>
+  row?.attempt_started_at ?? undefined;
+
+/**
+ * The stamp that ties a parser version to the row it was written with. A release
+ * that writes no stamp (0.7.0 through 0.8.0) keeps an existing one when it
+ * updates a row after a rollback, but changes the attempt beside it, whether its
+ * harvest succeeded or failed after committing pages. The stamp then no longer
+ * matches its row and stops counting.
+ */
+function parserStamp(
+  version: number,
+  row: Pick<HarvestRow, 'attempt_started_at' | 'harvested_at'>,
+): string {
+  return `${version}:${row.harvested_at ?? ''}|${row.attempt_started_at ?? ''}`;
+}
+
+/** The parser version a row's harvest was read by, or 0 when no stamp vouches for one. */
+function parserVersionOf(row: HarvestRow | undefined): number {
+  if (!row?.harvested_at || !row.parser_stamp) return 0;
+  const version = Number.parseInt(row.parser_stamp, 10);
+  return row.parser_stamp === parserStamp(version, row) ? version : 0;
+}
+
+/**
+ * Record each list's result in a run under that run's `startedAt`. A harvested
+ * list replaces its harvest time, publisher date, and parser version; a failed
+ * one records only the attempt, so all three keep what its last success wrote.
+ * The caller owns the transaction.
+ */
+export function writeHarvestOutcomes(
+  handle: SqliteHandle,
+  outcomes: readonly HarvestOutcome[],
+  startedAt: string | undefined,
+): void {
+  if (outcomes.length === 0) return;
+  const held = readRows(handle);
+  const write = handle.prepare(
+    `INSERT INTO ${SOURCE_HARVEST_TABLE} (source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status, parser_stamp = excluded.parser_stamp`,
+  );
+  for (const outcome of outcomes) {
+    const before = held.get(outcome.source);
+    const harvested = outcome.status === 'harvested';
+    const version = harvested ? LIST_PARSER_VERSION : parserVersionOf(before);
+    const row = {
+      harvested_at: harvested ? outcome.harvestedAt : (before?.harvested_at ?? null),
+      published_at: harvested ? (outcome.publishedAt ?? null) : (before?.published_at ?? null),
+      attempt_started_at: startedAt ?? null,
+    };
+    write.run(
+      outcome.source,
+      row.harvested_at,
+      row.published_at,
+      row.attempt_started_at,
+      outcome.status,
+      version > 0 ? parserStamp(version, row) : null,
+    );
+  }
+}
+
+/**
+ * Each list's last successful harvest and its document's date, and the last
+ * refresh. `state` must have been read first: a run commits its rows before its
+ * final state, so rows read after the state that reports the run finished are
+ * that run's.
+ */
+export function readSanctionsFreshness(
+  handle: SqliteHandle,
+  state: Pick<SyncState, 'startedAt' | 'status'>,
+): SanctionsFreshness {
+  const rows = readCurrentRows(handle, state);
+  return {
+    lastRefresh: lastRefreshOf(state, rows),
+    sources: SOURCE_CODES.map((code) => {
+      const row = rows.get(code);
+      if (!row?.harvested_at) return { code };
+      return {
+        code,
+        lastHarvestedAt: row.harvested_at,
+        ...(row.published_at ? { publishedAt: row.published_at } : {}),
+      };
+    }),
+  };
+}
+
+/**
+ * The last refresh from the sync state, with the lists that failed in it when
+ * any list's outcome was recorded under its `startedAt`.
+ *
+ * A run's index rebuild records its outcomes before the run writes `complete`
+ * or `error`, so the state reads as recorded: `in_progress` until the rebuild
+ * has committed, and a final state only beside that run's rows. An `error` with
+ * no row of the run is one whose rebuild failed, or one an earlier release made,
+ * and names no list.
+ */
+function lastRefreshOf(
+  state: Pick<SyncState, 'startedAt' | 'status'>,
+  rows: ReadonlyMap<string, HarvestRow>,
+): SanctionsLastRefresh {
+  const { startedAt, status } = state;
+  const started = startedAt ? { startedAt } : {};
+  switch (status) {
+    case 'pending':
+      return { status };
+    case 'complete':
+    case 'in_progress':
+      return { status, ...started };
+    case 'error': {
+      const ofRun = (code: string) => {
+        const row = rows.get(code);
+        return startedAt !== undefined && attemptOf(row) === startedAt ? row : undefined;
+      };
+      if (![...rows.keys()].some(ofRun)) return { status, ...started };
+      return {
+        status,
+        ...started,
+        failedSources: SOURCE_CODES.filter((code) => ofRun(code)?.attempt_status === 'failed'),
+      };
+    }
+    default: {
+      const unreachable: never = status;
+      throw new Error(`Unknown sanctions sync status ${String(unreachable)}`);
+    }
+  }
+}
+
+/**
+ * The state of each of `sources`, once each, in registry order. `state` must
+ * have been read first, as for {@link readSanctionsFreshness}. Read it before the
+ * screen it qualifies: a refresh that finishes in between then leaves a notice
+ * the screen no longer needed rather than hiding one it did.
+ */
+export function readHarvestStates(
+  handle: SqliteHandle,
+  state: Pick<SyncState, 'completedAt' | 'startedAt' | 'status'>,
+  sources: readonly SourceCode[],
+): SourceHarvestState[] {
+  const rows = readCurrentRows(handle, state);
+  const stored = new Set(
+    handle
+      .prepare<{ source: string }>(
+        `SELECT list.value AS source FROM json_each(?) AS list WHERE EXISTS (SELECT 1 FROM ${DESIGNATION_TABLE} WHERE source = list.value)`,
+      )
+      .all(JSON.stringify(sources))
+      .map((row) => row.source),
+  );
+  /**
+   * The run every list should have been attempted in. A run in progress has
+   * recorded nothing yet, so until it ends the last one is the newest any row names.
+   */
+  const lastRun =
+    state.status === 'error'
+      ? state.startedAt
+      : [...rows.values()]
+          .flatMap((row) => attemptOf(row) ?? [])
+          .sort()
+          .at(-1);
+  const missedLastRun = (row: HarvestRow | undefined) =>
+    row?.attempt_status === 'failed' || (state.status !== 'complete' && attemptOf(row) !== lastRun);
+
+  const standingOf = (code: SourceCode): HarvestStanding => {
+    if (!stored.has(code)) return { status: 'not_stored' };
+    const row = rows.get(code);
+    if (!row?.harvested_at) {
+      return {
+        status: 'unrecorded',
+        refreshFailed: missedLastRun(row),
+        ...(state.completedAt ? { lastCompleteAt: state.completedAt } : {}),
+      };
+    }
+    return missedLastRun(row)
+      ? { status: 'behind', harvestedAt: row.harvested_at }
+      : { status: 'current' };
+  };
+
+  return SOURCE_CODES.filter((code) => sources.includes(code)).map((code) => ({
+    code,
+    standing: standingOf(code),
+    parserVersion: stored.has(code) ? parserVersionOf(rows.get(code)) : LIST_PARSER_VERSION,
+  }));
+}
+
+const inWords = new Intl.ListFormat('en', { type: 'conjunction' });
+
+/** The UTC day of a recorded time: a list is refreshed about daily, so the hour says nothing. */
+const dayOf = (at: string): string => at.slice(0, 10);
+
+/**
+ * One sentence per group of lists it reads the same for, opening with their
+ * codes, in the order each group's first list appears. `predicate` is the rest of
+ * the sentence for a list, or undefined for one there is nothing to say about.
+ */
+function groupBySentence(
+  states: readonly SourceHarvestState[],
+  predicate: (state: SourceHarvestState, plural: boolean) => string | undefined,
+): string[] {
+  const groups = new Map<string, { codes: SourceCode[]; first: SourceHarvestState }>();
+  for (const state of states) {
+    const singular = predicate(state, false);
+    if (singular === undefined) continue;
+    const held = groups.get(singular);
+    if (held) held.codes.push(state.code);
+    else groups.set(singular, { codes: [state.code], first: state });
+  }
+  return [...groups].map(([singular, { codes, first }]) =>
+    codes.length === 1
+      ? `${codes[0]} ${singular}`
+      : `${inWords.format(codes)} ${predicate(first, true)}`,
+  );
+}
+
+/**
+ * One sentence per group of lists that are not current: behind, then unrecorded,
+ * then not stored. Lists in one state with one date share a sentence. Empty when
+ * every list is current.
+ */
+export function harvestNotices(states: readonly SourceHarvestState[]): string[] {
+  return (['behind', 'unrecorded', 'not_stored'] as const).flatMap((status) =>
+    groupBySentence(
+      states.filter(({ standing }) => standing.status === status),
+      ({ standing }, plural) => standingPredicate(standing, plural),
+    ),
+  );
+}
+
+/** What a harvest notice says of the lists in `standing`; nothing of a current one. */
+function standingPredicate(standing: HarvestStanding, plural: boolean): string | undefined {
+  switch (standing.status) {
+    case 'current':
+      return;
+    case 'behind':
+      return `${plural ? 'were' : 'was'} last harvested ${dayOf(standing.harvestedAt)} and ${plural ? 'their' : 'its'} latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.`;
+    case 'unrecorded': {
+      const { lastCompleteAt, refreshFailed } = standing;
+      const known = lastCompleteAt
+        ? `; the last refresh in which every list succeeded finished ${dayOf(lastCompleteAt)}`
+        : '';
+      const failed = refreshFailed ? ', and the latest refresh did not complete' : '';
+      return `${plural ? 'have' : 'has'} no recorded harvest of ${plural ? 'their' : 'its'} own${known}${failed}.`;
+    }
+    case 'not_stored':
+      return `${plural ? 'have' : 'has'} no stored entries, so ${plural ? 'they were' : 'it was'} not searched.`;
+    default: {
+      const unreachable: never = standing;
+      throw new Error(`Unknown harvest standing ${JSON.stringify(unreachable)}`);
+    }
+  }
+}
+
+/**
+ * One sentence per group of lists whose entries an earlier release harvested and
+ * may lack what this one reads, naming it. For a result that shows whole
+ * records pass `record`; for one that shows only identifiers, or only name types,
+ * pass `identifiers` or `names`, which leaves out a list where those are
+ * unaffected. Empty when nothing in scope is.
+ */
+export function earlierParserNotices(
+  states: readonly SourceHarvestState[],
+  shows: 'identifiers' | 'names' | 'record',
+): string[] {
+  return groupBySentence(states, ({ code, parserVersion }, plural) => {
+    const additions = PARSER_ADDITIONS.slice(parserVersion).map((version) => version[code] ?? {});
+    const added = (part: keyof ParserAddition) =>
+      additions.flatMap((addition) => addition[part] ?? []);
+    const fields = [...added('identifiers'), ...added('names'), ...added('record')];
+    if ((shows === 'record' ? fields : added(shows)).length === 0) return;
+    return `${plural ? 'were' : 'was'} last harvested by an earlier version of this server, so ${inWords.format(fields)} may be missing from ${plural ? 'their' : 'its'} entries until ${plural ? 'their' : 'its'} next successful refresh.`;
+  });
+}

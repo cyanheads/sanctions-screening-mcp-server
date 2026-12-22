@@ -494,6 +494,7 @@ describe('sanctions://entity/{lei} readiness gate', () => {
       sanctionsScreen: _screen,
       screeningStatus: _status,
       caveat: _caveat,
+      notice: _notice,
       ...entity
     } = tool.structuredContent as Record<string, unknown>;
     expect(entity).toStrictEqual(payload);

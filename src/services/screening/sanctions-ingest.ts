@@ -258,6 +258,19 @@ function yearRange(from: string | undefined, to: string | undefined): string | u
   return from || to ? `${from ?? '..'}/${to ?? '..'}` : undefined;
 }
 
+/**
+ * A name's type from the label its list prints on it: OFAC's alias type (`A.K.A.`,
+ * `f.k.a.`), the UN `QUALITY` (`Good`, `Low`, `a.k.a.`, `f.k.a.`), or the UK
+ * `AliasStrength` (`Good quality a.k.a`, `Low quality a.k.a`). `f.k.a.` is a former
+ * name and a label opening with `low` a weak one; any other label, or none, is a
+ * plain a.k.a. `weak` is OFAC's separate mark, which outranks the label.
+ */
+function aliasNameType(label: string | undefined, weak = false): NameRecord['nameType'] {
+  const folded = label?.toLowerCase().replaceAll('.', '');
+  if (weak || folded?.startsWith('low')) return 'low-quality-aka';
+  return folded === 'fka' ? 'fka' : 'aka';
+}
+
 /** Zero-pad a month or day to two digits. */
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -709,6 +722,8 @@ interface OfacReferenceSets {
   subTypeLabel: Map<string, string>;
   /** PartySubType ID → its PartyType ID (1 = Individual, 2 = Entity, 4 = Transport). */
   subTypeToPartyType: Map<string, string>;
+  /** Validity ID → label (1 = Valid, 2 = Fraudulent): the mark on an identity document. */
+  validity: Map<string, string>;
 }
 
 /** Reference sets before the head of a document has been read — every id unresolved. */
@@ -725,6 +740,7 @@ function emptyOfacReferenceSets(): OfacReferenceSets {
     relationType: new Map(),
     subTypeToPartyType: new Map(),
     subTypeLabel: new Map(),
+    validity: new Map(),
   };
 }
 
@@ -803,10 +819,10 @@ function foldOfacLocation(
 
 /**
  * Fold one `<IDRegDocument>` into the cross-reference index under the
- * `IdentityID` it belongs to: its type label, `IDRegistrationNo`, and issuing
- * country name. A document whose type ID resolves to no label is a dangling
- * reference and is dropped, like a dangling location. Shared by the buffered
- * {@link parseOfac} and the streaming scan.
+ * `IdentityID` it belongs to: its type label, `IDRegistrationNo`, issuing
+ * country name, and {@link ofacValidity} mark. A document whose type ID resolves
+ * to no label is a dangling reference and is dropped, like a dangling location.
+ * Shared by the buffered {@link parseOfac} and the streaming scan.
  */
 function foldOfacIdRegDocument(
   document: Record<string, unknown>,
@@ -819,8 +835,24 @@ function foldOfacIdRegDocument(
   if (!identityId || !type || !value) return;
   const country = refs.country.get(asText(document['@_IssuedBy-CountryID']) ?? '');
   const documents = index.documents.get(identityId) ?? [];
-  documents.push({ type, value, ...opt('country', country) });
+  documents.push({
+    type,
+    value,
+    ...opt('country', country),
+    ...opt('validity', ofacValidity(asText(document['@_ValidityID']), refs)),
+  });
   index.documents.set(identityId, documents);
+}
+
+/**
+ * The mark OFAC puts on a document or vessel number (`Fraudulent`); undefined for
+ * one it publishes as `Valid` or says nothing about. An ID the file defines no
+ * label for is reported as unknown: read as absence, it would pass for valid.
+ */
+function ofacValidity(id: string | undefined, refs: OfacReferenceSets): string | undefined {
+  if (!id) return;
+  const label = refs.validity.get(id) ?? `unknown (ValidityID ${id})`;
+  return label.toLowerCase() === 'valid' ? undefined : label;
 }
 
 /**
@@ -863,6 +895,7 @@ function buildOfacReferenceSets(sets: Record<string, unknown>): OfacReferenceSet
     relationType: ofacLabels(sets, 'RelationTypeValues', 'RelationType'),
     subTypeToPartyType,
     subTypeLabel,
+    validity: ofacLabels(sets, 'ValidityValues', 'Validity'),
   };
 }
 
@@ -1142,10 +1175,9 @@ function parseOfacStandard(
     .map((aka) => {
       const a = aka as Record<string, unknown>;
       const an = [asText(a.firstName), asText(a.lastName)].filter(Boolean).join(' ').trim();
-      const category = asText(a.category)?.toLowerCase();
       return {
         name: an || asText(a.lastName) || '',
-        nameType: category === 'weak' ? ('low-quality-aka' as const) : ('aka' as const),
+        nameType: aliasNameType(asText(a.type), asText(a.category)?.toLowerCase() === 'weak'),
       };
     })
     .filter((a) => isUsableName(a.name));
@@ -1264,7 +1296,7 @@ function parseOfacAdvanced(
         collected.push({
           name,
           isPrimary: aliasPrimary,
-          nameType: ofacAliasNameType(aliasLabel, lowQuality, aliasPrimary),
+          nameType: aliasPrimary ? 'primary' : aliasNameType(aliasLabel, lowQuality),
         });
       }
     }
@@ -1310,19 +1342,6 @@ function parseOfacAdvanced(
       features: dedupe(features.features),
     },
   };
-}
-
-/** Map an advanced-schema alias to a normalized name type. */
-function ofacAliasNameType(
-  aliasLabel: string | undefined,
-  lowQuality: boolean,
-  isPrimary: boolean,
-): NameRecord['nameType'] {
-  if (isPrimary) return 'primary';
-  if (lowQuality) return 'low-quality-aka';
-  const label = aliasLabel?.toUpperCase().replace(/\./g, '');
-  if (label === 'FKA') return 'fka';
-  return 'aka';
 }
 
 /**
@@ -1699,6 +1718,13 @@ function parseEuEntity(
     const country = euText(c, 'countryDescription');
     return country ? [country] : [];
   });
+  // The entity's own remark, then the notes on its names (`low quality alias`,
+  // `formerly known as`), which repeat from name to name and across languages.
+  const remarks = dedupe(
+    [...elementsAt(e, 'remark'), ...elementsAt(e, 'nameAlias', 'remark')].flatMap(
+      (remark) => asText(remark) ?? [],
+    ),
+  );
 
   return {
     id: `eu:${id}`,
@@ -1732,11 +1758,18 @@ function parseEuEntity(
           name: n.name,
           nameType: (n.strong ? 'aka' : 'low-quality-aka') as NameRecord['nameType'],
         })),
-      identifiers: dedupe(asArray(e.identification as unknown).flatMap(euIdentifier)),
+      identifiers: dedupe([
+        ...asArray(e.identification as unknown).flatMap(euIdentifier),
+        ...elementsAt(e, 'address', 'contactInfo').flatMap(euContact),
+      ]),
       addresses: dedupe(asArray(e.address as unknown).flatMap(euAddress)),
       datesOfBirth: dedupe(asArray(e.birthdate as unknown).flatMap(euBirth)),
       nationalities: dedupe(citizenships),
-      features: [],
+      // The role a name's `function` states, in each language the list writes it.
+      features: dedupe(
+        asArray(e.nameAlias as unknown).flatMap((n) => euText(n, 'function') ?? []),
+      ).map((value) => ({ type: 'function', value })),
+      ...opt('remarks', remarks.join('\n')),
     },
   };
 }
@@ -1792,12 +1825,49 @@ function euText(element: unknown, attribute: string): string | undefined {
   return componentText((element as Record<string, unknown>)[`@_${attribute}`]);
 }
 
-/** An EU `<identification>`: its type description, number, and issuing country. */
+/** The flags an EU `<identification>` marks a document with, each `true` or `false` on every one. */
+const EU_VALIDITY_FLAGS = ['knownExpired', 'knownFalse', 'reportedLost', 'revokedByIssuer'];
+
+/**
+ * An EU `<identification>`: its type description, number, issuing country, and
+ * the name of each {@link EU_VALIDITY_FLAGS} flag set on it. A `validTo` date in
+ * the past is not a mark: the list says so itself when it knows a document
+ * expired.
+ */
 function euIdentifier(element: unknown): IdentifierRecord[] {
   const type = euText(element, 'identificationTypeDescription');
   const value = euText(element, 'number');
   if (!type || !value) return [];
-  return [{ type, value, ...opt('country', euText(element, 'countryDescription')) }];
+  const marks = EU_VALIDITY_FLAGS.filter((flag) => euText(element, flag) === 'true');
+  return [
+    {
+      type,
+      value,
+      ...opt('country', euText(element, 'countryDescription')),
+      ...opt('validity', marks.join('; ')),
+    },
+  ];
+}
+
+/** The kinds of `<contactInfo>` the EU list publishes, labelled as OFAC labels the same values. */
+const EU_CONTACT_LABELS: ReadonlyMap<string, string> = new Map([
+  ['WEB', 'Website'],
+  ['PHONE', 'Phone Number'],
+  ['EMAIL', 'Email Address'],
+  ['FAX', 'Fax Number'],
+]);
+
+/**
+ * An EU `<contactInfo>` as an identifier, its value whole: the list writes several
+ * numbers in one element (`668 33 01; 0300- 820 91 99`). A key outside
+ * {@link EU_CONTACT_LABELS} is its own label. It takes no country from the address
+ * it sits under: an identifier's country is its issuer's, and the GLEIF
+ * cross-reference matches registration numbers by it.
+ */
+function euContact(element: unknown): IdentifierRecord[] {
+  const key = euText(element, 'key');
+  const value = euText(element, 'value');
+  return key && value ? [{ type: EU_CONTACT_LABELS.get(key) ?? key, value }] : [];
 }
 
 /** An EU `<address>`, skipped when it publishes nothing but the `UNKNOWN` country. */
@@ -1935,18 +2005,14 @@ function parseUkDesignation(
         asText(nm.NameType) && parts.length
           ? parts.join(' ')
           : (asText(nm.WholeName) ?? parts.join(' '));
-      return { name: whole, type: asText(nm.NameType) };
+      return { name: whole, nameType: aliasNameType(asText(nm.AliasStrength)) };
     })
-    .filter((n): n is { name: string; type: string | undefined } => isUsableName(n.name));
+    .filter((n) => isUsableName(n.name));
   const fallbackName =
     asText(d.Name) ?? asText((d.Names as Record<string, unknown> | undefined)?.WholeName);
-  const allNames = names.length
-    ? names
-    : isUsableName(fallbackName)
-      ? [{ name: fallbackName, type: 'Primary name' as string | undefined }]
-      : [];
-  const primary = allNames[0]?.name;
-  if (!primary) {
+  // The first name is the primary, whatever its NameType; the rest are its aliases.
+  const primary = names[0]?.name ?? fallbackName;
+  if (!isUsableName(primary)) {
     rejections.unusableName += 1;
     return null;
   }
@@ -1979,10 +2045,7 @@ function parseUkDesignation(
     ...opt('unReferenceNumber', componentText(d.UNReferenceNumber)),
     payload: {
       aliases: [
-        ...allNames.slice(1).map((n) => ({
-          name: n.name,
-          nameType: 'aka' as NameRecord['nameType'],
-        })),
+        ...names.slice(1),
         // The list does not say which name each one renders, so none is typed primary.
         ...nativeScriptNames(d, 'aka', 'NonLatinNames', 'NonLatinName', 'NameNonLatinScript'),
       ],
@@ -2193,10 +2256,9 @@ function parseUnEntry(
     ...asArray(e.INDIVIDUAL_ALIAS ?? e.ENTITY_ALIAS)
       .map((a) => {
         const al = a as Record<string, unknown>;
-        const quality = asText(al.QUALITY)?.toLowerCase();
         return {
           name: asText(al.ALIAS_NAME) ?? '',
-          nameType: (quality === 'low' ? 'low-quality-aka' : 'aka') as NameRecord['nameType'],
+          nameType: aliasNameType(asText(al.QUALITY)),
         };
       })
       .filter((a) => isUsableName(a.name)),
@@ -2230,7 +2292,7 @@ function parseUnEntry(
     entityType,
     primaryName: primary,
     ...opt('program', asText(e.UN_LIST_TYPE)),
-    ...opt('designationDate', unListedOn(asText(e.LISTED_ON))),
+    ...opt('designationDate', unDate(asText(e.LISTED_ON))),
     ...opt('referenceNumber', asText(e.REFERENCE_NUMBER)),
     payload: {
       aliases,
@@ -2257,18 +2319,24 @@ function parseUnEntry(
       ),
       datesOfBirth: birthRecords(dates, places),
       nationalities,
-      features: [],
+      // The roles or offices the person holds, not the act of designating them.
+      features: dedupe(textsAt(e, 'DESIGNATION', 'VALUE')).map((value) => ({
+        type: 'DESIGNATION',
+        value,
+      })),
+      // One date per update; ISO dates sort as text.
+      ...opt('lastUpdated', textsAt(e, 'LAST_DAY_UPDATED', 'VALUE').map(unDate).sort().at(-1)),
       ...opt('remarks', asText(e.COMMENTS1)),
     },
   };
 }
 
 /**
- * A UN `LISTED_ON` date without the UTC offset some values carry
+ * A UN date without the UTC offset some `LISTED_ON` values carry
  * (`2015-07-01-04:00` → `2015-07-01`): a calendar date's offset says nothing
  * about the day. Any other text stays as published.
  */
-function unListedOn(text: string | undefined): string | undefined {
+function unDate(text: string | undefined): string | undefined {
   return text?.match(/^(\d{4}-\d{2}-\d{2})(?:Z|[+-]\d{2}:\d{2})$/)?.[1] ?? text;
 }
 

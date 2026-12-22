@@ -13,6 +13,7 @@ import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
+import { harvestNotices, type SourceHarvestState } from '@/services/screening/source-harvest.js';
 import {
   SOURCE_CODES,
   SOURCE_LABELS,
@@ -48,6 +49,47 @@ export function renderNotice(notice: string | undefined): string {
     .split('\n')
     .map((line) => `> ${line}`)
     .join('\n');
+}
+
+/** What every `notice` over the lists says beside its own guidance, on hits as on empty results. */
+export const HARVEST_NOTICE_TEXT =
+  'It also names each list the call covers whose latest refresh did not complete, that has no recorded harvest, or that has no stored entries, whether or not anything matched.';
+
+/** {@link HARVEST_NOTICE_TEXT}, where the result shows fields an earlier release may not have read. */
+export const HARVEST_AND_PARSER_NOTICE_TEXT = `${HARVEST_NOTICE_TEXT} A list last harvested by an earlier version of this server is named with the fields its entries may be missing.`;
+
+/**
+ * Said wherever an entry ID is described or asked for. What the ID is derived
+ * from is not published; that one can change on an edit is all that is known.
+ */
+export const CSL_ENTRY_ID_TEXT =
+  'An entry ID on the six CSL lists (bis_* and state_*) can change when the record is edited.';
+
+/** The `designation_not_found` hint on a CSL list, whose old IDs read as unknown ones. */
+const CSL_NOT_FOUND_HINT =
+  'An entry ID on this list can change when the record is edited, so a miss does not show a delisting. Screen the name again with sanctions_screen_name, which returns the sourceEntryId each hit is stored under.';
+
+/**
+ * The `designation_not_found` failure of `sanctions_get_designation` and its
+ * resource: a message that says when the list searched is not current, and, for
+ * a CSL list, a hint in place of the declared recovery. Neither lets a miss read
+ * as a delisting where the mirror cannot show one.
+ */
+export function designationNotFound(
+  source: SourceCode,
+  entryId: string,
+  states: readonly SourceHarvestState[],
+): { data: { recovery?: { hint: string } }; message: string } {
+  const harvest = harvestNotices(states);
+  const csl = CSL_SOURCE_CODES.some((code) => code === source);
+  return {
+    data: csl ? { recovery: { hint: CSL_NOT_FOUND_HINT } } : {},
+    message: [
+      `No ${source} designation with entry ID, reference number, or UN reference number "${entryId}".`,
+      ...harvest,
+      ...(harvest.length > 0 ? ['This miss does not show a delisting.'] : []),
+    ].join(' '),
+  };
 }
 
 /** Redistribution terms per sanctions source, surfaced for attribution. */
@@ -192,6 +234,14 @@ export const ScreenedInputSchema = z
   })
   .describe('One value of the entity the cross-reference screened.');
 
+/** An identifier's `validity`, on every surface that returns a designation's identifiers. */
+export const ValiditySchema = z
+  .string()
+  .optional()
+  .describe(
+    "The mark the list puts on this identifier, in the list's own term: Fraudulent on an OFAC document, IMO number, or MMSI; knownExpired, knownFalse, reportedLost, or revokedByIssuer on an EU document, several joined with '; '. unknown (ValidityID N) is a mark OFAC's file uses without defining. Absent when the list calls the identifier valid or marks nothing. Read from the OFAC and EU lists only, so on any other list its absence says nothing. Expiry dates are not read: an unmarked document can still have expired.",
+  );
+
 /** A designation's identifier, as its list publishes it, that the cross-reference matched. */
 export const MatchedIdentifierSchema = z
   .object({
@@ -202,6 +252,7 @@ export const MatchedIdentifierSchema = z
       ),
     value: z.string().describe('The identifier value, as published.'),
     country: z.string().optional().describe('Issuing country as published, when published.'),
+    validity: ValiditySchema,
   })
   .describe(
     "An identifier the designation publishes that equals the entity's LEI, or its registration number published for the country of its legal jurisdiction.",
@@ -263,16 +314,26 @@ export function screenedInputText({ input, value, nameType }: ScreenedInputOutpu
 }
 
 /**
+ * An identifier's value as `format()` shows it, with its issuing country and its
+ * list's mark: `040070827 (Mexico; validity: Fraudulent)`. Plain text, which the
+ * caller escapes as one string.
+ */
+export function identifierValueText({
+  country,
+  validity,
+  value,
+}: Pick<z.infer<typeof MatchedIdentifierSchema>, 'country' | 'validity' | 'value'>): string {
+  const details = [country, validity && `validity: ${validity}`].filter(Boolean).join('; ');
+  return details ? `${value} (${details})` : value;
+}
+
+/**
  * One matched identifier as `format()` shows it: `identifier Registration ID:
  * 1027700043502 (Russia)`. Plain text, a list item like {@link screenedInputText}:
  * the caller escapes the joined list as one string.
  */
-export function matchedIdentifierText({
-  type,
-  value,
-  country,
-}: z.infer<typeof MatchedIdentifierSchema>): string {
-  return `identifier ${type}: ${value}${country ? ` (${country})` : ''}`;
+export function matchedIdentifierText(identifier: z.infer<typeof MatchedIdentifierSchema>): string {
+  return `identifier ${identifier.type}: ${identifierValueText(identifier)}`;
 }
 
 /**

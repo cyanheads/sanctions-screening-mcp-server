@@ -16,74 +16,8 @@ import {
   type SeededService,
   seededGlobalService,
 } from '../services/_helpers.js';
+import { list, makeDesignation } from './_listing.js';
 import { CONSTRUCT_VALUES, expectReadBack } from './_markdown-readback.js';
-
-interface ListedRow {
-  designationDate?: string;
-  entityType: string;
-  matchingIdentifierCount?: number;
-  primaryName: string;
-  program?: string;
-  referenceNumber?: string;
-  source: string;
-  sourceEntryId: string;
-  sourceLabel: string;
-  sources: string[];
-  unReferenceNumber?: string;
-}
-
-interface ListedResult {
-  caveat: string;
-  designations: ListedRow[];
-  hasMore: boolean;
-  ids: string[];
-  nextOffset?: number;
-  notice?: string;
-  text: string;
-  totalAvailable: number;
-  totalCount: number;
-}
-
-/** Run `sanctions_list_designations` through its full contract and return both surfaces. */
-async function list(input: Record<string, unknown> = {}): Promise<ListedResult> {
-  const result = await runToolContract(listDesignationsTool, input as never);
-  expect(result.isError).toBeFalsy();
-  const structured = result.structuredContent as {
-    caveat: string;
-    designations: ListedRow[];
-    hasMore: boolean;
-    nextOffset?: number;
-    notice?: string;
-    totalAvailable: number;
-    totalCount: number;
-  };
-  return {
-    ...structured,
-    ids: structured.designations.map((row) => `${row.source}:${row.sourceEntryId}`),
-    text: result.content.map((block) => ('text' in block ? block.text : '')).join('\n'),
-  };
-}
-
-/** Build a designation with minimal boilerplate for targeted test cases. */
-function makeDesignation(
-  overrides: Partial<NormalizedDesignation> &
-    Pick<NormalizedDesignation, 'source' | 'sourceEntryId' | 'primaryName'>,
-): NormalizedDesignation {
-  const { payload, ...rest } = overrides;
-  return {
-    id: `${overrides.source}:${overrides.sourceEntryId}`,
-    entityType: 'organization',
-    ...rest,
-    payload: {
-      aliases: [],
-      identifiers: [],
-      addresses: [],
-      datesOfBirth: [],
-      nationalities: [],
-      ...payload,
-    },
-  };
-}
 
 /** Corpus covering all program delimiters, identifier categories, and OFAC copy overlaps. */
 const LIST_CORPUS: NormalizedDesignation[] = [
@@ -303,8 +237,15 @@ describe('sanctions_list_designations (empty / unready mirror)', () => {
     });
   });
 
-  it.each(['', '   ', '\t\n '])(
-    'rejects empty or whitespace-only program %j as program_not_searchable before mirror readiness',
+  it('reads an empty program as no program filter, so it fails on readiness like any other call', async () => {
+    const result = await runToolContract(listDesignationsTool, { program: '' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'mirror_not_ready' } },
+    });
+  });
+
+  it.each(['   ', '\t\n '])(
+    'rejects whitespace-only program %j as program_not_searchable before mirror readiness',
     async (program) => {
       const result = await runToolContract(listDesignationsTool, { program });
       expect(result.isError).toBe(true);
@@ -357,7 +298,30 @@ describe('sanctions_list_designations (seeded + custom corpus)', () => {
     expect(details).not.toContain('TEMP B-TREE');
   });
 
-  it.each(['', '   ', '\t\n'])(
+  it('lists as if program were omitted when it is an empty string', async () => {
+    const blank = await list({ sources: ['un', 'bis_el'], program: '' });
+    // bis_el publishes no program, so its entry shows no program filter ran.
+    expect(blank.ids).toEqual([
+      'un:FX-5005',
+      'un:FX-6006',
+      'un:FX-7007',
+      'un:UN-2',
+      'un:UN-10',
+      'bis_el:EL-100',
+    ]);
+    expect(blank.notice).not.toMatch(/program/);
+    const omitted = await list({ sources: ['un', 'bis_el'] });
+    expect(blank).toEqual(omitted);
+
+    // Beside another filter, and on an empty page, it is still no filter.
+    expect((await list({ program: '', identifierType: 'imo' })).ids).toEqual(['uk:FX-4004']);
+    const empty = await list({ sources: ['bis_el'], program: '', identifierType: 'imo' });
+    expect(empty.designations).toEqual([]);
+    expect(empty.notice).toContain('identifierType "imo"');
+    expect(empty.notice).not.toMatch(/program/);
+  });
+
+  it.each(['   ', '\t\n'])(
     'rejects whitespace-only program %j as program_not_searchable on a ready mirror',
     async (program) => {
       const result = await runToolContract(listDesignationsTool, { program });

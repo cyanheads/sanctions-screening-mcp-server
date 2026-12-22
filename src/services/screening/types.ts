@@ -61,14 +61,16 @@ export interface NameRecord {
 /**
  * A structured identifier: an identity document (passport, national ID, tax ID,
  * registration number, …), or a value a source publishes alongside them (SWIFT/BIC,
- * digital-currency address, vessel call sign, aircraft tail number, phone number,
- * email address, website).
+ * digital-currency address, vessel call sign, aircraft tail number, phone or fax
+ * number, email address, website).
  */
 export interface IdentifierRecord {
   /** Issuing country/authority, when published. */
   country?: string;
   /** Identifier category as the source labels it (e.g. "Passport", "SWIFT/BIC", "Website"). */
   type: string;
+  /** The list's own mark on this identifier (e.g. "Fraudulent"), absent when it publishes none. */
+  validity?: string;
   /** The identifier value, verbatim. */
   value: string;
 }
@@ -98,12 +100,12 @@ export interface DobRecord {
 /**
  * A value a source publishes to describe a party rather than identify it — a
  * vessel's flag, type, tonnage, or build year, an aircraft's model or operator, a
- * title, a gender, a sanctions note. Never read by matching.
+ * title, a role, a gender, a sanctions note. Never read by matching.
  */
 export interface FeatureRecord {
   /** Set when the source flags a date value approximate; never on another value. */
   circa?: true;
-  /** The source's own label, verbatim: OFAC's feature type, the UK element name. */
+  /** The source's own label, verbatim: OFAC's feature type, the UK or UN element name, the EU attribute name. */
   type: string;
   /** The value as published; a date is ISO 8601 at the precision the source published. */
   value: string;
@@ -124,12 +126,16 @@ export interface DesignationPayload {
    */
   features?: FeatureRecord[];
   identifiers: IdentifierRecord[];
-  /** Per-record last-updated date (`YYYY-MM-DD`, UKSL `<LastUpdated>`), when published. */
+  /** Per-record last-updated date (`YYYY-MM-DD`; UKSL `<LastUpdated>`, the latest UN `<LAST_DAY_UPDATED>`), when published. */
   lastUpdated?: string;
   nationalities: string[];
   /** Published parent companies (UKSL `<EntityDetails><Entity><ParentCompanies><ParentCompany>`), when non-empty. */
   parentCompanies?: string[];
-  /** Free-form remarks/title published by the source, when present. */
+  /**
+   * Free-form remarks published by the source, when present. On the EU list, the
+   * entity's remark and the notes on its names, each distinct text once, joined
+   * with a newline.
+   */
   remarks?: string;
   /** Official statement of reasons (UKSL `<UKStatementofReasons>`), when published. */
   statementOfReasons?: string;
@@ -353,7 +359,8 @@ export type MatchType = 'exact' | 'strong' | 'approximate';
 /**
  * How much of a multi-token query a candidate actually explains: a one-to-one
  * count of query tokens matched against distinct candidate tokens at the
- * applied score floor — or, in sanctions screening, by sound (see `soundKeys`,
+ * applied score floor, by a candidate token that starts with an initial of the
+ * query (`scoringQuery`) — or, in sanctions screening, by sound (see `soundKeys`,
  * at Jaro-Winkler 0.65 or more) — alongside the query's total token count.
  *
  * This is a second real measurement, never a blend — `score` stays the raw
@@ -364,7 +371,7 @@ export type MatchType = 'exact' | 'strong' | 'approximate';
  * account for the resulting order.
  */
 export interface QueryTokenCoverage {
-  /** Query tokens matched one-to-one by distinct candidate tokens, at the applied floor or by sound. */
+  /** Query tokens matched one-to-one by distinct candidate tokens, at the applied floor, as an initial, or by sound. */
   covered: number;
   /**
    * Of `covered`, the tokens matched by sound alone: paired one-to-one with a

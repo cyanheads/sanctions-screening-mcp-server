@@ -511,6 +511,352 @@ describe('screenName — public-company spellings of PLC (issue #101)', () => {
   });
 });
 
+describe('screenName — legal forms spelled letter by letter (issue #111)', () => {
+  const YAKOVLEV_EDB = 'bis_el:3030579db189cd9c30608096656beceb643d87b48426e35a81b3b303';
+  const ETT = 'bis_el:334472446c01e05aad3270898eca2acd13dd2c023f2d6921d0c5c769';
+  /** Published records, a legal form dotted on some and joined on others. */
+  const RECORDS = [
+    withAliases('ofac_sdn', '27190', 'TRUST INSURANCE S.A.L.', ['Trust Insurance']),
+    withAliases('ofac_sdn', '27191', 'TRUST INSURANCE SERVICES S.A.L.', []),
+    withAliases('ofac_sdn', '27192', 'TRUST LIFE INSURANCE COMPANY S.A.L.', [
+      'Trust Life Insurance Co SAL',
+      'Trust Life',
+    ]),
+    withAliases('ofac_sdn', '24678', 'Soluciones Electricas y Mecanicas Hadom S.R.L.', [
+      'SEYMEH S.R.L.',
+      'SEYMEH',
+    ]),
+    withAliases('ofac_sdn', '24679', 'SEYMEH INGENIERIA SRL', ['SEYMEH Engineering']),
+    withAliases('uk', 'RUS2992', 'ALTAIR HOLDING SA', []),
+    withAliases('ofac_sdn', '18725', 'BANCO VTB AFRICA SA', ['VTB AFRICA']),
+    withAliases('ofac_sdn', '56817', 'REEF ADMINISTRACION AVANZADA, S. DE R.L. DE C.V.', []),
+    withAliases('ofac_sdn', '56336', 'ROSETTA GAMING SPOLKA Z OGRANICZONA ODPOWIEDZIALNOSCIA', [
+      'Rosetta Gaming SP ZOO',
+    ]),
+    withAliases('ofac_sdn', '51404', 'Lake Forest SP Z O O', []),
+    withAliases('ofac_sdn', '34069', 'Ventora Mining S.A.S.U.', ['VENTORA MINING']),
+    withAliases('ofac_sdn', '39817', 'اكسيس تكنولوجي للتجارة ش.ذ.م.م', []),
+    withAliases(
+      'ofac_sdn',
+      '43068',
+      'Joint Stock Company Experimental Design Bureau Named After A.S. Yakovlev',
+      ['Joint-Stock Company A.S. Yakovlev Design Bureau', 'JSC A.S. Yakovlev DB'],
+    ),
+    withAliases(
+      'bis_el',
+      YAKOVLEV_EDB.slice('bis_el:'.length),
+      'Joint Stock Company Experimental Design Bureau named after A.S. Yakovlev',
+      ['A.S. Yakovlev EDB'],
+      'unknown',
+    ),
+    withAliases('ofac_sdn', '46810', 'European Technical Trading', ['ETT Distribution BV']),
+    withAliases('bis_el', ETT.slice('bis_el:'.length), 'European Technical Trading BV', []),
+    withAliases(
+      'eu',
+      '122316',
+      'Saqr RUSTOM',
+      ['Saqr As’ad RUSTOM', 'Saqr Sa’id RUSTOM'],
+      'person',
+    ),
+  ];
+
+  beforeEach(async () => {
+    await svc.ingestDesignations(RECORDS);
+  });
+
+  const screen = (
+    query: string,
+    extra: Partial<Parameters<ScreeningService['screenName']>[0]> = {},
+  ) => svc.screenName({ ...screenDefaults, limit: 100, query, ...extra }, ctx);
+  const rows = (
+    hits: readonly { designationId: string; matchType: string; matchedName: string }[],
+  ) => hits.map((hit) => `${hit.designationId} ${hit.matchType} ${hit.matchedName}`);
+  /** The strict hits alone, as the cross-reference of a GLEIF entity screens. */
+  const strictRows = async (query: string) =>
+    rows((await screen(query, { autoFallback: false })).hits);
+
+  it.each([
+    [
+      'TRUST INSURANCE SAL',
+      [
+        'ofac_sdn:27190 strong TRUST INSURANCE S.A.L.',
+        'ofac_sdn:27191 strong TRUST INSURANCE SERVICES S.A.L.',
+        'ofac_sdn:27192 strong Trust Life Insurance Co SAL',
+      ],
+    ],
+    [
+      'SEYMEH SRL',
+      ['ofac_sdn:24678 strong SEYMEH S.R.L.', 'ofac_sdn:24679 strong SEYMEH INGENIERIA SRL'],
+    ],
+    ['ALTAIR HOLDING S.A.', ['uk:RUS2992 strong ALTAIR HOLDING SA']],
+    ['Banco VTB Africa S.A.', ['ofac_sdn:18725 strong BANCO VTB AFRICA SA']],
+    [
+      'REEF ADMINISTRACION AVANZADA S DE RL DE CV',
+      ['ofac_sdn:56817 strong REEF ADMINISTRACION AVANZADA, S. DE R.L. DE C.V.'],
+    ],
+    ['Rosetta Gaming Sp. z o.o.', ['ofac_sdn:56336 strong Rosetta Gaming SP ZOO']],
+    ['Lake Forest Sp. zoo', ['ofac_sdn:51404 strong Lake Forest SP Z O O']],
+    ['Ventora Mining SASU', ['ofac_sdn:34069 strong Ventora Mining S.A.S.U.']],
+    ['اكسيس تكنولوجي للتجارة شذمم', ['ofac_sdn:39817 strong اكسيس تكنولوجي للتجارة ش.ذ.م.م']],
+  ])('matches %j, its form in the other shape, as strong', async (query, expected) => {
+    expect(await strictRows(query)).toEqual(expected);
+  });
+
+  it.each([
+    // The query's own tokens reach a longer dotted form that starts with it.
+    [
+      'TRUST INSURANCE S.A.',
+      [
+        'ofac_sdn:27190 strong TRUST INSURANCE S.A.L.',
+        'ofac_sdn:27191 strong TRUST INSURANCE SERVICES S.A.L.',
+        'ofac_sdn:27192 strong TRUST LIFE INSURANCE COMPANY S.A.L.',
+      ],
+    ],
+    // One of a person's two initials, with the form in words or as its letters.
+    [
+      'JSC S. Yakovlev Design Bureau',
+      [
+        'ofac_sdn:43068 strong Joint Stock Company Experimental Design Bureau Named After A.S. Yakovlev',
+        `${YAKOVLEV_EDB} strong Joint Stock Company Experimental Design Bureau named after A.S. Yakovlev`,
+      ],
+    ],
+    [
+      'JSC Experimental Design Bureau named after S. Yakovlev',
+      [
+        'ofac_sdn:43068 strong Joint Stock Company Experimental Design Bureau Named After A.S. Yakovlev',
+        `${YAKOVLEV_EDB} strong Joint Stock Company Experimental Design Bureau named after A.S. Yakovlev`,
+      ],
+    ],
+    ['Lake Forest SP Z O O', ['ofac_sdn:51404 exact Lake Forest SP Z O O']],
+  ])('keeps every strict hit of %j (characterization)', async (query, expected) => {
+    expect(await strictRows(query)).toEqual(expected);
+  });
+
+  it.each([
+    ['TRUST INSURANCE SA'],
+    ['TRUST INSURANCE SARL'],
+    ['SEYMEH SAL'],
+    ['ALTAIR HOLDING S.A.L.'],
+    ['REEF ADMINISTRACION AVANZADA SA DE CV'],
+    ['Ventora Mining SAS'],
+  ])('keeps different forms apart: %j matches nothing', async (query) => {
+    expect(await strictRows(query)).toEqual([]);
+  });
+
+  it('keeps the initials of an organization’s namesake beside a public-company spelling of PLC', async () => {
+    await svc.ingestDesignations([
+      withAliases('eu', 'SYN-111', 'A.S. Yakovlev Works Public Company Limited', []),
+    ]);
+    expect(await strictRows('S. Yakovlev Works PLC')).toEqual([
+      'eu:SYN-111 strong A.S. Yakovlev Works Public Company Limited',
+    ]);
+  });
+
+  it('never reads a person’s initials as a form their name holds joined', async () => {
+    // `As’ad` folds to `as ad` and `Sa’id` to `sa id`.
+    expect(await strictRows('A.S. Rustom')).toEqual([]);
+    expect(await strictRows('Rustom S.A.')).toEqual([]);
+    // The raw words still reach them, as before.
+    expect(await strictRows('As Rustom')).toEqual(['eu:122316 strong Saqr As’ad RUSTOM']);
+  });
+
+  it('completes the other lists without a name word for the letters of a stoplisted form', async () => {
+    // A list whose name holds the query's own words settles; the others are completed.
+    await svc.ingestDesignations([
+      withAliases('eu', 'SYN-113', 'European Technical Trading B.V.', []),
+      withAliases('uk', 'SYN-114', 'European Technicals Trading', []),
+    ]);
+    const res = await screen('European Technical Trading B.V.');
+    expect(res.modeUsed).toBe('strict');
+    // `European Technicals Trading` only resembles the other words, so it still needs one for each letter.
+    expect(rows(res.hits)).toEqual([
+      'eu:SYN-113 exact European Technical Trading B.V.',
+      `${ETT} strong European Technical Trading BV`,
+      'ofac_sdn:46810 approximate European Technical Trading',
+    ]);
+    // `sal` is off the stoplist, so its letters still need name words.
+    await svc.ingestDesignations([
+      withAliases('eu', 'SYN-112', 'Seymeh Marine S.A.L.', []),
+      withAliases('uk', 'SYN-113', 'Seymeh Marine', []),
+    ]);
+    expect(rows((await screen('Seymeh Marine S.A.L.')).hits)).toEqual([
+      'eu:SYN-112 exact Seymeh Marine S.A.L.',
+    ]);
+  });
+
+  it('runs the full fuzzy pass when every strict hit reads letters as the form', async () => {
+    await svc.ingestDesignations([
+      withAliases('eu', 'SYN-115', 'Research Institute Named After S.A. Lebedev', []),
+      withAliases('eu', 'SYN-116', 'Sergei Anatolyevich LEBEDEV', [], 'person'),
+      withAliases('eu', '160180', 'Tupolev, a. s.', []),
+      withAliases('ofac_sdn', '35898', 'Tupolev Public Joint Stock Company', []),
+      withAliases('eu', '165994', 'VOICE OF EUROPE S.R.O.', []),
+      withAliases('eu', '175803', 'Voice of Europe', []),
+    ]);
+    // A company listed without the form, or under another, is still returned, after the strict hit.
+    for (const [query, expected] of [
+      [
+        'Tupolev AS',
+        [
+          'eu:160180 strong Tupolev, a. s.',
+          'ofac_sdn:35898 approximate Tupolev Public Joint Stock Company',
+        ],
+      ],
+      [
+        'Voice of Europe SRO',
+        ['eu:165994 strong VOICE OF EUROPE S.R.O.', 'eu:175803 approximate Voice of Europe'],
+      ],
+    ] as const) {
+      const res = await screen(query);
+      expect(rows(res.hits).slice(0, expected.length), query).toEqual(expected);
+      expect(res, query).toMatchObject({ modeUsed: 'fuzzy', fuzzyFallbackTriggered: true });
+    }
+    // `SA` may be a person's initials: the institute named after one never hides the person.
+    expect(rows((await screen('SA LEBEDEV')).hits)).toEqual([
+      'eu:SYN-115 strong Research Institute Named After S.A. Lebedev',
+      'eu:SYN-116 approximate Sergei Anatolyevich LEBEDEV',
+    ]);
+  });
+
+  it('settles a list a strict hit reaches without reading letters as a form (characterization)', async () => {
+    await svc.ingestDesignations([
+      withAliases('eu', 'SYN-115', 'Research Institute Named After S.A. Lebedev', []),
+      withAliases('eu', 'SYN-116', 'Sergei Anatolyevich LEBEDEV', [], 'person'),
+      withAliases('uk', 'SYN-118', 'Northwind Shipping Limited', []),
+      withAliases('uk', 'SYN-119', 'Northwind Shipping Services', []),
+      // One name read through letters, then one holding the words themselves.
+      withAliases('un', 'SYN-120', 'Meritwise Trading S.A.', ['Meritwise Trading SA']),
+      withAliases('un', 'SYN-121', 'Meritwise Trading', []),
+    ]);
+    for (const [query, settled, hit] of [
+      ['S. A. Lebedev', 'eu', 'eu:SYN-115 strong Research Institute Named After S.A. Lebedev'],
+      ['Northwind Shipping Ltd', 'uk', 'uk:SYN-118 strong Northwind Shipping Limited'],
+      ['Meritwise Trading SA', 'un', 'un:SYN-120 exact Meritwise Trading SA'],
+    ] as const) {
+      const res = await screen(query);
+      expect(rows(res.hits), query).toEqual([hit]);
+      expect(res.fuzzySources, query).not.toContain(settled);
+    }
+  });
+});
+
+describe('screenName — initials beside a surname (issue #112)', () => {
+  /** Published records: the listed person, others of the surname, and names that share only a letter. */
+  const RECORDS = [
+    withAliases('uk', 'RUS0251', 'Vladimir Vladimirovich PUTIN', ['Vladimir Putin'], 'person'),
+    withAliases('ofac_sdn', '35096', 'Putin Vladimir Vladimirovich', [], 'person'),
+    withAliases('uk', 'RUS1429', 'Igor Alexandrovich PUTIN', [], 'person'),
+    withAliases('ofac_sdn', '7151', 'ACCESOS ELECTRONICOS S.A.DE C.V.', []),
+    withAliases('ofac_sdn', '17251', 'Institut Priborostroeniya Imeni V.V. Tikhomirova', []),
+    withAliases('ofac_sdn', '4108', 'Doctor M.R.O.', [], 'person'),
+    withAliases('ofac_sdn', '23343', 'Kadyrov Ramzan Akhmatovich', [], 'person'),
+    withAliases('eu', 'KAD-2', 'Aishat Ramzanovna KADYROVA', [], 'person'),
+    withAliases('ofac_sdn', '9340', 'DU Yu Rong', ['DU Yurong'], 'person'),
+    withAliases('uk', 'RUS0650', 'Yuriy Ivanovich BORISOV', [], 'person'),
+    withAliases('eu', 'BOR-2', 'Timur BORISOV', [], 'person'),
+    withAliases(
+      'ofac_sdn',
+      '12606',
+      'QADHAFI Muammar',
+      ["GADDAFI Mu'ammar", 'GADDAFI Muammar'],
+      'person',
+    ),
+    withAliases('eu', '6095', 'Muammar Mohammed Abu Minyar QADHAFI', [], 'person'),
+    withAliases('uk', 'LIB0029', 'Sayed M Gaddef Eddam', [], 'person'),
+  ];
+
+  beforeEach(async () => {
+    await svc.ingestDesignations(RECORDS);
+  });
+
+  const screen = (
+    query: string,
+    extra: Partial<Parameters<ScreeningService['screenName']>[0]> = {},
+  ) => svc.screenName({ ...screenDefaults, limit: 100, query, ...extra }, ctx);
+  /** Each hit as `list:id score covered/total`, a strict hit by its match type. */
+  const rows = async (query: string, extra: Parameters<typeof screen>[1] = {}) =>
+    (await screen(query, extra)).hits.map((hit) => {
+      const cov = hit.queryTokenCoverage;
+      return `${hit.designationId} ${cov ? `${hit.score} ${cov.covered}/${cov.total}` : hit.matchType}`;
+    });
+
+  it('ranks the person the initial fits first, and drops names that share only the letter', async () => {
+    const expected = ['ofac_sdn:35096 1 2/2', 'uk:RUS0251 1 2/2', 'uk:RUS1429 1 1/2'];
+    expect(await rows('V. Putin')).toEqual(expected);
+    expect(await rows('Putin V.')).toEqual(expected);
+    expect(await rows('V. Putin', { matchMode: 'fuzzy' })).toEqual(expected);
+    expect(await rows('R. Kadyrov')).toEqual([
+      'ofac_sdn:23343 1 2/2',
+      // `r` takes `ramzanovna`; `kadyrov` spells `kadyrova` below 1.
+      expect.stringMatching(/^eu:KAD-2 0\.9\d+ 2\/2$/),
+    ]);
+  });
+
+  it('covers a word for each of two initials', async () => {
+    for (const query of ['V. V. Putin', 'V.V. Putin', 'Putin V.V.', 'В. В. Путин', 'Путин В.В.']) {
+      expect(await rows(query, { sources: ['uk'] }), query).toEqual(['uk:RUS0251 1 3/3']);
+    }
+  });
+
+  it('reads a romanized letter pair as the one letter it spells', async () => {
+    const hits = await rows('Ю. Борисов');
+    expect(hits).toEqual(['uk:RUS0650 1 2/2', 'eu:BOR-2 1 1/2']);
+  });
+
+  it('still reaches M. Qadhafi from M. Gaddafi, nothing under the score floor', async () => {
+    await svc.ingestDesignations([withAliases('un', 'QAD-3', 'M. Qadhafi', [], 'person')]);
+    const { hits } = await screen('M. Gaddafi');
+    expect(hits[0]).toMatchObject({ sourceEntryId: '12606', score: 1 });
+    expect(hits.map((hit) => hit.designationId)).toContain('un:QAD-3');
+    // `Muammar … QADHAFI` holds both words, its best pair 0.8095.
+    expect(hits.map((hit) => hit.designationId)).not.toContain('eu:6095');
+    expect(hits.filter((hit) => (hit.score ?? 1) < 0.85)).toEqual([]);
+  });
+
+  it('completes the other lists with a name word that starts with the letter', async () => {
+    await svc.ingestDesignations([
+      withAliases('eu', 'SMI-1', 'A. N. Smirnitsky', [], 'person'),
+      withAliases('un', 'SMI-2', 'Aleksandr Nikolayevich Smirnitsky', [], 'person'),
+      withAliases('uk', 'SMI-3', 'Boris Smirnitsky', [], 'person'),
+    ]);
+    expect(await rows('A. N. Smirnitsky')).toEqual(['eu:SMI-1 exact', 'un:SMI-2 1 3/3']);
+  });
+
+  it('opens a word of a person’s name with an initial, never one of a company’s', async () => {
+    await svc.ingestDesignations([
+      withAliases('ofac_sdn', 'KHP-1', 'Kazan Helicopter Plant JSC', []),
+      // Holds one word of the query, and one opening with each letter of the form.
+      withAliases('ofac_sdn', 'KHP-2', 'Southern Helicopter Services Aviation', []),
+      withAliases('ofac_sdn', 'PUT-1', 'Putin Veterans Fund', []),
+    ]);
+    expect(await rows('Kazan Helicopter Plant S.A.')).toEqual([
+      expect.stringMatching(/^ofac_sdn:KHP-1 1 3\/5$/),
+    ]);
+    expect(await rows('V. Putin')).toEqual([
+      'ofac_sdn:35096 1 2/2',
+      'uk:RUS0251 1 2/2',
+      'ofac_sdn:PUT-1 1 1/2',
+      'uk:RUS1429 1 1/2',
+    ]);
+  });
+
+  it('still returns a name that is only the letters the query spells', async () => {
+    await svc.ingestDesignations([
+      withAliases('ofac_sdn', '42337', 'M.S.D.', []),
+      withAliases('ofac_sdn', '30562', 'S.M.G.', []),
+    ]);
+    expect(await rows('M.S.D. Group')).toEqual(['ofac_sdn:42337 1 3/4']);
+  });
+
+  it('leaves a query of letters and stoplisted words alone (characterization)', async () => {
+    expect(await rows('M. R.')).toEqual(['ofac_sdn:4108 strong']);
+    expect(await rows('V.V. LLC', { sources: ['ofac_sdn'] })).toEqual([
+      'ofac_sdn:17251 1 2/3',
+      'ofac_sdn:7151 1 1/3',
+    ]);
+  });
+});
+
 describe('screenName — fuzzy fallback', () => {
   it('keeps original query-token coverage when romanization removes a standalone sign', async () => {
     await svc.ingestDesignations([namedDesignation('SIGN-ROSNEFT', 'Rosneft')]);
@@ -1155,14 +1501,19 @@ describe('screenIdentifier — IMO company numbers', () => {
     expect(await screen(svc, 'IMO 1790183', 'other')).toEqual([]);
   });
 
-  it.each(['complete', 'in_progress'] as const)(
-    'rebuilds an unversioned identifier index on reopen while sync is %s',
-    async (status) => {
+  it.each([
+    ['', 'complete'],
+    ['', 'in_progress'],
+    ['v1:', 'complete'],
+    ['v1:', 'in_progress'],
+  ] as const)(
+    'rebuilds an identifier index stamped %j on reopen while sync is %s',
+    async (version, status) => {
       const handle = await svc.designations.raw();
       const state = await svc.designations.store.readState();
       handle
         .prepare('UPDATE designation_identifier_stamp SET stamp = ? WHERE id = 1')
-        .run(`${state.startedAt ?? ''}|${state.completedAt ?? ''}`);
+        .run(`${version}${state.startedAt ?? ''}|${state.completedAt ?? ''}`);
       handle.exec(
         "UPDATE designation_identifier SET category = 'other', key = 'IMO1790183' WHERE designation_id = 'ofac_sdn:17068'",
       );
@@ -1184,7 +1535,7 @@ describe('screenIdentifier — IMO company numbers', () => {
           reopenedHandle
             .prepare('SELECT stamp FROM designation_identifier_stamp WHERE id = 1')
             .get(),
-        ).toEqual({ stamp: `v1:${state.startedAt ?? ''}|${state.completedAt ?? ''}` });
+        ).toEqual({ stamp: `v2:${state.startedAt ?? ''}|${state.completedAt ?? ''}` });
       } finally {
         await reopened.close();
       }

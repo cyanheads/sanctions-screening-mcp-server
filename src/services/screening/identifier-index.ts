@@ -1,0 +1,139 @@
+/**
+ * @fileoverview The sanctions mirror's identifier index: one
+ * `designation_identifier` row per identifier a designation publishes, keyed by
+ * the rules in `identifier-matching`, and the stamp that says which release's
+ * rules and which sync run it was built under. It is a projection of the stored
+ * payloads, so an index in an older shape, or built by older rules, is dropped
+ * and rebuilt from them rather than altered in place.
+ * @module services/screening/identifier-index
+ */
+
+import type { SqliteHandle, SqliteStatement, SyncState } from '@cyanheads/mcp-ts-core/mirror';
+import { type IdentifierProbe, publishedKeys } from '@/services/screening/identifier-matching.js';
+import { builtFor, syncStamp, walkDesignations } from '@/services/screening/index-build.js';
+import {
+  dropIdentifierIndex,
+  ensureDesignationAuxSchema,
+  IDENTIFIER_STAMP_TABLE,
+  IDENTIFIER_TABLE,
+} from '@/services/screening/schema.js';
+import type { IdentifierRecord } from '@/services/screening/types.js';
+
+/**
+ * Stamp prefix naming the table shape and the classification and key rules a
+ * build used. Every index an earlier release wrote carries another prefix, or
+ * none, and is rebuilt on first open.
+ */
+const IDENTIFIER_STAMP_VERSION = 'v2:';
+
+/** The stamp the identifier index was last built under, or undefined when it never was. */
+function identifierStamp(handle: SqliteHandle): string | undefined {
+  const exists = handle
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(IDENTIFIER_STAMP_TABLE);
+  if (!exists) return;
+  return handle
+    .prepare<{ stamp: string }>(`SELECT stamp FROM ${IDENTIFIER_STAMP_TABLE} WHERE id = 1`)
+    .get()?.stamp;
+}
+
+/** Record `stamp` ({@link syncStamp}) as the run the index now holds, under the current rules. */
+export function writeIdentifierStamp(handle: SqliteHandle, stamp: string): void {
+  handle
+    .prepare(`INSERT OR REPLACE INTO ${IDENTIFIER_STAMP_TABLE} (id, stamp) VALUES (1, ?)`)
+    .run(`${IDENTIFIER_STAMP_VERSION}${stamp}`);
+}
+
+/**
+ * True when the identifier index has to be rebuilt before it can be read: it was
+ * never built, was built under another version's rules, or holds another run's
+ * data. While a run is in progress an index under the current rules serves until
+ * the rebuild that run ends with. An index holding nothing although a stored
+ * designation publishes an identifier was never filled, whatever its stamp says.
+ *
+ * Read this before {@link ensureDesignationAuxSchema}: `CREATE TABLE IF NOT
+ * EXISTS` never adds a column, so creating an index over a new column fails on
+ * the table an earlier release left.
+ */
+export function identifierIndexStale(handle: SqliteHandle, state: SyncState): boolean {
+  const built = identifierStamp(handle);
+  if (!built?.startsWith(IDENTIFIER_STAMP_VERSION)) return true;
+  if (state.status !== 'in_progress' && !builtFor(built, IDENTIFIER_STAMP_VERSION, state)) {
+    return true;
+  }
+  if (handle.prepare(`SELECT 1 FROM ${IDENTIFIER_TABLE} LIMIT 1`).get()) return false;
+  return (
+    handle
+      .prepare(
+        `SELECT 1 FROM designation WHERE json_array_length(payload, '$.identifiers') > 0 LIMIT 1`,
+      )
+      .get() !== undefined
+  );
+}
+
+/**
+ * Rebuild the identifier index alone from the stored payloads — dropped and
+ * recreated, so whatever shape or rows it held before — and record the run
+ * `state` describes as the one it was built after. The caller owns the
+ * transaction.
+ */
+export function rebuildIdentifierIndex(handle: SqliteHandle, state: SyncState): void {
+  dropIdentifierIndex(handle);
+  ensureDesignationAuxSchema(handle);
+  const insert = prepareIdentifierInsert(handle);
+  walkDesignations(handle, (row, payload) => writeIdentifiers(insert, row.id, payload.identifiers));
+  writeIdentifierStamp(handle, syncStamp(state));
+}
+
+/**
+ * A subquery of the index rows any probe matches, under a whole value's key or the
+ * key of its number alone, each row once, with its parameters. One read per key
+ * column rather than one `OR` over both, which SQLite answers by walking a whole
+ * category or list instead of the key indexes.
+ */
+export function matchingRows(probes: readonly IdentifierProbe[]): {
+  params: string[];
+  sql: string;
+} {
+  const matching = (column: 'key' | 'number_key') =>
+    `SELECT rowid FROM ${IDENTIFIER_TABLE} WHERE ${probes.map(() => `(${column} = ? AND category = ?)`).join(' OR ')}`;
+  const params = probes.flatMap((probe) => [probe.key, probe.category]);
+  return {
+    sql: `${matching('key')} UNION ${matching('number_key')}`,
+    params: [...params, ...params],
+  };
+}
+
+/** The insert {@link writeIdentifiers} runs, prepared once per batch of designations. */
+export function prepareIdentifierInsert(handle: SqliteHandle): SqliteStatement {
+  return handle.prepare(
+    `INSERT INTO ${IDENTIFIER_TABLE} (designation_id, category, key, number_key, type, value, country, validity)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+}
+
+/**
+ * Index a designation's identifiers under their categories' keys, one row each:
+ * a labelled value's second key sits in its own column, so a row still counts one
+ * published identifier. One that normalizes to nothing is skipped.
+ */
+export function writeIdentifiers(
+  insert: SqliteStatement,
+  designationId: string,
+  identifiers: readonly IdentifierRecord[],
+): void {
+  for (const identifier of identifiers) {
+    const { category, key, numberKey } = publishedKeys(identifier.type, identifier.value);
+    if (!key) continue;
+    insert.run(
+      designationId,
+      category,
+      key,
+      numberKey ?? null,
+      identifier.type,
+      identifier.value,
+      identifier.country ?? null,
+      identifier.validity ?? null,
+    );
+  }
+}

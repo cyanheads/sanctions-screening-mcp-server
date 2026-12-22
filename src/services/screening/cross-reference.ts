@@ -16,13 +16,16 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { countryCodeOf } from '@/services/screening/country-codes.js';
-import { componentText } from '@/services/screening/ingest-validation.js';
 import {
-  type CountBasis,
   compareDesignationIdentity,
   groupOfacCopies,
-  type IdentifierHit,
-  type ScreeningService,
+} from '@/services/screening/designation-parties.js';
+import { mergeIdentifiers } from '@/services/screening/identifier-matching.js';
+import { componentText } from '@/services/screening/ingest-validation.js';
+import type {
+  CountBasis,
+  IdentifierHit,
+  ScreeningService,
 } from '@/services/screening/screening-service.js';
 import { fold } from '@/services/screening/text-matching.js';
 import {
@@ -107,16 +110,6 @@ const MATCH_BAND: Record<MatchType, number> = { exact: 0, strong: 1, approximate
 /** An identifier match is as reliable as an exact name match, so it ranks with one. */
 const bandOf = (hit: CrossReferenceHit): number =>
   hit.matchedIdentifiers ? MATCH_BAND.exact : MATCH_BAND[hit.matchType ?? 'approximate'];
-
-const sameIdentifier = (a: IdentifierRecord, b: IdentifierRecord): boolean =>
-  a.type === b.type && a.value === b.value && a.country === b.country;
-
-/** Append each identifier `held` does not already list, in order. */
-function addIdentifiers(held: IdentifierRecord[], more: readonly IdentifierRecord[]): void {
-  for (const identifier of more) {
-    if (!held.some((kept) => sameIdentifier(kept, identifier))) held.push(identifier);
-  }
-}
 
 /** A hit's name match: the alias that matched, its band, and an approximate match's score. */
 type NameMatch = Pick<CrossReferenceHit, 'matchedName' | 'matchType' | 'score'>;
@@ -206,7 +199,7 @@ export function mergeCrossReferenceHits(results: readonly InputResult[]): CrossR
     for (const hit of identifierHits) {
       const held = producersOf(hit);
       held.matchedOn.push(input);
-      addIdentifiers(held.identifiers, hit.matchedIdentifiers);
+      held.identifiers = mergeIdentifiers(held.identifiers, hit.matchedIdentifiers);
     }
   }
 
@@ -221,16 +214,14 @@ export function mergeCrossReferenceHits(results: readonly InputResult[]): CrossR
   // identifiers differ. The grouped hit keeps what both records matched, so
   // every input that produced the party stays in matchedOn.
   const inputs = results.map(({ input }) => input);
-  return groupOfacCopies(ranked, (kept, other) => {
-    const identifiers = [...(kept.matchedIdentifiers ?? [])];
-    addIdentifiers(identifiers, other.matchedIdentifiers ?? []);
-    return crossReferenceHit(
+  return groupOfacCopies(ranked, (kept, other) =>
+    crossReferenceHit(
       kept,
       strongerName(kept, other),
-      identifiers,
+      mergeIdentifiers(kept.matchedIdentifiers ?? [], other.matchedIdentifiers ?? []),
       inputs.filter((input) => kept.matchedOn.includes(input) || other.matchedOn.includes(input)),
-    );
-  });
+    ),
+  );
 }
 
 /**

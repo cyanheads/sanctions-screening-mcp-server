@@ -772,7 +772,7 @@ describe('ownership segment pagination', () => {
     expect(clamped.structuredContent).toMatchObject({
       screenedNodeCount: 4,
       hasMore: false,
-      notice: 'Requested limit 500 clamped to 100 records.',
+      notice: expect.stringMatching(/^Requested limit 500 clamped to 100 records\./),
     });
     expect(recordsOf(traceOwnershipTool.output.parse(clamped.structuredContent))).toEqual([
       ...recordsOf(result),
