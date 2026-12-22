@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-21
+
+Screening reads dotted legal forms, initials, and labelled identifiers; results name lists that are not current; OFAC and EU document marks, a designation-date filter, and more EU and UN fields.
+
 ## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-13
 
 Add sanctions_list_designations, OFAC ProfileRelationship links, UK designation details, mode alias for matchMode, one-to-one fuzzy and LEI token coverage, opt-in usage reporting, and mcp-ts-core 0.13.27.
