@@ -19,7 +19,7 @@ Entity screening and resolution over eleven sanctions and export-control lists p
 
 **The data path is a local mirror, not a live API.** All eleven watchlists and GLEIF use keyless bulk downloads. The six BIS/State lists share one CSL download per sync; skip CSL Treasury copies, preserve provider id verbatim, and retain missing type as unknown. They are normalized into two local SQLite + FTS5 mirrors via the framework `MirrorService` — a sanctions `designation` mirror with a per-alias `name` index (Double-Metaphone phonetic keys), a per-identifier `designation_identifier` index, and a `designation_relationship` table for OFAC `ProfileRelationship` links, and a GLEIF `lei_entity` mirror with a per-name `lei_name` index (legal, other, and transliterated names, typed) and a `lei_relationship` ownership table. The real corpus loads out-of-band via `bun run mirror:init`; the read path gates on mirror readiness. **Do not commit or modify the populated `data/` mirrors** — they are environment state, not source.
 
-**Match signal is the raw Jaro-Winkler value (0–1) — never a fabricated confidence percentage.** Strict matching (exact-normalized → all-tokens-present via FTS5, a legal form counting in any spelling of the same form) is the default and the ~90% path; fuzzy (Jaro-Winkler + phonetic) is opt-in, or runs on its own over each selected list a strict screen found nothing on (all of them when strict found nothing anywhere; the UK and UN lists either way when the name holds a letter outside the Latin script); a Russian-alphabet name also gets a whole-word read of its romanization on each other list strict matched, its hits `approximate`. Surface only real signal: `matchType` (`exact`/`strong`/`approximate`), the matched name and its type, the raw score for approximate hits, and `queryTokenCoverage` — a literal one-to-one count of the query tokens a candidate explains (each candidate word covering at most one query word; a stoplisted candidate word covers a distinctive query word only when identical), by spelling at the applied floor or by sound at Jaro-Winkler ≥ 0.65 (`phonetic` counts those matched by sound alone, which never admit a candidate or raise the score). Coverage ranks candidates the score ties (one shared exact token pins several at 1.0) and is surfaced so a caller can account for that order; it is a second measurement beside the score, never a term blended into it.
+**Match signal is the raw Jaro-Winkler value (0–1) — never a fabricated confidence percentage.** Strict matching (exact-normalized → all-tokens-present via FTS5, a legal form counting in any spelling of the same form) is the default and the ~90% path; fuzzy (Jaro-Winkler + phonetic) is opt-in, or runs on its own over each selected list a strict screen found nothing on or reached only by reading letters as a legal form (`S.A.` as `SA`) (a full pass over all of them when strict matched no list in any other way; the UK and UN lists either way when the name holds a letter outside the Latin script); a Russian-alphabet name also gets a whole-word read of its romanization on each other list strict matched, its hits `approximate`. Surface only real signal: `matchType` (`exact`/`strong`/`approximate`), the matched name and its type, the raw score for approximate hits, and `queryTokenCoverage` — a literal one-to-one count of the query tokens a candidate explains (each candidate word covering at most one query word; a stoplisted candidate word covers a distinctive query word only when identical), by spelling at the applied floor, as an initial (`V.` takes `Vladimir`, on a person or an untyped record only; initials alone admit nothing and never set the score, but for a name that is only those letters, `M.S.D.`), or by sound at Jaro-Winkler ≥ 0.65 (`phonetic` counts those matched by sound alone, which on their own never admit a candidate or raise the score; beside a matched initial they can). Coverage ranks candidates the score ties (one shared exact token pins several at 1.0) and is surfaced so a caller can account for that order; it is a second measurement beside the score, never a term blended into it.
 
 ---
 
@@ -28,6 +28,7 @@ Entity screening and resolution over eleven sanctions and export-control lists p
 - Source membership derives from `SOURCE_CODES`; keep default screens, cross-references, source listings, and schemas aligned automatically. OFAC grouping remains limited to its two direct feeds. CSL restrictions, notices, end dates, and provenance URLs remain labeled features, never inferred legal status.
 - Ownership traces page nodes, then edges, then boundaries (`limit` records per page, 50 default, 100 maximum; every page but the last holds exactly `limit`, and a cursor carrying a key the server did not write is invalid). Drain a segment before same-side boundary re-rooting; deduplicate branch roots and edges. Topology fingerprints invalidate changed graphs; entity and screening values remain current rather than frozen. Completeness covers loaded accounting-consolidation data only.
 - `sanctionsAsOf` is the last successful local all-list sync, not upstream publication freshness. Each list's `lastHarvestedAt` is its own last successful harvest and `publishedAt` the publisher's date on that document (not when the list changed); both stay absent until this server records a harvest of the list, which means unknown, not stale. Existing mirrors need `mirror:refresh` to load newly supported sources; configured source rows can have zero stored records before that refresh.
+- A result over the lists says which of them are not current (`harvestNotices`, `earlierParserNotices` in `source-harvest.ts`), and a miss never reads as a delisting. A parser change that fills a field on entries it left empty before appends a version to `PARSER_ADDITIONS`; a change to the identifier table, classification, or key rules bumps `IDENTIFIER_STAMP_VERSION`.
 
 - **Logic throws, framework catches.** Tool/resource handlers are pure — throw on failure, no `try/catch`. Plain `Error` is fine; the framework catches, classifies, and formats. Use error factories (`notFound()`, `validationError()`, etc.) when the error code matters.
 - **Use `ctx.log`** for request-scoped logging. No `console` calls.
@@ -68,7 +69,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
   }),
   enrichment: {
     normalizedQuery: z.string().describe('The name as the server folded it for matching.'),
-    matchModeUsed: z.string().describe('fuzzy when a full fuzzy pass searched every selected list; strict otherwise, including a strict screen whose strict-empty lists were completed.'),
+    matchModeUsed: z.string().describe('fuzzy when a full fuzzy pass searched every selected list; strict otherwise, including a strict screen completed by a fuzzy pass over some lists.'),
     totalCount: z.number().describe('Number of potential matches returned.'),
     notice: z.string().optional().describe('Guidance when no candidate matched.'),
   },
@@ -295,7 +296,7 @@ src/
   services/
     screening/
       screening-service.ts              # Owns the local mirrors + matching engine (init/accessor pattern)
-      schema.ts                         # Normalized designation/name/identifier/lei_entity/lei_name/lei_relationship schema + the `designation_relationship`, `source_harvest`, and `lei_entity_status_stamp` aux tables + `idx_identifier_category` + MirrorService defs + each spec's migrations (designation v3, GLEIF v2)
+      schema.ts                         # Normalized designation/name/identifier/lei_entity/lei_name/lei_relationship schema + the `designation_relationship`, `source_harvest`, and `lei_entity_status_stamp` aux tables + `idx_identifier_category` / `idx_identifier_number_key` + MirrorService defs + each spec's migrations (designation v3, GLEIF v2)
       sanctions-ingest.ts               # OFAC/EU/UK/UN streaming ingesters (record-at-a-time XML → normalized designations)
       csl-ingest.ts                     # Shared trade.gov download and per-list spools for six BIS/State lists
       gleif-ingest.ts                   # GLEIF files — publication index, header-first streaming of L1/L2/reporting-exception files, deletion markers
@@ -304,9 +305,16 @@ src/
       text-matching.ts                  # Fold/tokenize, Jaro-Winkler, Double-Metaphone and sound keys, the fuzzy-admission stoplist (FUZZY_STOPLIST), legal-form spellings (LEGAL_FORM_SPELLINGS) for strict matching
       candidate-pool.ts                 # Fuzzy blocking pool — whole blocks, smallest first, under one budget, then pair lookups
       cross-reference.ts                # get_entity / trace_ownership cross-reference — strict name screens + LEI and registration-number lookups, merged per designation
+      designation-parties.ts            # The identity order every designation sort ends on, and OFAC SDN/Consolidated records folded into one row
+      designation-listing.ts            # sanctions_list_designations read — program, identifier-category, and date-window filters, paging
+      program-values.ts                 # How published program text divides and compares, and every program a list carries
+      source-harvest.ts                 # Per-list harvest outcomes and parser versions, and the notices about lists that are not current
       country-codes.ts                  # Published country names → ISO 3166-1 alpha-2 (the registration-number country gate)
       lei-checksum.ts                   # ISO 17442 check digits — invalid_lei_checksum on a mirror miss
       identifier-matching.ts            # Identifier label → category table + per-category exact-match keys (IMO, BIC8, wallet case by shape)
+      labelled-number.ts                # Splits a value holding one label and one number, for the index and the lookup alike
+      identifier-index.ts               # designation_identifier rows, their rules-version stamp, and the rebuild from stored payloads
+      index-build.ts                    # What the name and identifier index builds share — the designation walk and the sync-run stamp
       types.ts                          # Source codes, labels, domain types
       fixtures.ts                       # Synthetic fixture for mirror:seed / tests
       xml.ts                            # Attribute-preserving XML parser (fast-xml-parser wrapper)
@@ -318,7 +326,8 @@ src/
   mcp-server/
     tools/definitions/
       *.tool.ts                         # Eight tools (screen-name, screen-identifier, get-designation, list-designations, resolve-entity, get-entity, trace-ownership, list-sources)
-      _shared.ts                        # SCREENING_CAVEAT (load-bearing decision-support caveat)
+      _shared.ts                        # SCREENING_CAVEAT (load-bearing decision-support caveat), shared schemas, text, and render helpers
+      _listing-notices.ts               # sanctions_list_designations notices — empty result, unpublished program, undated entries
     resources/definitions/
       *.resource.ts                     # Three URI mirrors (designation, entity, sources)
     prompts/definitions/
