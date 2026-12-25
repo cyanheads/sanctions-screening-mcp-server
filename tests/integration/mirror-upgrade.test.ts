@@ -1106,6 +1106,28 @@ describe('a 0.8.0 mirror opened by the current service', () => {
       await look();
       expect(readState).toHaveBeenCalledTimes(1);
     });
+
+    it('checks again on the next lookup when another process commits during a check', async () => {
+      const service = getScreeningService();
+      const { store } = service.designations;
+      const look = () =>
+        service.screenIdentifier({ value: '9900112', type: 'any', sources: ['ofac_sdn'] });
+      const commit = (program: string) =>
+        other
+          .prepare("UPDATE designation SET program = ? WHERE id = 'ofac_sdn:MARKED-1'")
+          .run(program);
+      const read = store.readState.bind(store);
+      commit('X');
+      const readState = vi.spyOn(store, 'readState').mockImplementationOnce(() => {
+        commit('Y');
+        return read();
+      });
+      await look();
+      expect(readState).toHaveBeenCalledTimes(1);
+      await look();
+      await look();
+      expect(readState).toHaveBeenCalledTimes(2);
+    });
   });
 });
 
