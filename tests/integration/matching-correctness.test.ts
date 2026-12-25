@@ -681,6 +681,108 @@ describe('legal-form spellings on both tool surfaces (issue #90)', () => {
   );
 });
 
+describe('letters and legal forms beside a name on both tool surfaces (issues #125, #126)', () => {
+  let harness: SeededService;
+  beforeEach(async () => {
+    harness = await seededGlobalService();
+    const record = (
+      id: string,
+      entityType: NormalizedDesignation['entityType'],
+      primaryName: string,
+    ): NormalizedDesignation => {
+      const [source, sourceEntryId] = id.split(':') as [SourceCode, string];
+      return {
+        id,
+        source,
+        sourceEntryId,
+        entityType,
+        primaryName,
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      };
+    };
+    await harness.service.ingestDesignations([
+      record('ofac_sdn:15047', 'vessel', 'DEVON'),
+      record('uk:RUS2199', 'vessel', 'Vladimir Tikhonov'),
+      record('ofac_sdn:41051', 'person', 'Mazur Vladimir Vladimirovich'),
+      record('uk:SYN-GRP', 'organization', 'Kalinka Group'),
+    ]);
+    await harness.service.ingestLeiEntities([
+      {
+        lei: 'KVANT000000000000042',
+        legalName: 'Kvant',
+        otherNames: [],
+        jurisdiction: 'CH',
+        status: 'ISSUED',
+      },
+    ]);
+  });
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>): string =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  it('returns a vessel listed without its prefix, with the coverage as counted', async () => {
+    const result = await runToolContract(screenNameTool, { name: 'M/V DEVON' });
+    expect(result.structuredContent).toMatchObject({
+      hits: [
+        {
+          sourceEntryId: '15047',
+          matchType: 'approximate',
+          score: 1,
+          queryTokenCoverage: { covered: 1, total: 3 },
+        },
+      ],
+      totalCount: 1,
+    });
+    // The count that ranks a hit is never surfaced.
+    expect(JSON.stringify(result.structuredContent)).not.toMatch(/rankWords|wordsSpelled/);
+    const text = textOf(result);
+    expect(text).toContain('### DEVON — approximate');
+    expect(text).toContain('covers 1/3 query tokens');
+    expect(text).toContain(SCREENING_CAVEAT);
+  });
+
+  it('lists the vessel above the person its prefix fits, page by page, and nothing past the end', async () => {
+    const page = async (offset: number) =>
+      runToolContract(screenNameTool, { name: 'M/V Vladimir Tikhonov', limit: 1, offset });
+    const names = [];
+    for (const offset of [0, 1, 2]) {
+      const result = await page(offset);
+      const { hits } = result.structuredContent as { hits: { matchedName: string }[] };
+      names.push(hits.map((hit) => hit.matchedName));
+      for (const { matchedName } of hits) expect(textOf(result)).toContain(`### ${matchedName} — `);
+    }
+    expect(names).toEqual([['Vladimir Tikhonov'], ['Mazur Vladimir Vladimirovich'], []]);
+  });
+
+  it('returns nothing for letters that may be a name beside a common word', async () => {
+    const result = await runToolContract(screenNameTool, { name: 'M.S.D. Group' });
+    expect(result.structuredContent).toMatchObject({ hits: [], totalCount: 0 });
+    expect(textOf(result)).not.toContain('Kalinka');
+  });
+
+  it('resolves an entity registered without the form', async () => {
+    const result = await runToolContract(resolveEntityTool, { name: 'A.O. Kvant' });
+    expect(result.structuredContent).toMatchObject({
+      matches: [
+        {
+          lei: 'KVANT000000000000042',
+          matchType: 'approximate',
+          queryTokenCoverage: { covered: 1, total: 3 },
+        },
+      ],
+    });
+    expect(textOf(result)).toContain('covers 1/3 query tokens');
+  });
+});
+
 describe('sound-alike surnames on both tool surfaces (issue #92)', () => {
   let harness: SeededService;
   afterEach(async () => {

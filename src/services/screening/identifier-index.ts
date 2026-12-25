@@ -10,7 +10,12 @@
 
 import type { SqliteHandle, SqliteStatement, SyncState } from '@cyanheads/mcp-ts-core/mirror';
 import { type IdentifierProbe, publishedKeys } from '@/services/screening/identifier-matching.js';
-import { builtFor, syncStamp, walkDesignations } from '@/services/screening/index-build.js';
+import {
+  builtFor,
+  indexStamp,
+  syncStamp,
+  walkDesignations,
+} from '@/services/screening/index-build.js';
 import {
   dropIdentifierIndex,
   ensureDesignationAuxSchema,
@@ -22,20 +27,9 @@ import type { IdentifierRecord } from '@/services/screening/types.js';
 /**
  * Stamp prefix naming the table shape and the classification and key rules a
  * build used. Every index an earlier release wrote carries another prefix, or
- * none, and is rebuilt on first open.
+ * none, and is rebuilt before a lookup reads it.
  */
 const IDENTIFIER_STAMP_VERSION = 'v2:';
-
-/** The stamp the identifier index was last built under, or undefined when it never was. */
-function identifierStamp(handle: SqliteHandle): string | undefined {
-  const exists = handle
-    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`)
-    .get(IDENTIFIER_STAMP_TABLE);
-  if (!exists) return;
-  return handle
-    .prepare<{ stamp: string }>(`SELECT stamp FROM ${IDENTIFIER_STAMP_TABLE} WHERE id = 1`)
-    .get()?.stamp;
-}
 
 /** Record `stamp` ({@link syncStamp}) as the run the index now holds, under the current rules. */
 export function writeIdentifierStamp(handle: SqliteHandle, stamp: string): void {
@@ -56,7 +50,7 @@ export function writeIdentifierStamp(handle: SqliteHandle, stamp: string): void 
  * the table an earlier release left.
  */
 export function identifierIndexStale(handle: SqliteHandle, state: SyncState): boolean {
-  const built = identifierStamp(handle);
+  const built = indexStamp(handle, IDENTIFIER_STAMP_TABLE);
   if (!built?.startsWith(IDENTIFIER_STAMP_VERSION)) return true;
   if (state.status !== 'in_progress' && !builtFor(built, IDENTIFIER_STAMP_VERSION, state)) {
     return true;

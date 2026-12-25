@@ -7,9 +7,11 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { entityResource } from '@/mcp-server/resources/definitions/entity.resource.js';
+import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
 import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
 import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity.tool.js';
+import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
 import type { NormalizedDesignation } from '@/services/screening/types.js';
@@ -374,5 +376,111 @@ describe('matchMode and mode input alias (issue #104)', () => {
       vi.unstubAllEnvs();
       vi.resetModules();
     }
+  });
+});
+
+describe('other names for an input with one meaning (issue #127)', () => {
+  const VOLKOV = 'Ivan Testovich Volkov';
+  const entry = { source: 'ofac_sdn', entryId: 'FX-1001' };
+  /** Each alias, the input it stands for, a call sending that input, and the values both must read alike. */
+  const ALIASES = [
+    [resolveEntityTool, 'query', 'name', { name: 'Fictional Trading Company LLC' }],
+    [screenNameTool, 'query', 'name', { name: VOLKOV }],
+    [screenNameTool, 'source', 'sources', { name: VOLKOV, sources: ['ofac_sdn'] }],
+    [screenIdentifierTool, 'identifier', 'value', { value: 'X1234567' }],
+    [screenIdentifierTool, 'query', 'value', { value: 'X1234567' }],
+    [screenIdentifierTool, 'source', 'sources', { value: 'X1234567', sources: ['ofac_sdn'] }],
+    [listDesignationsTool, 'source', 'sources', { sources: ['un'] }],
+    [getDesignationTool, 'list', 'source', entry],
+    [getDesignationTool, 'source_list', 'source', entry],
+    [getDesignationTool, 'sourceList', 'source', entry],
+    [getDesignationTool, 'sourceEntryId', 'entryId', entry],
+    [getDesignationTool, 'source_entry_id', 'entryId', entry],
+    [traceOwnershipTool, 'maxDepth', 'depth', { lei: ROOT, depth: 1 }],
+    [traceOwnershipTool, 'max_depth', 'depth', { lei: ROOT, depth: 1 }],
+  ] as const;
+  const cases = ALIASES.map(
+    ([tool, alias, target, args]) =>
+      [
+        `${tool.name} ${alias}`,
+        { tool, alias, target, args: args as Record<string, unknown> },
+      ] as const,
+  );
+  type AnyTool = Parameters<typeof runToolContract>[0];
+  const call = (tool: unknown, args: Record<string, unknown>) =>
+    runToolContract(tool as AnyTool, args as never);
+
+  it.each(cases)('reads %s as its input, on both surfaces', async (_label, c) => {
+    const { [c.target]: value, ...rest } = c.args;
+    const canonical = await call(c.tool, c.args);
+    expect(canonical.isError).toBeFalsy();
+    const aliased = await call(c.tool, { ...rest, [c.alias]: value });
+    expect(aliased.isError).toBeFalsy();
+    expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+    expect(aliased.content).toEqual(canonical.content);
+  });
+
+  it.each(cases)('refuses %s beside its input, and does not advertise it', async (_label, c) => {
+    const both = await call(c.tool, { ...c.args, [c.alias]: c.args[c.target] });
+    expect(both.isError).toBe(true);
+    expect(both.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'invalid_arguments',
+          recovery: { hint: `${c.alias} is an alias of ${c.target}; send one of them, not both.` },
+        },
+      },
+    });
+    const { properties } = z.toJSONSchema(c.tool.input) as { properties: Record<string, unknown> };
+    expect(properties).toHaveProperty(c.target);
+    expect(properties).not.toHaveProperty(c.alias);
+  });
+
+  it('reads every alias of one call together, and a lone source as a list of one', async () => {
+    const canonical = await call(getDesignationTool, entry);
+    const aliased = await call(getDesignationTool, { list: 'ofac_sdn', sourceEntryId: 'FX-1001' });
+    expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+
+    const narrowed = await call(screenNameTool, {
+      query: VOLKOV,
+      source: 'ofac_sdn',
+      mode: 'fuzzy',
+    });
+    const spelled = await call(screenNameTool, {
+      name: VOLKOV,
+      sources: ['ofac_sdn'],
+      matchMode: 'fuzzy',
+    });
+    expect(narrowed.isError).toBeFalsy();
+    expect(narrowed.structuredContent).toEqual(spelled.structuredContent);
+  });
+
+  it.each([
+    [getDesignationTool, { list: 'OFAC', entryId: 'FX-1001' }, 'Validated list as source.'],
+    [screenNameTool, { name: VOLKOV, source: 'eu,uk' }, 'Validated source as sources.'],
+    [traceOwnershipTool, { lei: ROOT, maxDepth: 9 }, 'Validated maxDepth as depth.'],
+  ])('converts no value: %#', async (tool, args, hint) => {
+    const result = await call(tool, args);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'invalid_arguments',
+          recovery: { hint: expect.stringContaining(hint) },
+        },
+      },
+    });
+  });
+
+  it.each([
+    [resolveEntityTool, { name: 'Fictional Trading Company LLC', country: 'US' }, 'country'],
+    [traceOwnershipTool, { name: 'Testland Holdings PLC' }, 'name'],
+    [screenNameTool, { name: VOLKOV, country: 'RU' }, 'country'],
+  ])('still rejects a name that could mean something else: %#', async (tool, args, key) => {
+    const result = await call(tool, args);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { message: expect.stringContaining(`Unrecognized key: "${key}"`) },
+    });
   });
 });

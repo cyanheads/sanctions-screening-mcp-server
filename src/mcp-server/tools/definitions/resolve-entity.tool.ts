@@ -23,9 +23,9 @@ const PAGE_LIMIT = 50;
 export const resolveEntityTool = tool('sanctions_resolve_entity', {
   title: 'sanctions-screening-mcp-server: resolve entity',
   description:
-    "Resolve a company or organization name (with an optional jurisdiction: a country code, which includes its subdivisions, or an ISO 3166-2 subdivision code) to candidate GLEIF Legal Entity Identifiers (LEIs), ranked. This turns a free-text counterparty name into a stable global identifier that sanctions_get_entity and sanctions_trace_ownership key off. Every name GLEIF publishes takes part: the legal name, previous legal names, trading names, alternative-language legal names, and ASCII transliterations of a legal name in another script — each candidate reports the name it matched on and that name's type, one candidate per LEI. Strict mode (default) matches exact-normalized then all-tokens-present; fuzzy mode (or auto when strict is empty) adds Jaro-Winkler scoring labeled approximate with a raw 0–1 score plus the count of query tokens the matched name covers, which orders candidates that tie on score. Results are paged: totalAvailable and hasMore report candidates beyond the returned page, and nextOffset retrieves them. Returns potential matches to confirm against the GLEIF record — name resolution is a candidate ranking, not an authoritative identification.",
+    "Resolve a company or organization name (with an optional jurisdiction: a country code, which includes its subdivisions, or an ISO 3166-2 subdivision code) to candidate GLEIF Legal Entity Identifiers (LEIs), ranked. This turns a free-text counterparty name into a stable global identifier that sanctions_get_entity and sanctions_trace_ownership key off. Every name GLEIF publishes takes part: the legal name, previous legal names, trading names, alternative-language legal names, and ASCII transliterations of a legal name in another script — each candidate reports the name it matched on and that name's type, one candidate per LEI. Strict mode (default) matches exact-normalized then all-tokens-present; fuzzy mode (or auto when strict is empty) adds Jaro-Winkler scoring labeled approximate with a raw 0–1 score plus the count of query tokens the matched name covers, which orders candidates that tie on score (beside separate letters or a legal form such as A.O. or Public Joint Stock Company, the name's own words the candidate covers count first). Results are paged: totalAvailable and hasMore report candidates beyond the returned page, and nextOffset retrieves them. Returns potential matches to confirm against the GLEIF record — name resolution is a candidate ranking, not an authoritative identification.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-  inputAliases: { mode: 'matchMode' },
+  inputAliases: { mode: 'matchMode', query: 'name' },
   input: z.object({
     name: z
       .string()
@@ -120,7 +120,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
               })
               .optional()
               .describe(
-                'How much of the query the matched name explains, as a literal token count — a second real measurement, never folded into score. It is the tie-break applied after score, because one shared exact token pins several candidates at the same score. Absent for exact/strong matches.',
+                'How much of the query the matched name explains, as a literal token count — a second real measurement, never folded into score. It breaks ties in score, because one shared exact token pins several candidates at the same score. When the query holds a separate letter (A.O.) or a legal-form word such as public or cv, the candidate covering more of its other words ranks first, even at a lower count here. Absent for exact/strong matches.',
               ),
             jurisdiction: z
               .string()
@@ -131,7 +131,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
           .describe('One LEI candidate — confirm against the GLEIF record before relying on it.'),
       )
       .describe(
-        'LEI candidates, ranked by match type, then score, then how much of the query each matched name explains.',
+        'LEI candidates, ranked by match type, then score, then how much of the query each matched name explains (see queryTokenCoverage).',
       ),
   }),
   enrichment: {

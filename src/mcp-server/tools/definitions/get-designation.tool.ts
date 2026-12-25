@@ -39,6 +39,14 @@ export const getDesignationTool = tool('sanctions_get_designation', {
   description:
     "Fetch the full record for one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — the drill-in after sanctions_screen_name or sanctions_screen_identifier surfaces a candidate, or the lookup for a reference a notice cites (UN QDe.004, EU EU.27.28, UK OFSI Group ID, or UN TAe.010 on the UK list). Returns all published aliases, identifiers (passport, national ID, tax and registration numbers, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone and fax numbers, email addresses, websites; validity carries the mark OFAC or the EU puts on one it knows to be fraudulent, false, expired, lost, or revoked), addresses, dates and places of birth at the precision the source published, nationalities, descriptive features (a vessel's flag, type, and tonnage; an aircraft's model and operator; a title or gender on OFAC; a person's functions or roles on eu and un; sanctions notes; the UK measures imposed and designation source), sanctioning program, legal basis, designation date, the UN reference number a UK or EU designation implements, last-updated date (on uk and un), remarks, statement of reasons, parent companies, and subsidiaries (on uk), and paged bidirectional OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). Values are as the source published them, but the server does not read every published field (document issue and expiry dates, for example), so a missing field does not show that the source omitted it. This is a screening aid — the designation record supports a compliance review, it is not itself a determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  // Result rows name the entry `sourceEntryId`; each two-word alias needs both case styles.
+  inputAliases: {
+    list: 'source',
+    source_list: 'source',
+    sourceList: 'source',
+    sourceEntryId: 'entryId',
+    source_entry_id: 'entryId',
+  },
   input: z.object({
     source: z.enum(SOURCE_CODES).describe('Which source list the entry belongs to.'),
     entryId: z

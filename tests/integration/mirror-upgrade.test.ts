@@ -992,6 +992,121 @@ describe('a 0.8.0 mirror opened by the current service', () => {
     expect(markedRows(handle)).toEqual(MARKED_ROWS);
     expect(stamp(handle)).toBe('v2:|2026-09-24T04:00:00.000Z');
   });
+
+  describe('while the current service is serving it (#124)', () => {
+    let other: SqliteHandle;
+    let closeOther: () => Promise<void>;
+
+    /** The marked vessel's first matched identifier on both surfaces of the lookup tool. */
+    const markedHit = async () => {
+      const result = await runToolContract(screenIdentifierTool, { value: 'IMO 9900112' } as never);
+      expect(result.isError).toBeFalsy();
+      const { hits } = result.structuredContent as {
+        hits: { matchedIdentifiers: { validity?: string }[]; sourceEntryId: string }[];
+      };
+      return {
+        entries: hits.map((hit) => hit.sourceEntryId),
+        validity: hits[0]?.matchedIdentifiers[0]?.validity,
+        rendered: result.content.some((c) => 'text' in c && c.text.includes('Fraudulent')),
+      };
+    };
+    const MARKED_HIT = { entries: ['MARKED-1'], validity: 'Fraudulent', rendered: true };
+
+    const volkov = async () => {
+      const result = await runToolContract(screenNameTool, { name: 'Ivan Testovich Volkov' });
+      return (result.structuredContent as { hits: { sourceEntryId: string }[] }).hits.map(
+        (hit) => hit.sourceEntryId,
+      );
+    };
+
+    const setRun = (status: 'complete' | 'in_progress', startedAt: string) =>
+      other
+        .prepare('UPDATE mirror_sync_state SET status = ?, started_at = ? WHERE id = 1')
+        .run(status, startedAt);
+
+    beforeEach(async () => {
+      const store = sqliteMirrorStore({
+        path: process.env.SANCTIONS_MIRROR_PATH ?? path,
+        ...designationStoreSpec,
+      });
+      other = await store.raw();
+      closeOther = () => store.close();
+      expect(await markedHit()).toEqual(MARKED_HIT);
+    });
+    afterEach(() => closeOther());
+
+    it('rebuilds the identifier index each time 0.8.0 rewrites it, before the lookup answers', async () => {
+      for (let round = 0; round < 3; round++) {
+        openAsV080(other);
+        expect(stamp(other)).toBe('v1:|2026-09-24T04:00:00.000Z');
+        expect(await markedHit()).toEqual(MARKED_HIT);
+        expect(markedRows(other)).toEqual(MARKED_ROWS);
+        expect(stamp(other)).toBe('v2:|2026-09-24T04:00:00.000Z');
+      }
+    });
+
+    it('answers every lookup waiting on the same rebuild in full', async () => {
+      openAsV080(other);
+      expect(await Promise.all([markedHit(), markedHit(), markedHit(), markedHit()])).toEqual([
+        MARKED_HIT,
+        MARKED_HIT,
+        MARKED_HIT,
+        MARKED_HIT,
+      ]);
+    });
+
+    it('rebuilds a name index alone that another process left under other rules', async () => {
+      const before = await volkov();
+      expect(before.length).toBeGreaterThan(0);
+      other.exec("DELETE FROM name; UPDATE name_index_stamp SET stamp = 'v1:other rules'");
+      expect(await volkov()).toEqual(before);
+    });
+
+    it('follows a run another process finished without building the indexes for it', async () => {
+      other.exec(
+        "UPDATE designation SET payload = json_set(payload, '$.identifiers[0].value', 'IMO 9900124') WHERE id = 'ofac_sdn:MARKED-1'",
+      );
+      setRun('complete', '2026-09-25T04:00:00.000Z');
+      expect(await screenIdentifier('9900124')).toEqual(['ofac_sdn:MARKED-1']);
+      expect(await screenIdentifier('9900112')).toEqual([]);
+      expect(stamp(other)).toBe('v2:2026-09-25T04:00:00.000Z');
+    });
+
+    it('serves an index under the current rules through a run, neither rebuilding it nor waiting for the writer', async () => {
+      setRun('in_progress', '2026-09-25T04:00:00.000Z');
+      // A row a rebuild would restore, so finding it gone shows that none ran.
+      other.exec("DELETE FROM designation_identifier WHERE key = '990011200'");
+      other.exec('BEGIN IMMEDIATE');
+      try {
+        expect(await markedHit()).toEqual(MARKED_HIT);
+        expect(await screenIdentifier('990011200')).toEqual([]);
+      } finally {
+        other.exec('ROLLBACK');
+      }
+      expect(stamp(other)).toBe('v2:|2026-09-24T04:00:00.000Z');
+    });
+
+    it('rebuilds an index an earlier release rewrote during a run', async () => {
+      setRun('in_progress', '2026-09-25T04:00:00.000Z');
+      openAsV080(other);
+      expect(await markedHit()).toEqual(MARKED_HIT);
+    });
+
+    it('checks nothing again until another process commits', async () => {
+      const service = getScreeningService();
+      const look = () =>
+        service.screenIdentifier({ value: '9900112', type: 'any', sources: ['ofac_sdn'] });
+      const readState = vi.spyOn(service.designations.store, 'readState');
+      await look();
+      await service.ingestDesignations([MARKED_VESSEL]); // this connection's own write
+      await look();
+      expect(readState).not.toHaveBeenCalled();
+      other.exec("UPDATE designation SET program = 'X' WHERE id = 'ofac_sdn:MARKED-1'");
+      await look();
+      await look();
+      expect(readState).toHaveBeenCalledTimes(1);
+    });
+  });
 });
 
 /** The GLEIF entity store as 0.3.0 and 0.4.0 declared it. */

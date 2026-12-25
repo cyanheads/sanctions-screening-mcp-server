@@ -314,10 +314,14 @@ export function tokenCoverage(
 
 /** A query token prepared once for scoring against every candidate of a fuzzy pass. */
 export interface ScoringToken {
+  /** Whether an ampersand was typed right before it ({@link nativeQuery}). */
+  readonly afterAmpersand: boolean;
   /** The token as {@link jaroWinkler} indexes it, split once. */
   readonly codePoints: CodePoints;
   /** Whether it is one of {@link splitOnStoplist}'s distinctive tokens. */
   readonly distinctive: boolean;
+  /** Whether it stands inside a legal form {@link LEGAL_FORM_SPELLINGS} holds: `public` in `Public Joint Stock Company`, `cv` in `SA de CV`. */
+  readonly formWord: boolean;
   /** Whether it is read as an initial, which admits nothing alone ({@link scoreTokenPairs}). */
   readonly initial: boolean;
   /** Whether it is an initial that covers a name word starting with it ({@link opensWithInitial}). */
@@ -338,6 +342,10 @@ const INITIAL = /^[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]$/u;
  * read on the word, so the `yu` that romanizes `Ю` is one and a typed `Yu` is
  * not. A query with no such word (`V.V. LLC`) has nothing else to match on, so
  * its letters are words like any other.
+ *
+ * Neither those letters nor the words of a query made only of stoplisted ones
+ * are ever words of a legal form. Setting the form apart would leave a letter or
+ * an article to match on alone: `m` in `M.S.A. Ltd`, `the` in `The Limited Company`.
  */
 export function scoringQuery(
   queryTokens: readonly string[],
@@ -345,17 +353,53 @@ export function scoringQuery(
 ): ScoringToken[] {
   // splitOnStoplist's rule: a query made only of stoplisted tokens counts every one as distinctive.
   const allDistinctive = queryTokens.every(isStoplistToken);
+  const inForm = new Set(
+    scanLegalForms(words).flatMap(({ at, spelling }) =>
+      (spelling?.tokens ?? []).map((_, k) => at + k),
+    ),
+  );
   const tokens = queryTokens.map((text, i) => {
     const word = words[i] ?? text;
     const distinctive = allDistinctive || !isStoplistToken(text);
     return { text, codePoints: codePoints(text), distinctive, word, letter: INITIAL.test(word) };
   });
   const besideWord = tokens.some((token) => token.distinctive && !token.letter);
-  return tokens.map(({ letter, ...token }) => {
+  return tokens.map(({ letter, ...token }, i) => {
     const initial = besideWord && token.distinctive && letter;
-    return { ...token, initial, opensWords: initial };
+    return {
+      ...token,
+      afterAmpersand: false,
+      formWord: inForm.has(i) && !allDistinctive && (initial || !letter),
+      initial,
+      opensWords: initial,
+    };
   });
 }
+
+/** An ampersand of any width; the fold drops each like other punctuation. */
+const AMPERSAND = /[&＆﹠]/u;
+
+/**
+ * The query's own tokens, prepared as {@link scoringQuery} prepares them, each
+ * one an ampersand stands before marked: no legal form is written with one, so
+ * the letters of `S & A Trading` are the name's, not the form `S.A.`.
+ */
+export function nativeQuery(raw: string): ScoringToken[] {
+  const afterAmpersand = new Set<number>();
+  let at = 0;
+  for (const part of raw.split(AMPERSAND)) {
+    if (at > 0) afterAmpersand.add(at);
+    at += tokenize(fold(part)).length;
+  }
+  return scoringQuery(tokenize(fold(raw))).map((token, i) => ({
+    ...token,
+    afterAmpersand: afterAmpersand.has(i),
+  }));
+}
+
+/** Whether a query token is a word of the name itself: off {@link FUZZY_STOPLIST}, no initial, and no word of a legal form. */
+const isOwnWord = (token: ScoringToken): boolean =>
+  token.distinctive && !token.initial && !token.formWord;
 
 /**
  * A query as it is held to the name of a company, a vessel, or an aircraft: an
@@ -390,6 +434,35 @@ export function queryWords(query: readonly ScoringToken[]): ScoringToken[] {
 function firstTokenPerWord(query: readonly ScoringToken[]): ScoringToken[] {
   const seen = new Set<string>();
   return query.filter((q) => !seen.has(q.word) && Boolean(seen.add(q.word)));
+}
+
+/** Whether a query token is a letter standing apart: an initial, or a letter of a form in a script that writes no initials (`ش.م.م`). */
+const isLoneLetter = (token: ScoringToken): boolean =>
+  token.initial || (token.formWord && token.codePoints.length === 1);
+
+/** A run of adjacent lone letters: the positions it holds, from `at` up to `end`, and its letters, `a` and `o` for `A.O.`. */
+interface LetterRun {
+  /** Whether an ampersand stands inside it: `S & A`. */
+  ampersand: boolean;
+  at: number;
+  end: number;
+  letters: string[];
+}
+
+function letterRuns(query: readonly ScoringToken[]): LetterRun[] {
+  const runs: LetterRun[] = [];
+  for (const [at, token] of query.entries()) {
+    if (!isLoneLetter(token)) continue;
+    const last = runs.at(-1);
+    if (last?.end === at) {
+      last.letters.push(token.word);
+      last.end++;
+      last.ampersand ||= token.afterAmpersand;
+    } else {
+      runs.push({ ampersand: false, at, end: at + 1, letters: [token.word] });
+    }
+  }
+  return runs;
 }
 
 /**
@@ -454,10 +527,53 @@ export interface TokenPairScores {
   best: number;
   /** Maximum query tokens covered one-to-one by spelling or by sound. */
   covered: number;
-  /** Maximum distinctive query tokens covered one-to-one by spelling alone, the count admission reads: 0 when initials are all the candidate covers and it holds other words. */
+  /** Whether the query's own words cover, by spelling, every candidate token off {@link FUZZY_STOPLIST}: the candidate holds no other word. */
+  coversName: boolean;
+  /** Maximum distinctive query tokens covered one-to-one by spelling alone, the first count admission reads: 0 when initials are all the candidate covers and it holds other words. */
   distinctiveCovered: number;
   /** Minimum tokens in `covered` matched by sound alone; every one is distinctive. 0 without a {@link SoundKey}. */
   phonetic: number;
+  /**
+   * What ranks ahead of `covered` between equal scores. In a query holding an
+   * initial or a distinctive word of a legal form, the most of its own words
+   * covered one-to-one by spelling or by sound, a name that is only letters
+   * counting as one. In any other query, `covered` itself.
+   */
+  rankWords: number;
+  /** Maximum words of the query's own name ({@link isOwnWord}) covered one-to-one by spelling, the count admission reads beside letters or a legal form. */
+  wordsSpelled: number;
+}
+
+/**
+ * A one-to-one matching of query words to name words along `pairs`, the name
+ * words each query word may take, grown one query word at a time by Kuhn's
+ * augmenting paths. `seat(i)` gives query word `i` a name word, moving the words
+ * in its way, and says whether it could. It never unseats a word, so the words
+ * seated so far are always a largest set of those tried.
+ */
+function oneToOneMatching(pairs: readonly (readonly number[])[], nameWordCount: number) {
+  /** The query word holding each name word, or -1, and its inverse. */
+  const holder = new Array<number>(nameWordCount).fill(-1);
+  const heldBy = new Array<number>(pairs.length).fill(-1);
+  const visited = new Array<boolean>(nameWordCount);
+  const augment = (i: number): boolean => {
+    for (const j of pairs[i] ?? []) {
+      if (visited[j]) continue;
+      visited[j] = true;
+      const current = holder[j] ?? -1;
+      if (current === -1 || augment(current)) {
+        holder[j] = i;
+        heldBy[i] = j;
+        return true;
+      }
+    }
+    return false;
+  };
+  const seat = (i: number): boolean => {
+    visited.fill(false);
+    return augment(i);
+  };
+  return { heldBy, holder, seat };
 }
 
 /**
@@ -472,7 +588,9 @@ export interface TokenPairScores {
  * {@link FUZZY_STOPLIST} (no one-letter carve-out — that stays in
  * {@link oneToOneCoverage} for strict completion only). Distinctive query tokens
  * are seated by spelling first for exact maximum `distinctiveCovered`, then
- * stoplisted query tokens by spelling for exact maximum spelled coverage.
+ * stoplisted query tokens by spelling for exact maximum spelled coverage. Among
+ * the distinctive ones the words of the query's own name go first, for exact
+ * maximum `wordsSpelled`.
  *
  * An initial also takes a candidate token that starts with it
  * ({@link opensWithInitial}), and says little alone: `V.` is in every `S.A. DE
@@ -482,6 +600,12 @@ export interface TokenPairScores {
  * Gaddafi` admits `M. Qadhafi` on its `m`), and a name of two letters or more
  * and no longer word, every one of them in the query (`M.S.D. Group` admits
  * `M.S.D.`), which has nothing else to be matched on.
+ *
+ * A letter is as weak a reason to rank a name first. `M/V Vladimir Tikhonov`
+ * covers three tokens of `Mazur Vladimir Vladimirovich` and two of the vessel
+ * that holds both of its words, and `public` or `cv` says as little of a
+ * company. So beside either, `rankWords` counts the query's own words alone, and
+ * letters only order names that hold as many of them.
  *
  * With a `soundKey`, a distinctive query token and a candidate token sharing a
  * key at Jaro-Winkler {@link SOUND_MIN_SIMILARITY} or above (and below
@@ -498,7 +622,15 @@ export function scoreTokenPairs(
   soundKey?: SoundKey,
 ): TokenPairScores {
   if (query.length === 0 || candidateTokens.length === 0) {
-    return { best: 0, covered: 0, distinctiveCovered: 0, phonetic: 0 };
+    return {
+      best: 0,
+      covered: 0,
+      coversName: false,
+      distinctiveCovered: 0,
+      phonetic: 0,
+      rankWords: 0,
+      wordsSpelled: 0,
+    };
   }
   const candidate = candidateTokens.map((text) => ({
     text,
@@ -538,41 +670,18 @@ export function scoreTokenPairs(
     soundAdj.push(sounds);
   }
 
-  // The query token holding each candidate token (or -1), and its inverse.
-  const holder = new Array<number>(m).fill(-1);
-  const matchOfQ = new Array<number>(n).fill(-1);
-  const visited = new Array<boolean>(m);
-  /** Seats query token `i` on a spelling edge, moving holders along an augmenting path. */
-  const seat = (i: number): boolean => {
-    for (const j of spellAdj[i] ?? []) {
-      if (visited[j]) continue;
-      visited[j] = true;
-      const current = holder[j] ?? -1;
-      if (current === -1 || seat(current)) {
-        holder[j] = i;
-        matchOfQ[i] = j;
-        return true;
-      }
-    }
-    return false;
-  };
-
+  const { heldBy: matchOfQ, holder, seat } = oneToOneMatching(spellAdj, m);
   /** Seats every query token `wanted` keeps that a spelling edge has room for, and counts them. */
-  const seatAll = (wanted: (q: ScoringToken) => boolean): number => {
-    let seated = 0;
-    for (const [i, q] of query.entries()) {
-      if (!wanted(q)) continue;
-      visited.fill(false);
-      if (seat(i)) seated++;
-    }
-    return seated;
-  };
+  const seatAll = (wanted: (q: ScoringToken) => boolean): number =>
+    query.filter((q, i) => wanted(q) && seat(i)).length;
 
   // An augmenting path never unseats a token, so each group keeps its own maximum:
-  // longer words, then initials, then stoplisted tokens.
-  const wordsSpelled = seatAll((q) => q.distinctive && !q.initial);
+  // the query's own words, then those of a legal form, then initials, then stoplisted tokens.
+  const wordsSpelled = seatAll(isOwnWord);
+  const longerWordsSpelled =
+    wordsSpelled + seatAll((q) => q.distinctive && !q.initial && q.formWord);
   const initialsCovered = seatAll((q) => q.initial);
-  let covered = wordsSpelled + initialsCovered + seatAll((q) => !q.distinctive);
+  let covered = longerWordsSpelled + initialsCovered + seatAll((q) => !q.distinctive);
 
   let phonetic = 0;
   if (hasSoundEdge && covered < n && covered < m) {
@@ -651,7 +760,7 @@ export function scoreTokenPairs(
   }
 
   // Only a longer word is covered by sound, so `phonetic` counts longer words.
-  const bySoundAlone = wordsSpelled === 0 && phonetic > 0;
+  const bySoundAlone = longerWordsSpelled === 0 && phonetic > 0;
   // A letter is opened by the same letter alone, so covering as many as the name has takes them all.
   const nameWords = candidate.filter((c) => !c.stoplisted);
   const allItsLetters =
@@ -659,11 +768,29 @@ export function scoreTokenPairs(
     initialsCovered === nameWords.length &&
     nameWords.every((c) => INITIAL.test(c.text));
   const readsInitials = bySoundAlone || allItsLetters;
+
+  /**
+   * The most of the query's own words the name holds, in a matching of their own:
+   * the one above can seat an initial where a word it matches by sound would go.
+   */
+  const ownWordsCovered = (): number => {
+    if (!hasSoundEdge) return wordsSpelled;
+    const own = oneToOneMatching(
+      spellAdj.map((spells, i) => [...spells, ...(soundAdj[i] ?? [])]),
+      m,
+    );
+    return query.filter((q, i) => isOwnWord(q) && own.seat(i)).length;
+  };
+  const ranksOwnWords = query.some((q) => q.initial || (q.formWord && q.distinctive));
   return {
     best: readsInitials ? Math.max(bestOfWords, bestOfInitials) : bestOfWords,
     covered,
-    distinctiveCovered: wordsSpelled > 0 || readsInitials ? wordsSpelled + initialsCovered : 0,
+    coversName: wordsSpelled > 0 && wordsSpelled === nameWords.length,
+    distinctiveCovered:
+      longerWordsSpelled > 0 || readsInitials ? longerWordsSpelled + initialsCovered : 0,
     phonetic,
+    rankWords: !ranksOwnWords ? covered : allItsLetters ? 1 : ownWordsCovered(),
+    wordsSpelled,
   };
 }
 
@@ -731,28 +858,8 @@ export function oneToOneCoverage(
     return reachable;
   });
 
-  // The query word holding each name word, or -1.
-  const holder = new Array<number>(candidate.length).fill(-1);
-  const visited = new Array<boolean>(candidate.length);
-  /** Seats query word `i`, moving the holders in its way along an augmenting path. */
-  const seat = (i: number): boolean => {
-    for (const j of pairs[i] ?? []) {
-      if (visited[j]) continue;
-      visited[j] = true;
-      const current = holder[j] ?? -1;
-      if (current === -1 || seat(current)) {
-        holder[j] = i;
-        return true;
-      }
-    }
-    return false;
-  };
-  let covered = 0;
-  for (const i of pairs.keys()) {
-    visited.fill(false);
-    if (seat(i)) covered++;
-  }
-  return covered;
+  const { seat } = oneToOneMatching(pairs, candidate.length);
+  return words.filter((_, i) => seat(i)).length;
 }
 
 /**
@@ -776,6 +883,31 @@ export function lengthRatio(a: string, b: string): number {
 }
 
 // ─── Fuzzy stoplist ───────────────────────────────────────────────────────────
+
+/** The legal forms on {@link FUZZY_STOPLIST}. */
+const STOPLISTED_FORMS: readonly string[] = [
+  // English
+  'company co limited ltd llc inc incorporated corp corporation plc llp lp',
+  'joint stock liability',
+  // Russian, transliterated and Cyrillic
+  'jsc ojsc cjsc pjsc ao oao zao pao ooo obshchestvo ogranichennoi ogranichennoy',
+  'otvetstvennostyu aktsionernoe aktsionernoye otkrytoe zakrytoe kompaniya',
+  'общество ограниченнои ответственностью акционерное компания ооо ао пао зао оао',
+  // German, Romance, Dutch, Hungarian, Turkish, Balkan, Polish
+  'gmbh ag kg aktiengesellschaft sa sarl srl spa sl sas ltda cia sociedad anonima',
+  'societatea actiuni bv nv kft reszvenytarsasag sirketi anonim doo spolka',
+  // Gulf free zones, South and Southeast Asia
+  'fze fzco fzc fz dmcc pte pvt pty sdn bhd',
+]
+  .join(' ')
+  .split(' ');
+
+/** The articles, conjunctions, and prepositions on {@link FUZZY_STOPLIST}. Letters typed apart that join to one spell no form: `D.E.S. International` is a name. */
+const STOPLISTED_FUNCTION_WORDS: readonly string[] =
+  'al el la le les de des du del der die the of and for ve wa und et en'.split(' ');
+
+/** The jurisdiction codes on {@link FUZZY_STOPLIST}. */
+const STOPLISTED_JURISDICTIONS: readonly string[] = ['uk', 'usa', 'uae', 'rf'];
 
 /**
  * Folded query tokens that say what kind of entity a name is, not which one:
@@ -804,28 +936,11 @@ export function lengthRatio(a: string, b: string): number {
  * {@link scoreTokenPairs}, and {@link oneToOneCoverage}). The normalized query,
  * strict matching, the surfaced score, and the whole-string arm count every token.
  */
-export const FUZZY_STOPLIST: ReadonlySet<string> = new Set(
-  [
-    // Legal forms — English
-    'company co limited ltd llc inc incorporated corp corporation plc llp lp',
-    'joint stock liability',
-    // Legal forms — Russian, transliterated and Cyrillic
-    'jsc ojsc cjsc pjsc ao oao zao pao ooo obshchestvo ogranichennoi ogranichennoy',
-    'otvetstvennostyu aktsionernoe aktsionernoye otkrytoe zakrytoe kompaniya',
-    'общество ограниченнои ответственностью акционерное компания ооо ао пао зао оао',
-    // Legal forms — German, Romance, Dutch, Hungarian, Turkish, Balkan, Polish
-    'gmbh ag kg aktiengesellschaft sa sarl srl spa sl sas ltda cia sociedad anonima',
-    'societatea actiuni bv nv kft reszvenytarsasag sirketi anonim doo spolka',
-    // Legal forms — Gulf free zones, South and Southeast Asia
-    'fze fzco fzc fz dmcc pte pvt pty sdn bhd',
-    // Articles, conjunctions, prepositions
-    'al el la le les de des du del der die the of and for ve wa und et en',
-    // Jurisdiction codes
-    'uk usa uae rf',
-  ]
-    .join(' ')
-    .split(' '),
-);
+export const FUZZY_STOPLIST: ReadonlySet<string> = new Set([
+  ...STOPLISTED_FORMS,
+  ...STOPLISTED_FUNCTION_WORDS,
+  ...STOPLISTED_JURISDICTIONS,
+]);
 
 /** True when a folded token is on {@link FUZZY_STOPLIST}. */
 export function isStoplistToken(token: string): boolean {
@@ -998,9 +1113,12 @@ const lettered = (form: string): string => [...form].join(' ');
  * and `S.A.L.` are two.
  *
  * The table reaches strict matching, through {@link legalFormReadings} and
- * {@link buildLegalFormFtsMatch}, and the words a strict screen's completion
- * needs ({@link completionWords}). The normalized query, the stored name index,
- * the fuzzy score, and GLEIF name resolution never see it.
+ * {@link buildLegalFormFtsMatch}; the words a strict screen's completion needs
+ * ({@link completionWords}); and which words of a fuzzy query are its own name's
+ * ({@link scoringQuery}, {@link wordsBesideForm}), which the fuzzy gate and the
+ * order of its hits read, in sanctions screening and GLEIF name resolution
+ * alike. The normalized query, the stored name index, the fuzzy score, and the
+ * strict pass over GLEIF names never see it.
  */
 export const LEGAL_FORM_SPELLINGS: ReadonlyMap<string, readonly string[]> = new Map(
   [...new Set([...SPELLINGS_IN_WORDS.keys(), ...LETTERED_FORMS])].map((form) => [
@@ -1134,22 +1252,171 @@ export function legalFormReadings(
   ].map((scan) => scan.map(({ text }) => text));
 }
 
+/** The legal forms and jurisdiction codes on {@link FUZZY_STOPLIST}, which separate letters may spell. */
+const STOPLISTED_FORMS_AND_CODES: ReadonlySet<string> = new Set([
+  ...STOPLISTED_FORMS,
+  ...STOPLISTED_JURISDICTIONS,
+]);
+
 /**
  * The words that name a query's company beside its legal form: its distinct
- * distinctive words ({@link queryWords}) less the letters of a form on
- * {@link FUZZY_STOPLIST} spelled letter by letter, so `B.V.` adds none, as `BV`
- * adds none. A strict screen's completion keeps a name that holds them all
- * ({@link holdsEveryWord}). A query with no other word keeps its letters.
+ * distinctive words ({@link queryWords}) less those of a form or a jurisdiction
+ * code on {@link FUZZY_STOPLIST}, spelled letter by letter or in words, so
+ * `B.V.`, `U.K.`, and `Public Joint Stock Company` add none, as `BV`, `UK`, and
+ * `PJSC` add none. A strict screen's completion keeps a name that holds them all
+ * ({@link holdsEveryWord}). A query with no other word keeps every one, and so
+ * does one made only of stoplisted words: `The Limited Liability Company` never
+ * asks for `the` alone.
+ *
+ * With `letters: 'form'`, for any name but a person's, the letters of a ship's
+ * prefix go too ({@link spellsForms}), and so does a form off the stoplist however
+ * it is spelled: `S.A.L.`, `SAL`, `Sp. z o.o.`. Otherwise another company's
+ * `S.R.L.` holds the `s` of `S/S Megion`, and the vessel listed as `Megion` on the
+ * next list would be asked for one.
  */
-export function completionWords(query: readonly ScoringToken[]): ScoringToken[] {
-  const formLetters = new Set<number>();
-  for (const { at, spelling } of scanLegalForms(query.map((q) => q.word))) {
-    if (!spelling || spelling.tokens.length === 1 || !isStoplistToken(spelling.canonical)) continue;
-    if (!spelling.tokens.every((token) => token.length === 1)) continue;
-    for (const k of spelling.tokens.keys()) formLetters.add(at + k);
+export function completionWords(
+  query: readonly ScoringToken[],
+  letters: 'form' | 'initials' = 'initials',
+): ScoringToken[] {
+  const ofForm = new Set<number>();
+  for (const run of letterRuns(query)) {
+    const isForm =
+      letters === 'form'
+        ? spellsForms(run)
+        : !run.ampersand && STOPLISTED_FORMS_AND_CODES.has(run.letters.join(''));
+    if (!isForm) continue;
+    for (let k = run.at; k < run.end; k++) ofForm.add(k);
   }
-  const words = queryWords(query.filter((_, i) => !formLetters.has(i)));
+  // The table finds a form in words, and one inside a longer run of letters: `S.A.` in `M/V S.A.`.
+  const allStoplisted = query.every((q) => isStoplistToken(q.text));
+  for (const { at, spelling } of scanLegalForms(query.map((q) => q.word))) {
+    if (allStoplisted || !spelling) continue;
+    // Off the stoplist, letters alone were read above, as a whole run: `S.C.` is no form in `M.S.C. Group`.
+    const isForm =
+      isStoplistToken(spelling.canonical) ||
+      (letters === 'form' && spelling.tokens.some((token) => token.length > 1));
+    if (!isForm) continue;
+    for (const k of spelling.tokens.keys()) ofForm.add(at + k);
+  }
+  const words = queryWords(query.filter((_, i) => !ofForm.has(i)));
   return words.length > 0 ? words : queryWords(query);
+}
+
+/** Ships' prefixes people write as letters: `M/V`, `S/S`, `Т/Х`. */
+const SHIP_PREFIXES: readonly string[] = 'mv mt ms mf my ss sy ts fv rv тх тк пх'.split(' ');
+
+/**
+ * Legal forms the lists publish beside a name that neither
+ * {@link LEGAL_FORM_SPELLINGS} nor {@link FUZZY_STOPLIST} holds, joined (`BVBA`)
+ * or as letters (`C.I.`), and `hk`, the one other jurisdiction code they publish
+ * as letters. They are held only as what separate letters may spell; joined, each
+ * is still a word of the name.
+ */
+const OTHER_LETTERED_FORMS: readonly string[] = [
+  // Baltic, Finnish, Hungarian
+  'uab sia ou oy rt nyrt zrt',
+  // Bulgarian, Ukrainian, Belarusian, Kazakh, Kyrgyz
+  'ad ead ood eood tov zat too osoo ад оод еоод тов зат тоо аат таа',
+  // Russian and Belarusian state enterprises and nonprofits
+  'fgup fsue gup rup fgbu ano nko фгуп гуп уп фгбу ано нко',
+  // Belgian, French, Portuguese, Spanish
+  'bvba sprl sarlu lda eireli ri ci',
+  // Gulf, Indonesian, Kosovar; a joint venture
+  'spc pt bi jv',
+  'hk',
+]
+  .join(' ')
+  .split(' ');
+
+/** Every legal form {@link LEGAL_FORM_SPELLINGS} spells in one word: `sal`, `limited`. */
+const LEGAL_FORM_WORDS: ReadonlySet<string> = new Set(
+  [...LEGAL_FORM_SPELLINGS.values()].flat().filter((spelling) => !spelling.includes(' ')),
+);
+
+/** Every form, code, and prefix a run of letters can spell, joined: `ao` for `A.O.`, `mv` for `M/V`. */
+const SPELLED_BY_LETTERS: ReadonlySet<string> = new Set([
+  ...STOPLISTED_FORMS_AND_CODES,
+  ...LEGAL_FORM_WORDS,
+  ...SHIP_PREFIXES,
+  ...OTHER_LETTERED_FORMS,
+]);
+const LONGEST_SPELLED_BY_LETTERS = Math.max(...[...SPELLED_BY_LETTERS].map((form) => form.length));
+
+/**
+ * Whether a run's letters are one entry of {@link SPELLED_BY_LETTERS} after
+ * another, with no ampersand among them: `sa` then `cv` for `S.A. C.V.`. Each
+ * position is settled once, by the few lengths an entry can have, so the cost is
+ * linear in the run whatever it holds.
+ */
+function spellsForms({ ampersand, letters }: LetterRun): boolean {
+  if (ampersand) return false;
+  const reached = [true];
+  for (let end = 1; end <= letters.length; end++) {
+    let spelled = '';
+    reached[end] = false;
+    for (let start = end - 1; start >= 0 && end - start <= LONGEST_SPELLED_BY_LETTERS; start--) {
+      spelled = `${letters[start]}${spelled}`;
+      if (reached[start] && SPELLED_BY_LETTERS.has(spelled)) {
+        reached[end] = true;
+        break;
+      }
+    }
+  }
+  return reached[letters.length] === true;
+}
+
+/** What stands beside the words of a query's own name, as {@link wordsBesideForm} reads it. */
+export interface WordsBesideForm {
+  /**
+   * `form` when a legal form or a ship's prefix does. `two-letters` when the only
+   * sign of one is separate letters by twos (`A.O.`, `S.A. de C.V.`), which
+   * beside a person's name are as likely the person's initials. `none` when
+   * nothing does, or when what does may be the name's own: a run of letters that
+   * spells neither (`M.S.D. Group`, `S & A Trading`), or a form or a prefix off
+   * {@link FUZZY_STOPLIST} ahead of words that are fewer than half of the query
+   * (`SC Johnson Company`, `M.S. General Trading Co Ltd`).
+   */
+  readonly beside: 'form' | 'none' | 'two-letters';
+  /** The query's tokens, each run of separate letters counted once, as its joined spelling has it. */
+  readonly total: number;
+  /** The distinct words of the name itself: no letter, no word of a legal form, none on {@link FUZZY_STOPLIST}. */
+  readonly words: number;
+}
+
+/**
+ * Counts a query's own words apart from the legal form or the separate letters
+ * beside them, for the fuzzy gate: a listed name often leaves either out, so its
+ * words alone may have to admit it (`ScreeningService.admitFuzzy`).
+ */
+export function wordsBesideForm(query: readonly ScoringToken[]): WordsBesideForm {
+  const runs = letterRuns(query);
+  const spelled = runs.filter(({ letters }) => letters.length > 1);
+  const total =
+    query.length - runs.reduce((letters, run) => letters + run.letters.length, 0) + runs.length;
+  const words = queryWords(query.filter(isOwnWord)).length;
+  if (words === 0 || !spelled.every(spellsForms)) {
+    return { beside: 'none', total, words };
+  }
+  /**
+   * Where the name's own words start, when they are fewer than the half of the query
+   * a name has to hold. A form or prefix off the stoplist ahead of them may be the
+   * name's own word, and its joined spelling is asked for like one: `SC Johnson
+   * Company`, `M.S. General Trading Co Ltd`.
+   */
+  const wordsStart = total > 2 * words ? query.findIndex(isOwnWord) : -1;
+  const settling = spelled.filter(
+    ({ end, letters }) => end > wordsStart || STOPLISTED_FORMS_AND_CODES.has(letters.join('')),
+  );
+  const form =
+    settling.some(({ letters }) => letters.length > 2) ||
+    query.some(
+      (q, i) =>
+        q.formWord &&
+        q.distinctive &&
+        !q.initial &&
+        (i > wordsStart || !LEGAL_FORM_WORDS.has(q.word)),
+    );
+  return { beside: form ? 'form' : settling.length > 0 ? 'two-letters' : 'none', total, words };
 }
 
 /**

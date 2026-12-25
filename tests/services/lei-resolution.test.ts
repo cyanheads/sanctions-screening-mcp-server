@@ -1290,7 +1290,64 @@ describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word
         matchedName,
         queryTokenCoverage?.covered,
       ]),
-    ).toEqual([['Zephyrio S.A. Holding', 3]]);
+    ).toEqual([
+      ['Zephyrio S.A. Holding', 3],
+      // Admitted on `zephyrio` alone (issue #125): neither letter opens a word of it.
+      ['Zephyrio Shipping Agency', 1],
+    ]);
+  });
+
+  it('reads no legal form in letters around an ampersand (issue #125)', async () => {
+    const entity = (id: string, legalName: string) => ({
+      lei: lei(id),
+      legalName,
+      otherNames: [],
+      jurisdiction: 'CH',
+      status: 'ISSUED',
+    });
+    await svc.ingestLeiEntities([
+      entity('AMPALONE', 'Zephyrio AG'),
+      entity('AMPOTHER', 'Zephyrio Shipping Agency'),
+    ]);
+    const names = async (query: string) =>
+      (await resolve({ query, matchMode: 'fuzzy' })).matches.map((match) => match.matchedName);
+    expect(await names('S & A Zephyrio Ltd')).toEqual(['Zephyrio AG']);
+    expect(await names('S.A. Zephyrio Ltd')).toEqual(['Zephyrio AG', 'Zephyrio Shipping Agency']);
+  });
+
+  it('resolves an entity registered without the form beside its name, its own words ranked first (issues #125, #126)', async () => {
+    const entity = (id: string, legalName: string, otherNames: string[] = []) => ({
+      lei: lei(id),
+      legalName,
+      otherNames,
+      jurisdiction: 'CH',
+      status: 'ISSUED',
+    });
+    await svc.ingestLeiEntities([
+      entity('KVANT', 'Kvant'),
+      entity('KVANTPLUS', 'Kvant Marine Holding'),
+      entity('MSD', 'M.S.D. Atlas'),
+      entity('GROUP', 'Qorvath Group'),
+      // Holds one word of the query and both letters.
+      entity('LETTERS', 'Norrland S.A. Terminal'),
+      entity('WORDS', 'Marine Services', ['Terminal A. S.', 'Norrland Ore Terminal']),
+    ]);
+    const names = async (query: string) =>
+      (await resolve({ query, matchMode: 'fuzzy' })).matches.map((match) => match.matchedName);
+    for (const query of [
+      ...['A.O. Kvant', 'kvant s.r.l.', 'Kvant Public Joint Stock Company', 'Kvant Sp. z o.o.'],
+      ...['Kvant S. de R.L. de C.V.', 'O.O.O. Kvant'],
+    ]) {
+      expect(await names(query), query).toEqual(['Kvant', 'Kvant Marine Holding']);
+    }
+    // Letters that may be the name let in only a name with no other word.
+    expect(await names('X.Y.Q. Kvant')).toEqual(['Kvant']);
+    expect(await names('M.S.D. Group')).not.toContain('Qorvath Group');
+    // The alternate name that holds three of the query's words, above two and both letters.
+    expect(await names('Norrland Ore Terminal A.S.')).toEqual([
+      'Norrland Ore Terminal',
+      'Norrland S.A. Terminal',
+    ]);
   });
 
   it('admits a single-occurrence LEI on a repeated-word query via distinct-word requiredCoverage', async () => {

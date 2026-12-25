@@ -6,6 +6,7 @@
  * @module tests/services/text-matching.test
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   bestTokenScore,
@@ -25,6 +26,7 @@ import {
   LEGAL_FORM_SPELLINGS,
   legalFormReadings,
   lengthRatio,
+  nativeQuery,
   nativeWords,
   oneToOneCoverage,
   SOUND_MIN_SIMILARITY,
@@ -34,6 +36,7 @@ import {
   splitOnStoplist,
   tokenCoverage,
   tokenize,
+  wordsBesideForm,
 } from '@/services/screening/text-matching.js';
 import { expectLinearTime } from './_linear-time.js';
 
@@ -433,7 +436,11 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
     ['qasim', 'kassem', 'naim', 'nasim', 'hassan', 'hasan', 'hussein', 'husayn', 'hossein'],
     ['ping', 'an', 'bank', 'banca', 'and', 'a', 's', 'sa', 'o', 'of'],
     ['alfa', 'al', 'ali', 'de', 'la', 'del', 'ltd', 'company', '𠀀𠀁𠀂', '𠀀𠀁𠀃'],
+    // `cv`, `sal`, and `srls` are legal forms off the stoplist, each beside words that spell or sound near it.
+    ['cv', 'cvr', 'sal', 'sale', 'salem', 'srls', 'srl', 'serials', 'c', 's'],
   ];
+  /** Every word of these vocabularies that is a legal form. */
+  const FORM_WORDS = new Set(['cv', 'sal', 'srls', 'srl', 'sa', 'ltd', 'company']);
   const VOCABULARY = FAMILIES.flat();
   let family: readonly string[] = VOCABULARY;
   const tokens = (min: number, max: number): string[] =>
@@ -447,7 +454,7 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
     candidate: readonly string[],
     threshold: number,
     withSound: boolean,
-  ): { best: number; covered: number; distinctiveCovered: number; phonetic: number } => {
+  ): ReturnType<typeof scoreTokenPairs> => {
     // The one-letter words of these vocabularies are Latin: initials beside a longer distinctive word.
     const longer = query.filter((q) => q.distinctive && q.text.length > 1);
     const isInitial = (q: { distinctive: boolean; text: string }): boolean =>
@@ -467,21 +474,38 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
       );
     };
 
-    const dist = query.filter((q) => q.distinctive);
-    const takenDist = new Set<number>();
-    const maxDist = (i: number): number => {
-      const q = dist[i];
-      if (!q) return 0;
-      let best = maxDist(i + 1);
-      for (const [j, c] of candidate.entries()) {
-        if (takenDist.has(j) || !spellPairs(q, c)) continue;
-        takenDist.add(j);
-        best = Math.max(best, 1 + maxDist(i + 1));
-        takenDist.delete(j);
-      }
-      return best;
+    /** The most of `words` that take a candidate token each, none twice. */
+    const most = (
+      words: typeof query,
+      pairs: (q: (typeof query)[number], c: string) => boolean,
+    ) => {
+      const held = new Set<number>();
+      const from = (i: number): number => {
+        const q = words[i];
+        if (!q) return 0;
+        let best = from(i + 1);
+        for (const [j, c] of candidate.entries()) {
+          if (held.has(j) || !pairs(q, c)) continue;
+          held.add(j);
+          best = Math.max(best, 1 + from(i + 1));
+          held.delete(j);
+        }
+        return best;
+      };
+      return from(0);
     };
-    const distinctiveCovered = maxDist(0);
+    const distinctiveCovered = most(
+      query.filter((q) => q.distinctive),
+      spellPairs,
+    );
+    // Neither a letter read as an initial nor a legal form is a word of the name, unless the query is all stoplisted.
+    const allStoplisted = query.every((q) => isStoplistToken(q.text));
+    const setApart = (q: (typeof query)[number]) =>
+      isInitial(q) || (FORM_WORDS.has(q.text) && !allStoplisted);
+    const ownWords = query.filter((q) => q.distinctive && !setApart(q));
+    const wordsSpelled = most(ownWords, spellPairs);
+    const nameWords = candidate.filter((c) => !isStoplistToken(c));
+    const coversName = wordsSpelled > 0 && wordsSpelled === nameWords.length;
 
     const taken = new Set<number>();
     const bestPair = (
@@ -510,17 +534,36 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
         tokens.map((q) => q.text),
         [...candidate],
       );
+    // A letter or a form word leaves the order to the name's own words.
+    const ranksOwnWords = query.some((q) => q.distinctive && setApart(q));
+    const ownCovered = most(ownWords, (q, c) => spellPairs(q, c) || soundPairs(q, c));
     // Beside initials, they count toward admission and set the score only by the longer words' leave.
     if (!query.some(isInitial)) {
-      return { best: score(query), covered, distinctiveCovered, phonetic };
+      return {
+        best: score(query),
+        covered,
+        coversName,
+        distinctiveCovered,
+        phonetic,
+        rankWords: ranksOwnWords ? ownCovered : covered,
+        wordsSpelled,
+      };
     }
     const wordSpelled = longer.some((q) => candidate.some((c) => spellPairs(q, c)));
     const bySoundAlone = !wordSpelled && phonetic > 0;
+    // Two letters or more, all the name has and none taken by a longer word: they are its one word.
+    const allLetters =
+      nameWords.length > 1 &&
+      nameWords.every((c) => [...c].length === 1) &&
+      distinctiveCovered - most(longer, spellPairs) === nameWords.length;
     return {
-      best: score(bySoundAlone ? query : query.filter((q) => !isInitial(q))),
+      best: score(bySoundAlone || allLetters ? query : query.filter((q) => !isInitial(q))),
       covered,
-      distinctiveCovered: wordSpelled || bySoundAlone ? distinctiveCovered : 0,
+      coversName,
+      distinctiveCovered: wordSpelled || bySoundAlone || allLetters ? distinctiveCovered : 0,
       phonetic,
+      rankWords: allLetters ? 1 : ownCovered,
+      wordsSpelled,
     };
   };
 
@@ -538,6 +581,10 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
       soundReassigned: 0,
       initialsAlone: 0,
       initialBesideSound: 0,
+      coversName: 0,
+      formWordAdds: 0,
+      ownWordsFewer: 0,
+      ownWordsBySound: 0,
     };
     const key = soundKeys();
     for (let i = 0; i < 20_000; i++) {
@@ -560,16 +607,7 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
         threshold,
         withSound ? key : undefined,
       );
-      if (
-        !Object.is(actual.best, expected.best) ||
-        actual.covered !== expected.covered ||
-        actual.distinctiveCovered !== expected.distinctiveCovered ||
-        actual.phonetic !== expected.phonetic ||
-        !Object.is(reordered.best, expected.best) ||
-        reordered.covered !== expected.covered ||
-        reordered.distinctiveCovered !== expected.distinctiveCovered ||
-        reordered.phonetic !== expected.phonetic
-      ) {
+      if (!isDeepStrictEqual(actual, expected) || !isDeepStrictEqual(reordered, expected)) {
         mismatches.push({
           queryTokens,
           candidateTokens,
@@ -589,6 +627,17 @@ describe('scoreTokenPairs — exact one-to-one matching over random token lists 
         exercised.oneForTwo++;
       }
       if (expected.phonetic > 0) exercised.soundCovered++;
+      if (expected.coversName) exercised.coversName++;
+      if (expected.rankWords < expected.covered) exercised.ownWordsFewer++;
+      if (expected.rankWords > expected.wordsSpelled && expected.rankWords < expected.covered) {
+        exercised.ownWordsBySound++;
+      }
+      if (
+        expected.distinctiveCovered > expected.wordsSpelled &&
+        prepared.every((q) => !q.initial)
+      ) {
+        exercised.formWordAdds++;
+      }
       if (withSound && expected.covered - expected.phonetic < expected.distinctiveCovered) {
         exercised.soundReassigned++;
       }
@@ -640,14 +689,23 @@ describe('scoreTokenPairs — words that sound alike (issue #92)', () => {
     expect(jaroWinkler('gaddafi', 'qadhafi')).toBeCloseTo(0.8095, 4);
     expect([doubleMetaphone('gaddafi'), doubleMetaphone('qadhafi')]).toEqual(['KTF', 'KTF']);
     const { spelled, sounded } = both(['hannibal', 'gaddafi'], ['hannibal', 'muammar', 'qadhafi']);
-    expect(spelled).toEqual({ best: 1, covered: 1, distinctiveCovered: 1, phonetic: 0 });
-    expect(sounded).toEqual({ best: 1, covered: 2, distinctiveCovered: 1, phonetic: 1 });
+    const counts = { best: 1, coversName: false, distinctiveCovered: 1, wordsSpelled: 1 };
+    expect(spelled).toEqual({ ...counts, covered: 1, phonetic: 0, rankWords: 1 });
+    expect(sounded).toEqual({ ...counts, covered: 2, phonetic: 1, rankWords: 2 });
   });
 
   it('counts a word by spelling first, never twice', () => {
     // `hassan` clears the floor against `hasan`, so its shared key with `hussein` adds nothing.
     const { sounded } = both(['ahmed', 'hassan'], ['hussein', 'hasan', 'ahmed']);
-    expect(sounded).toEqual({ best: 1, covered: 2, distinctiveCovered: 2, phonetic: 0 });
+    expect(sounded).toEqual({
+      best: 1,
+      covered: 2,
+      coversName: false,
+      distinctiveCovered: 2,
+      phonetic: 0,
+      rankWords: 2,
+      wordsSpelled: 2,
+    });
   });
 
   it.each([
@@ -1063,49 +1121,74 @@ describe('scoreTokenPairs — one-to-one coverage, stoplist guard, and sound flo
   it('gives each candidate token to at most one query token while preserving raw best', () => {
     expect(
       score(['nikolaj', 'petrovitj', 'nikolajev'], ['nikolaj', 'petrovitj', 'burljajev']),
-    ).toEqual({ best: 1, covered: 2, distinctiveCovered: 2, phonetic: 0 });
+    ).toEqual({
+      best: 1,
+      covered: 2,
+      coversName: false,
+      distinctiveCovered: 2,
+      phonetic: 0,
+      rankWords: 2,
+      wordsSpelled: 2,
+    });
     expect(
       score(['nikolaj', 'petrovitj', 'nikolajev'], ['nikolaj', 'ivanovitj', 'kozitsyn']),
-    ).toEqual({ best: 1, covered: 1, distinctiveCovered: 1, phonetic: 0 });
+    ).toEqual({
+      best: 1,
+      covered: 1,
+      coversName: false,
+      distinctiveCovered: 1,
+      phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
+    });
     expect(score(['young', 'yong'], ['ryom', 'yong'], { sound: true })).toEqual({
       best: 1,
       covered: 1,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
+    // `ltd` is no word of the name, so the query covers all it has.
     expect(score(['young', 'yong', 'trading'], ['yong', 'trading', 'ltd'])).toEqual({
       best: 1,
       covered: 2,
+      coversName: true,
       distinctiveCovered: 2,
       phonetic: 0,
+      rankWords: 2,
+      wordsSpelled: 2,
     });
     expect(score(['naim', 'qasim'], ['al', 'nasim'], { sound: true })).toEqual({
       best: jaroWinkler('naim', 'nasim'),
       covered: 1,
+      coversName: true,
       distinctiveCovered: 1,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
   });
 
   it('lets a stoplisted candidate token cover a distinctive query token only when identical, with no one-letter carve-out', () => {
     // `an` ~ `and` (0.9111), `alfa` ~ `al` (0.8667), `andrejs` ~ `and` (0.8667): raw best stays, coverage is 0.
-    expect(score(['an'], ['and'])).toEqual({
-      best: jaroWinkler('an', 'and'),
+    const nothingCovered = {
       covered: 0,
+      coversName: false,
       distinctiveCovered: 0,
       phonetic: 0,
-    });
+      rankWords: 0,
+      wordsSpelled: 0,
+    };
+    expect(score(['an'], ['and'])).toEqual({ best: jaroWinkler('an', 'and'), ...nothingCovered });
     expect(score(['alfa', 'capital'], ['al', 'futtaim', 'holdings'])).toEqual({
       best: jaroWinkler('alfa', 'al'),
-      covered: 0,
-      distinctiveCovered: 0,
-      phonetic: 0,
+      ...nothingCovered,
     });
     expect(score(['carenoks', 'andrejs'], ['foo', 'and', 'bar'])).toEqual({
       best: jaroWinkler('andrejs', 'and'),
-      covered: 0,
-      distinctiveCovered: 0,
-      phonetic: 0,
+      ...nothingCovered,
     });
     // No one-letter carve-out in scoreTokenPairs (`a` ~ `al` 0.85, `o` ~ `of` 0.85, `s` ~ `sa` 0.85):
     // `n` still matches non-stoplisted `na` (0.85), while `a` ~ `al` (stoplisted) is refused (1/3, not 2/3).
@@ -1127,23 +1210,26 @@ describe('scoreTokenPairs — one-to-one coverage, stoplist guard, and sound flo
       distinctiveCovered: 1,
     });
     // Opposite side: identical stoplisted word matches, and stoplisted query token still covers spelling matches.
-    expect(score(['and'], ['and'])).toEqual({
+    // Neither name holds a word off the stoplist to cover.
+    const oneStoplisted = {
       best: 1,
       covered: 1,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 0,
-    });
-    expect(score(['de', 'la'], ['del', 'la'])).toEqual({
-      best: 1,
-      covered: 1,
-      distinctiveCovered: 1,
-      phonetic: 0,
-    });
+      rankWords: 1,
+      wordsSpelled: 1,
+    };
+    expect(score(['and'], ['and'])).toEqual(oneStoplisted);
+    expect(score(['de', 'la'], ['del', 'la'])).toEqual(oneStoplisted);
     expect(score(['banco', 'de', 'oro'], ['banco', 'del', 'oro'])).toEqual({
       best: 1,
       covered: 3,
+      coversName: true,
       distinctiveCovered: 2,
       phonetic: 0,
+      rankWords: 3,
+      wordsSpelled: 2,
     });
   });
 
@@ -1154,40 +1240,55 @@ describe('scoreTokenPairs — one-to-one coverage, stoplist guard, and sound flo
     ).toEqual({
       best: jaroWinkler('an', 'and'),
       covered: 0,
+      coversName: false,
       distinctiveCovered: 0,
       phonetic: 0,
+      rankWords: 0,
+      wordsSpelled: 0,
     });
     expect(score(['ping', 'an'], ['banca', 'finservice', 's', 'a'], { sound: true })).toEqual({
       best: jaroWinkler('an', 'a'),
       covered: 1,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
     expect(score(['oleksiy', 'petrenko'], ['alexei', 'petrenko'], { sound: true })).toEqual({
       best: 1,
       covered: 1,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
     // At or above 0.65: `husayn` ~ `hossein` (0.6786), `qasim` ~ `kassem` (0.70), `gaddafi` ~ `qadhafi` (0.8095), `brygada` ~ `brigade` (0.8476).
     expect(score(['husayn'], ['hossein'], { sound: true })).toEqual({
       best: jaroWinkler('husayn', 'hossein'),
       covered: 1,
+      coversName: false,
       distinctiveCovered: 0,
       phonetic: 1,
+      rankWords: 1,
+      wordsSpelled: 0,
     });
-    expect(score(['qasim', 'naim'], ['kassem', 'naim'], { sound: true })).toEqual({
+    const oneSpelledOneSounded = {
       best: 1,
       covered: 2,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 1,
-    });
-    expect(score(['brygada', 'kani'], ['kani', 'brigade'], { sound: true })).toEqual({
-      best: 1,
-      covered: 2,
-      distinctiveCovered: 1,
-      phonetic: 1,
-    });
+      rankWords: 2,
+      wordsSpelled: 1,
+    };
+    expect(score(['qasim', 'naim'], ['kassem', 'naim'], { sound: true })).toEqual(
+      oneSpelledOneSounded,
+    );
+    expect(score(['brygada', 'kani'], ['kani', 'brigade'], { sound: true })).toEqual(
+      oneSpelledOneSounded,
+    );
   });
 
   it('maximizes distinctiveCovered by spelling, maximizes total covered, and minimizes phonetic via augmenting paths', () => {
@@ -1196,22 +1297,31 @@ describe('scoreTokenPairs — one-to-one coverage, stoplist guard, and sound flo
     expect(score(['young', 'yong'], ['wang', 'guo', 'ying'], { sound: true })).toEqual({
       best: jaroWinkler('yong', 'ying'),
       covered: 2,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 2,
+      rankWords: 2,
+      wordsSpelled: 1,
     });
     // `wong yung fai`: `young` ~ `yung` (0.94, spell) + `yong` ~ `wong` (0.8333, sound) beats 2 sound edges.
     expect(score(['young', 'yong'], ['wong', 'yung', 'fai'], { sound: true })).toEqual({
       best: jaroWinkler('young', 'yung'),
       covered: 2,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 1,
+      rankWords: 2,
+      wordsSpelled: 1,
     });
     // Distinctive query word `ali` takes `ali` ahead of stoplisted query word `al`, preserving distinctiveCovered = 1.
     expect(score(['al', 'ali'], ['ali'])).toEqual({
       best: 1,
       covered: 1,
+      coversName: true,
       distinctiveCovered: 1,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
     // Stoplisted query word `company` takes `compani` by spelling while `gaddafi` augments to `qadhafi` by sound.
     const stoplistAndSound = score(['gaddafi', 'company'], ['compani', 'qadhafi'], { sound: true });
@@ -1252,8 +1362,12 @@ describe('initials — a letter beside a longer word (issue #112)', () => {
     expect(pairs(query, name)).toEqual({
       best: name.endsWith('PUTINA') ? jaroWinkler('putin', 'putina') : 1,
       covered,
+      coversName: ['PUTIN', 'de la Ivanov'].includes(name),
       distinctiveCovered: covered,
       phonetic: 0,
+      // The surname alone, whatever the letters cover.
+      rankWords: 1,
+      wordsSpelled: 1,
     });
     expect(completed(query, name)).toBe(words);
   });
@@ -1263,8 +1377,11 @@ describe('initials — a letter beside a longer word (issue #112)', () => {
     expect(pairs('M.S.D. Group', 'M.S.D.')).toEqual({
       best: 1,
       covered: 3,
+      coversName: false,
       distinctiveCovered: 3,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 0,
     });
     expect(pairs('Boiler Plant T.E.M.', 'T.E.M. Co.')).toMatchObject({
       best: 1,
@@ -1277,7 +1394,14 @@ describe('initials — a letter beside a longer word (issue #112)', () => {
 
   it('counts nothing toward admission when letters are all a name covers', () => {
     const { best, ...counts } = pairs('V. Putin', 'ACCESOS ELECTRONICOS S.A.DE C.V.');
-    expect(counts).toEqual({ covered: 1, distinctiveCovered: 0, phonetic: 0 });
+    expect(counts).toEqual({
+      covered: 1,
+      coversName: false,
+      distinctiveCovered: 0,
+      phonetic: 0,
+      rankWords: 0,
+      wordsSpelled: 0,
+    });
     // The letter's identical pair is no measure of the name.
     expect(best).toBeLessThan(0.85);
     expect(pairs('LLC V. V. Putin', 'LLC V. V. Ivanov')).toMatchObject({
@@ -1290,25 +1414,29 @@ describe('initials — a letter beside a longer word (issue #112)', () => {
     expect(pairs('Logarcheo S.A.', 'LOGAICA,S.A')).toEqual({
       best: jaroWinkler('logarcheo', 'logaica'),
       covered: 3,
+      coversName: false,
       distinctiveCovered: 3,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
     expect(jaroWinkler('logarcheo', 'logaica')).toBeCloseTo(0.854, 3);
   });
 
   it('counts a letter beside a longer word covered by sound, and lets it set the score', () => {
-    expect(pairs('M. Gaddafi', 'M. Qadhafi')).toEqual({
-      best: 1,
+    const counts = {
       covered: 2,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 1,
-    });
+      rankWords: 1,
+      wordsSpelled: 0,
+    };
+    expect(pairs('M. Gaddafi', 'M. Qadhafi')).toEqual({ best: 1, ...counts });
     // By prefix the letter's pair is weak, and the sound pair is under the floor.
     expect(pairs('M. Gaddafi', 'QADHAFI Muammar')).toEqual({
       best: jaroWinkler('gaddafi', 'qadhafi'),
-      covered: 2,
-      distinctiveCovered: 1,
-      phonetic: 1,
+      ...counts,
     });
     // No letter, or no sound key: nothing beside the longer word, or no longer word.
     expect(pairs('M. Gaddafi', 'Hannibal Qadhafi').distinctiveCovered).toBe(0);
@@ -1321,8 +1449,11 @@ describe('initials — a letter beside a longer word (issue #112)', () => {
     expect(scoreTokenPairs(query, ['yuriy', 'borisov'], 0.85)).toEqual({
       best: 1,
       covered: 2,
+      coversName: false,
       distinctiveCovered: 2,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
     expect(scoreTokenPairs(query, ['du', 'yu', 'rong'], 0.85).distinctiveCovered).toBe(0);
     // Typed in Latin, `Yu` is a word.
@@ -1345,14 +1476,213 @@ describe('initials — a letter beside a longer word (issue #112)', () => {
     expect(pairs('7 Putin', '7 Brigade')).toEqual({
       best: 1,
       covered: 1,
+      coversName: false,
       distinctiveCovered: 1,
       phonetic: 0,
+      rankWords: 1,
+      wordsSpelled: 1,
     });
   });
 
   it('keeps the completion’s one-letter reach to a stoplisted two-letter word', () => {
     expect(completed('A Emmeh Industries', 'Al Emmeh Industries')).toBe(3);
   });
+});
+
+describe('the words of a query’s own name, beside letters and legal forms (issues #125, #126)', () => {
+  const prepared = nativeQuery;
+  const pairs = (query: string, name: string) =>
+    scoreTokenPairs(prepared(query), tokenize(fold(name)), 0.85, soundKeys());
+
+  it.each([
+    // Letters that join to a form or a prefix; one run is one token.
+    ['A.O. Vnesheconombank', 'two-letters', 2, 1],
+    ['M/V Vladimir Tikhonov', 'two-letters', 3, 2],
+    ['O.O.O. Aero-Caribbean', 'form', 3, 2],
+    ['Acme S.p.r.l.', 'form', 2, 1],
+    ['Acme G.m.b.H. & Co. K.G.', 'form', 4, 1],
+    // One form after another, and two forms apart: each still two letters.
+    ['Acme S.A.S. E.U.', 'form', 2, 1],
+    ['Acme S.A. de C.V.', 'two-letters', 4, 1],
+    // A lone letter neither helps nor blocks.
+    ['Acme S. de R.L. de C.V.', 'two-letters', 6, 1],
+    ['V. Putin', 'none', 2, 1],
+    // A word of a form off the stoplist; each word of the form is a token.
+    ['Acme SA DE CV', 'form', 4, 1],
+    ['Acme Public Joint Stock Company', 'form', 5, 1],
+    ['Acme Sp. z o.o.', 'form', 3, 1],
+    ['A.O. Acme Public Joint Stock Company', 'form', 6, 1],
+    // A form or prefix off the stoplist, ahead of words fewer than half of the query: it may be the name's own.
+    ['SC Johnson Company', 'none', 3, 1],
+    ['EU Trade Co Ltd', 'none', 4, 1],
+    ['As-Sadr Company', 'none', 3, 1],
+    ['M/S Acme Company', 'none', 3, 1],
+    ['J & V Acme Ltd', 'none', 3, 1],
+    ['O.H.G. Acme Ltd', 'none', 3, 1],
+    ['SC General Trading Co LLC', 'none', 5, 2],
+    ['M/S General Trading Co LLC', 'none', 5, 2],
+    // With nothing more beside it, the letters are asked for in neither spelling.
+    ['M/V Acme', 'two-letters', 2, 1],
+    // A stoplisted form ahead of it is the form, as its joined spelling is.
+    ['A.O. Acme Company', 'two-letters', 3, 1],
+    ['O.O.O. General Trading Co LLC', 'form', 5, 2],
+    // Behind them, or ahead of at least half of the query, it is the form.
+    ['Acme Company AS', 'form', 3, 1],
+    ['Acme Company H.K.', 'two-letters', 3, 1],
+    ['General Trading Co LLC SC', 'form', 5, 2],
+    ['SC Acme Signal Ltd', 'form', 4, 2],
+    ['M.S. Acme Signal Ltd', 'two-letters', 4, 2],
+    // Another form in letters settles it.
+    ['SC Acme S.R.L.', 'form', 3, 1],
+    // No form is written with an ampersand: letters around one are the name's own.
+    ['S & A Acme Ltd', 'none', 3, 1],
+    ['A&G Acme', 'none', 2, 1],
+    ['S ＆ A Acme', 'none', 2, 1],
+    ['Acme S & A', 'none', 2, 1],
+    ['L.L.& C. Acme', 'none', 2, 1],
+    ['S & A Acme Public Joint Stock Company', 'none', 6, 1],
+    ['Acme & Sons S.A.', 'two-letters', 3, 2],
+    ['A.O. & Acme', 'two-letters', 2, 1],
+    // Every word of the form is on the stoplist already, or no table holds it.
+    ['Acme PJSC', 'none', 2, 1],
+    ['Acme Limited Liability Company', 'none', 4, 1],
+    ['Acme Sociedad Anonima de Capital Variable', 'none', 6, 3],
+    // Letters that spell none, or an article: they may be the name.
+    ['M.S.D. Group', 'none', 2, 1],
+    ['D.E.S. International', 'none', 2, 1],
+    // One run that spells none settles it, whatever stands elsewhere.
+    ['M.S.D. Acme S.A.', 'none', 3, 1],
+    ['M.S.D. Acme Public Joint Stock Company', 'none', 6, 1],
+    // Read on the native word: `ао`, `тх`.
+    ['А.О. Ромашка', 'two-letters', 2, 1],
+    ['Т/Х Ромашка', 'two-letters', 2, 1],
+    // Letters of a script that writes no initials.
+    ['اكسيس ش.ذ.م.م', 'form', 2, 1],
+    ['ליבי בע"מ', 'form', 3, 1],
+    // No word of its own: nothing to set the form apart from.
+    ['S.A. SAL', 'none', 2, 0],
+    ['Public Joint Stock Company', 'none', 4, 0],
+    ['', 'none', 0, 0],
+  ] as const)(
+    'reads %j as %s beside its words, %i tokens, %i words',
+    (query, beside, total, words) => {
+      expect(wordsBesideForm(prepared(query))).toEqual({ beside, total, words });
+    },
+  );
+
+  it.each(['A.O. Company', 'M/V', 'S.A. of the', 'M.S.A. Ltd', 'S.A. B', 'D.S.L. Co Ltd'])(
+    'keeps every letter of %j a word, with nothing longer beside it',
+    (query) => {
+      const tokens = prepared(query);
+      const letters = tokens.filter((token) => token.text.length === 1);
+      expect(letters.length).toBeGreaterThan(1);
+      expect(letters.some((token) => token.initial || token.formWord)).toBe(false);
+      expect(wordsBesideForm(tokens)).toEqual({
+        beside: 'none',
+        total: tokens.length,
+        words: letters.length,
+      });
+    },
+  );
+
+  it.each(['The Limited Company', 'Al Joint Stock Company', 'Limited Liability Company'])(
+    'keeps every word of %j a word of the name, all of them being on the stoplist',
+    (query) => {
+      const tokens = prepared(query);
+      expect(tokens.some((token) => token.formWord)).toBe(false);
+      expect(wordsBesideForm(tokens)).toEqual({
+        beside: 'none',
+        total: tokens.length,
+        words: tokens.length,
+      });
+    },
+  );
+
+  it.each([
+    // Columns: best, covered, distinctiveCovered, wordsSpelled, rankWords, coversName.
+    // The company on its name alone: the letters neither count nor hold it back.
+    ['A.O. Vnesheconombank', 'Vnesheconombank', 1, 1, 1, 1, 1, true],
+    ['A.O. Vnesheconombank', 'Bank Vnesheconombank', 1, 1, 1, 1, 1, false],
+    // A stoplisted word of the name is no other word.
+    ['A.O. Vnesheconombank', 'Vnesheconombank JSC', 1, 1, 1, 1, 1, true],
+    // Both words of the vessel against one word and two openings.
+    ['M/V Vladimir Tikhonov', 'Vladimir Tikhonov', 1, 2, 2, 2, 2, true],
+    ['M/V Vladimir Tikhonov', 'Mazur Vladimir Vladimirovich', 1, 3, 3, 1, 1, false],
+    // A name that is only letters: one word, spelled by none of the query's own.
+    ['M.S.D. Group', 'M.S.D.', 1, 3, 3, 0, 1, false],
+    ['M.S.D. Group', 'M.S.D. Atlas', 0, 3, 0, 0, 0, false],
+    // A word of the form counts toward coverage as any word does, never as a word of the name.
+    ['Acme Closed Joint Stock Company', 'Orion Closed Joint Stock Company', 1, 4, 1, 0, 0, false],
+    ['Acme Closed Joint Stock Company', 'Acme', 1, 1, 1, 1, 1, true],
+    // No letter and no such form word: the order is coverage's.
+    ['Acme Trading LLC', 'Orion Trading LLC', 1, 2, 1, 1, 2, false],
+  ] as const)(
+    'counts the words of %j that %j holds',
+    (query, name, best, covered, distinctiveCovered, wordsSpelled, rankWords, coversName) => {
+      expect(pairs(query, name)).toEqual({
+        best,
+        covered,
+        coversName,
+        distinctiveCovered,
+        phonetic: 0,
+        rankWords,
+        wordsSpelled,
+      });
+    },
+  );
+
+  it('ranks on a word covered by sound, and never admits on it', () => {
+    expect(pairs('M. Gaddafi', 'Muammar Qadhafi')).toEqual({
+      best: jaroWinkler('gaddafi', 'qadhafi'),
+      covered: 2,
+      coversName: false,
+      distinctiveCovered: 1,
+      phonetic: 1,
+      rankWords: 1,
+      wordsSpelled: 0,
+    });
+    // `q` takes `qadhafi` by spelling, so `gaddafi` is left without a word in the surfaced
+    // coverage; the name still holds both of the query's words.
+    expect(pairs('Q. Gaddafi Hannibal', 'Hannibal Qadhafi')).toEqual({
+      best: 1,
+      covered: 2,
+      coversName: false,
+      distinctiveCovered: 2,
+      phonetic: 0,
+      rankWords: 2,
+      wordsSpelled: 1,
+    });
+  });
+
+  it('measures nothing for an empty query or an empty name', () => {
+    const nothing = {
+      best: 0,
+      covered: 0,
+      coversName: false,
+      distinctiveCovered: 0,
+      phonetic: 0,
+      rankWords: 0,
+      wordsSpelled: 0,
+    };
+    expect(pairs('', 'Acme')).toEqual(nothing);
+    expect(pairs('A.O. Acme', '')).toEqual(nothing);
+  });
+
+  it.each([
+    { label: 'one run of letters', make: (n: number) => `${'s '.repeat(n / 2)}acme` },
+    {
+      label: 'letters that nearly spell forms',
+      make: (n: number) => `${'s a s a x '.repeat(n / 10)}acme`,
+    },
+    { label: 'many short runs', make: (n: number) => 'A.O. acme '.repeat(n / 10) },
+    { label: 'forms in words', make: (n: number) => 'public joint stock acme '.repeat(n / 24) },
+  ])(
+    'reading what stands beside a name stays linear in it: $label',
+    async ({ make }) => {
+      await expectLinearTime((text) => wordsBesideForm(prepared(text)), make, 80_000, 250);
+    },
+    0,
+  );
 });
 
 describe('holdsEveryWord — a name word for each query word, by exact spelling (issue #99)', () => {
@@ -1961,19 +2291,73 @@ describe('legal forms spelled letter by letter (issue #111)', () => {
     // A letter outside the form, and letters that spell none.
     ['b yakovlev b v', ['b', 'yakovlev']],
     ['v v putin', ['v', 'putin']],
+    // Forms and codes the stoplist holds that no table spells by letters.
+    ['a o zvezdochka', ['zvezdochka']],
+    ['zvezdochka o o o', ['zvezdochka']],
+    ['zvezdochka u k limited', ['zvezdochka']],
+    ['а о звездочка', ['звездочка']],
+    // `de` and `des` are words of the stoplist too, but no form.
+    ['d e zvezdochka', ['d', 'e', 'zvezdochka']],
+    ['d e s international', ['d', 'e', 's', 'international']],
+    // Two letters of the three.
+    ['a o k zvezdochka', ['a', 'o', 'k', 'zvezdochka']],
+    // A stoplisted form in words goes whole, as its short form does.
+    ['rosneft public joint stock company', ['rosneft']],
+    ['open joint stock company rosneft', ['rosneft']],
+    ['acme public company limited', ['acme']],
+    ['публичное акционерное общество роснефть', ['роснефть']],
+    ['a o acme public joint stock company', ['acme']],
+    ['bank public joint stock company', ['bank']],
+    // `cv` and `zoo` are off the stoplist, and `public` outside a form is a word.
+    ['rosneft sa de cv', ['rosneft', 'cv']],
+    ['lake forest sp zoo', ['lake', 'forest', 'sp', 'zoo']],
+    ['public power company', ['public', 'power']],
+    // Nothing else to match on: never the article alone.
+    ['public joint stock company', ['public']],
+    ['the limited liability company', ['the', 'limited', 'liability', 'company']],
     // Nothing else to match on: the letters are the query.
     ['b v', ['b', 'v']],
     ['s a ltd', ['s', 'a']],
+    ['a o company', ['a', 'o']],
   ])('a completion needs a name word for these words of %j: %j', (normalized, expected) => {
     const words = completionWords(scoringQuery(tokenize(normalized)));
     expect(words.map((word) => word.text)).toEqual(expected);
   });
 
   it.each([
+    // A ship's prefix, a form off the stoplist, and one form after another.
+    ['s s megion', ['megion']],
+    ['т х мегион', ['мегион']],
+    ['trust insurance s a l', ['trust', 'insurance']],
+    ['orlanda s a de c v', ['orlanda']],
+    ['acme s a s e u', ['acme']],
+    // Letters that may be the name or an article, a lone letter, and nothing else to match on.
+    ['m s d group', ['m', 's', 'd', 'group']],
+    ['d e s international', ['d', 'e', 's', 'international']],
+    ['v megion', ['v', 'megion']],
+    ['s s', ['s']],
+    // A form off the stoplist joined or in words goes too, one after another as well.
+    ['trust insurance sal', ['trust', 'insurance']],
+    ['lake forest sp zoo', ['lake', 'forest']],
+    ['rosneft sa de cv', ['rosneft']],
+    ['milandr ek ooo', ['milandr']],
+    // `s c` inside a longer run of letters is no form, and two forms alone are the name.
+    ['m s c group', ['m', 's', 'c', 'group']],
+    ['ohg sal', ['ohg', 'sal']],
+  ])(
+    'a completion of a company’s or a vessel’s name needs these words of %j: %j',
+    (normalized, expected) => {
+      const words = completionWords(scoringQuery(tokenize(normalized)), 'form');
+      expect(words.map((word) => word.text)).toEqual(expected);
+    },
+  );
+
+  it.each([
     { label: 'letters of nested forms', make: (n: number) => 's a s '.repeat(n / 6) },
     { label: 'a letter run with no form', make: (n: number) => 's s '.repeat(n / 4) },
     { label: 'overlapping openers', make: (n: number) => 'sp z o '.repeat(n / 7) },
     { label: 'dotted forms on many lines', make: (n: number) => 'S.A.\r\n'.repeat(n / 6) },
+    { label: 'one run beside a word', make: (n: number) => `acme${' o'.repeat(n / 2)}` },
   ])(
     'reading letters as forms and initials stays linear in the name: $label',
     async ({ make }) => {

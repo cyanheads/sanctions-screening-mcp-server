@@ -55,6 +55,15 @@ export function syncStamp(state: SyncState): string {
   return state.startedAt ?? `|${state.completedAt ?? ''}`;
 }
 
+/** The stamp in the one-row `table`, or undefined when that index was never stamped or the table does not exist. */
+export function indexStamp(handle: SqliteHandle, table: string): string | undefined {
+  const exists = handle
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(table);
+  if (!exists) return;
+  return handle.prepare<{ stamp: string }>(`SELECT stamp FROM ${table} WHERE id = 1`).get()?.stamp;
+}
+
 /**
  * Whether `built`, an index stamp under the `version` build rules, records a
  * build for the run `state` describes. 0.7.0 stamped a run's indexes after its

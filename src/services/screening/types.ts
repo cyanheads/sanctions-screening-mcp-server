@@ -368,7 +368,9 @@ export type MatchType = 'exact' | 'strong' | 'approximate';
  * and a single best token-pair comparison, so any two candidates sharing one
  * exact query token both report 1.0 no matter how much of the rest of the query
  * they explain. Coverage separates those ties and is surfaced so a caller can
- * account for the resulting order.
+ * account for the resulting order. When the query holds an initial or a word of a
+ * legal form off the stoplist, how many of its own words the candidate covers
+ * separates them first (`TokenPairScores.rankWords`).
  */
 export interface QueryTokenCoverage {
   /** Query tokens matched one-to-one by distinct candidate tokens, at the applied floor, as an initial, or by sound. */
