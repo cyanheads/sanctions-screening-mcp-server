@@ -1546,7 +1546,8 @@ export class ScreeningService {
    * word by spelling when all are stoplisted; a stoplisted legal form, spelled in
    * letters or in words, needs none in a name that holds every other word exactly,
    * nor does a ship's prefix in letters or any other form in a name that is no
-   * person's and, when one word is left, has no other distinctive word.
+   * person's and, when one word is left, has no other distinctive word or holds
+   * the prefix or that form too.
    */
   private runFuzzy(
     handle: SqliteHandle,
@@ -1676,8 +1677,9 @@ export class ScreeningService {
     // Company`) may go without when the name holds every other word exactly
     // (`completionWords`): the same company listed without its form. So may a
     // ship's prefix in letters or any other form (`SAL`), in any name but a
-    // person's, one word left having to be the whole name. By similarity alone,
-    // one near word would complete it.
+    // person's, one word left having to be the whole name, unless the name holds
+    // the prefix or that form too (`S.C. Orlanda` for `S.C. Orlanda S.R.L.`). By
+    // similarity alone, one near word would complete it.
     // `scoreTokenPairs` applies the same one-to-one matching, stoplist rule
     // (without the one-letter carve-out), and sound floor to admission and the
     // surfaced coverage; what admission asks of a name is in `fuzzyGates`.
@@ -1691,7 +1693,7 @@ export class ScreeningService {
         const words = completionWords(scoring.person, letters);
         return words.length >= completionWords(native, letters).length ? words : undefined;
       };
-      // Letters beside a person's name are read as initials, beside any other as a form.
+      // Letters beside a person's name are its initials; beside any other they may also be a form.
       const besideInitials = wordsBeside('initials');
       const besideForm = wordsBeside('form');
       // One word left beside a form off the stoplist has to be the whole name: `H.K.
@@ -1699,17 +1701,13 @@ export class ScreeningService {
       const wholeName =
         besideForm?.length === 1 && completionWords(scoring.person, 'initials').length > 1;
       return {
-        completes: (kind: NameKind, nameTokens: readonly string[]) => {
-          const words = kind === 'person' ? besideInitials : besideForm;
-          return (
-            oneToOneCoverage(scoring[kind], nameTokens, args.minScore, soundKey) >= wordCount ||
-            (words !== undefined &&
-              holdsEveryWord(words, nameTokens) &&
-              (kind === 'person' ||
-                !wholeName ||
-                splitOnStoplist(nameTokens).distinctive.length === 1))
-          );
-        },
+        completes: (kind: NameKind, nameTokens: readonly string[]) =>
+          oneToOneCoverage(scoring[kind], nameTokens, args.minScore, soundKey) >= wordCount ||
+          (besideInitials !== undefined && holdsEveryWord(besideInitials, nameTokens)) ||
+          (kind !== 'person' &&
+            besideForm !== undefined &&
+            holdsEveryWord(besideForm, nameTokens) &&
+            (!wholeName || splitOnStoplist(nameTokens).distinctive.length === 1)),
         gates: fuzzyGates(normalized, native, scoring.person),
         scoring,
       };

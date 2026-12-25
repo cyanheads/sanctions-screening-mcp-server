@@ -1173,6 +1173,24 @@ describe('screenName — a legal form in words in the completion beside a strict
     expect(await ids('H.K. Trading')).toEqual(['bis_el:SYN-WKE', 'eu:SYN-TRO']);
   });
 
+  it('completes with a name that holds every word but a stoplisted form’s, a form or prefix off the stoplist among them', async () => {
+    await svc.ingestDesignations([
+      // Settles its list for each query.
+      withAliases('eu', 'SYN-SCO', 'S.C. Orlanda S.R.L.', [
+        'OHG Orlanda B.V.',
+        'M & S Orlanda S.A.',
+      ]),
+      withAliases('uk', 'SYN-SC', 'S.C. Orlanda', []),
+      withAliases('uk', 'SYN-OHG', 'OHG Orlanda', []),
+      withAliases('uk', 'SYN-MS', 'M & S Orlanda', []),
+      // The one word beside another.
+      withAliases('uk', 'SYN-OSH', 'Orlanda Shipping', []),
+    ]);
+    expect(await ids('S.C. Orlanda S.R.L.')).toEqual(['eu:SYN-SCO', 'uk:SYN-SC']);
+    expect(await ids('OHG Orlanda B.V.')).toEqual(['eu:SYN-SCO', 'uk:SYN-OHG']);
+    expect(await ids('M & S Orlanda S.A.')).toEqual(['eu:SYN-SCO', 'uk:SYN-MS']);
+  });
+
   it('completes no name on an article when every other word is the form (characterization)', async () => {
     expect(await ids('The Limited Liability Company')).toEqual(['uk:SYN-THE']);
   });
