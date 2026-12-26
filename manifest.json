@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "sanctions-screening-mcp-server",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "license": "Apache-2.0",
   "description": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
   "author": { "name": "cyanheads" },

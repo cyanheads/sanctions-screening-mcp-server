@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.1](changelog/0.9.x/0.9.1.md) — 2026-12-26
+
+Sanctions screening and GLEIF searches find dotted acronyms and give full names more weight when a query adds a place or branch.
+
 ## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-25 · ⚠️ Breaking
 
 Ships the compiled mirror CLI with a breaking XDG default path, tracks withheld list removals, and moves name matching to part-based reading and form-isolated scoring.
