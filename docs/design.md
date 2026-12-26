@@ -358,7 +358,7 @@ A hit carries its match type, the name that matched, and, when approximate, two 
 |:--|:--|:--|
 | Own word | `Rosneft`, `Oil` | Decides whether a name is returned, its score, and its place |
 | Initial | the `V.` of `V. Putin` | Stands for a word it starts |
-| Legal form, ship's prefix, country code | `PJSC`, `M/V`, `UK` | One part, however many words it is written with. Counts toward coverage only |
+| Legal form, ship's prefix, country code | `PJSC`, `M/V`, `UK` | One part, however many words it is written with. A shared form adds coverage and can lift a complete one-word name in a query mixing common and rare words |
 | Article or preposition | `al`, `of` | Counts toward coverage only |
 
 A name that holds nothing but forms, letters, and articles is compared by those.

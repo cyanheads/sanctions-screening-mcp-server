@@ -2,10 +2,9 @@
  * @fileoverview Holds one listed name to a query, both read into parts
  * (`name-reading`), and measures how alike they are.
  *
- * Only a name's own words match: they set the score, decide admission, and rank
- * first. A legal form or an article the two share counts toward the surfaced
- * coverage and orders names that are otherwise equal, so another company that
- * is only a `PJSC` too never stands beside the one that was asked for.
+ * Shared forms and articles count toward coverage. When the query mixes common
+ * and rare words, a shared form can also lift a complete one-word name above a
+ * match on a rare place alone, as in `PJSC Gazprom` for `Gazprom PAO Singapore`.
  * @module services/screening/name-scoring
  */
 

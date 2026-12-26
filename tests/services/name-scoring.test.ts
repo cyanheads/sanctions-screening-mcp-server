@@ -31,7 +31,7 @@ const match = (query: string, name: string, options: Options = {}) => {
 };
 const person = { owner: 'person' } as const;
 
-describe('a legal form neither finds, scores, nor ranks a name', () => {
+describe('legal forms in name matching and scoring', () => {
   const FORMS = [
     'PJSC',
     'P.J.S.C.',
