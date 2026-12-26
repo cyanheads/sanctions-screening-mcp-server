@@ -3,13 +3,15 @@
  * @fileoverview sanctions-screening-mcp-server MCP server entry point. Wires the
  * screening service (which owns the local SQLite + FTS5 mirrors), registers the
  * eight screening/resolution tools, three URI resources, and the counterparty
- * vetting prompt, and schedules the mirror refresh on HTTP deployments. The
- * full-corpus mirror init runs out-of-band via `bun run mirror:init`.
+ * vetting prompt, and schedules the mirror refresh on HTTP deployments.
+ * `sanctions-screening-mcp-server mirror <init|refresh|verify|seed>` runs the
+ * mirror's lifecycle commands instead of starting the server.
  * @module index
  */
 
 import { createApp } from '@cyanheads/mcp-ts-core';
 import { config } from '@cyanheads/mcp-ts-core/config';
+import { runMirrorCli } from './cli/mirror.js';
 import { allPromptDefinitions } from './mcp-server/prompts/definitions/index.js';
 import { SERVER_INSTRUCTIONS } from './mcp-server/server-instructions.js';
 import {
@@ -20,6 +22,13 @@ import {
   getScreeningService,
   initScreeningService,
 } from './services/screening/screening-service.js';
+
+/**
+ * `process.argv` is `[runtime, entry, ...args]` under Node, Bun, `npx`, and a client
+ * config naming `dist/index.js`. No packaged launch passes a positional argument, so
+ * only a person or a scheduler reaches this branch.
+ */
+if (process.argv[2] === 'mirror') process.exit(await runMirrorCli(process.argv.slice(3)));
 
 const tools: typeof import('./mcp-server/tools/definitions/index.js').allToolDefinitions = [];
 const resources: typeof import('./mcp-server/resources/definitions/index.js').allResourceDefinitions =
@@ -53,7 +62,7 @@ await createApp({
   landing: {
     requireAuth: false,
     tagline:
-      'Screen eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and resolve GLEIF entities offline. A screening aid, not a compliance determination. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.',
+      'Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies in GLEIF. A screening aid, not a compliance determination. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.',
     links: [
       {
         label: 'OFAC Sanctions List Service',
@@ -80,7 +89,7 @@ await createApp({
     resources.push(...allResourceDefinitions);
     initScreeningService();
     // HTTP deployments refresh on a cron: the sanctions lists, then the GLEIF
-    // deltas. stdio operators run `bun run mirror:refresh` out-of-band, where a
+    // deltas. stdio operators run `mirror refresh` out-of-band, where a
     // cron would be redundant and could collide with a manual run.
     if (config.mcpTransportType === 'http') await scheduleSanctionsRefresh();
   },

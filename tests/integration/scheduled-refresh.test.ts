@@ -8,7 +8,7 @@
  * stalls mid-body ends the run as a failure the scheduler logs, and the next
  * tick runs instead of being skipped as an overlap (issue #43). After the
  * sanctions lists, the same run applies the GLEIF delta windows its checkpoint
- * calls for, under the same bound; a gap that needs `mirror:init` is logged and
+ * calls for, under the same bound; a gap that needs `mirror init` is logged and
  * never attempted in-process (issue #49).
  * @module tests/integration/scheduled-refresh.test
  */
@@ -38,7 +38,7 @@ import {
   ScheduledRefreshProcess,
   scheduledRefreshProcess,
 } from '@/services/screening/scheduled-refresh-process.js';
-import { NAME_TABLE } from '@/services/screening/schema.js';
+import { LEI_NAME_NORMALIZED_INDEX, NAME_TABLE } from '@/services/screening/schema.js';
 import {
   deltaFiles,
   type GleifStandIn,
@@ -504,7 +504,7 @@ describe('scheduled refresh — the GLEIF leg', () => {
     expect(await harness.service.sanctionsReadiness()).toMatchObject({ ready: true });
   });
 
-  it('logs a gap that needs mirror:init and attempts nothing in-process', async () => {
+  it('logs a gap that needs mirror init and attempts nothing in-process', async () => {
     await seedGleif({ lei2: '2026-08-01T00:00:00Z', rr: '2026-08-01T00:00:00Z' });
     const errors = vi.spyOn(logger, 'error');
     const warnings = vi.spyOn(logger, 'warning');
@@ -513,7 +513,7 @@ describe('scheduled refresh — the GLEIF leg', () => {
     await job().task.execute();
 
     const logged = [...errors.mock.calls, ...warnings.mock.calls].map(([message]) => message);
-    expect(logged.some((message) => String(message).includes('mirror:init'))).toBe(true);
+    expect(logged.some((message) => String(message).includes('mirror init'))).toBe(true);
     expect(logged).not.toContain(`Job '${SANCTIONS_REFRESH_JOB}' failed.`);
     expect(gleif.requested.filter((path) => path.endsWith('-full.xml'))).toEqual([]);
     expect(await legalName()).toBe('A OLD');
@@ -535,5 +535,23 @@ describe('scheduled refresh — the GLEIF leg', () => {
       expect.anything(),
     );
     expect(await legalName()).toBe('A RENAMED');
+  });
+
+  it('builds the missing GLEIF name indexes by hand while a list is down, and never on the schedule', async () => {
+    await seedGleif({ lei2: STARTS.LastDay, rr: STARTS.LastDay, repex: STARTS.LastDay });
+    process.env.UN_SC_URL = `${process.env.UN_SC_URL ?? ''}.missing`;
+    resetServerConfig();
+    const { service } = harness;
+    (await service.leiEntities.raw()).exec(`DROP INDEX IF EXISTS ${LEI_NAME_NORMALIZED_INDEX}`);
+    const refresh = (loadMissingExceptions: boolean) =>
+      refreshMirrors(service, longRunSignal(1), {
+        context: requestContextService.createRequestContext({ operation: 'test' }),
+        loadMissingExceptions,
+      });
+
+    await expect(refresh(false)).rejects.toThrow(/\bun\b/);
+    expect(await service.leiExactNamesIndexed()).toBe(false);
+    await expect(refresh(true)).rejects.toThrow(/\bun\b/);
+    expect(await service.leiExactNamesIndexed()).toBe(true);
   });
 });

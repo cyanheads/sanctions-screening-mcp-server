@@ -64,16 +64,35 @@ import {
   walkDesignations,
 } from '@/services/screening/index-build.js';
 import {
+  buildPartsFtsMatch,
+  holdsEveryPart,
+  letterPhrases,
+  type NameOwner,
+  type NamePart,
+  type NameReading,
+  partTexts,
+  readName,
+  romanizedFtsMatch,
+} from '@/services/screening/name-reading.js';
+import {
+  matchName,
+  type NameMatch,
+  type PreparedName,
+  prepareName,
+  type SoundKey,
+  soundKeys,
+} from '@/services/screening/name-scoring.js';
+import {
   createSanctionsSync,
   type DeferredColumns,
   type DeferredDesignationFields,
   type HarvestOutcome,
-  type SanctionsIngester,
 } from '@/services/screening/sanctions-ingest.js';
 import {
   createLeiNameNormalizedIndex,
   DESIGNATION_RELATIONSHIP_TABLE,
   DESIGNATION_TABLE,
+  designationAuxSchemaIncomplete,
   designationStoreSpec,
   dropNameIndex,
   ensureDesignationAuxSchema,
@@ -107,30 +126,12 @@ import {
 } from '@/services/screening/source-harvest.js';
 import {
   buildFtsMatch,
-  buildLegalFormFtsMatch,
   comparisonForms,
-  completionWords,
   deletionSignatures,
   doubleMetaphone,
   fold,
   hasOtherScriptLetter,
-  holdsEveryWord,
-  jaroWinkler,
-  legalFormReadings,
-  lengthRatio,
-  nativeQuery,
-  nativeWords,
-  oneToOneCoverage,
-  queryWords,
-  type ScoringToken,
-  scoreTokenPairs,
-  scoringQuery,
-  soundKeys,
-  splitOnStoplist,
-  type TokenPairScores,
   tokenize,
-  withoutOpenings,
-  wordsBesideForm,
 } from '@/services/screening/text-matching.js';
 import type {
   DesignationPayload,
@@ -149,7 +150,6 @@ import type {
   NormalizedLeiEntity,
   NormalizedLeiRelationship,
   NormalizedReportingException,
-  QueryTokenCoverage,
   ReportingExceptionChange,
   ScreeningHit,
   SourceCode,
@@ -239,7 +239,7 @@ export interface ScreenNameResult {
    * strict found nothing on or reached only by reading letters as a legal form
    * (`S.A.` as `SA`), plus the UK and UN lists for a query holding a letter
    * outside the Latin script, whose candidates are kept only when they give every
-   * distinctive query word a word of their own — and, for a query with a
+   * own word of the query a word of its own — and, for a query with a
    * romanization, every other list strict found something on, whose names are
    * kept only when one of their forms holds a whole romanized word for each
    * native word.
@@ -292,7 +292,10 @@ export interface ResolveEntityResult {
    * transliterated name could not be found.
    */
   alternateNamesIndexed: boolean;
-  /** Strict candidates excluded by an active registration-status filter. */
+  /**
+   * The strict candidates an active registration-status filter hides, when it leaves
+   * no strict candidate, or leaves none of that exact name and hides one.
+   */
   excludedStrict?: {
     count: number;
     countBasis: CountBasis;
@@ -422,18 +425,17 @@ interface LeiNameRow {
 }
 
 /**
- * Minimum folded-length ratio (shorter / longer) for a candidate to be admitted on
- * WHOLE-STRING Jaro-Winkler similarity alone — see {@link ScreeningService.admitFuzzy}.
- * Jaro-Winkler's shared-prefix boost inflates a short string that is a bare
- * (near-)prefix of a much longer one, so whole-string similarity is trustworthy on
- * its own only when the two strings are of comparable length. Grounded in the live
- * mirror: prefix-inflation false positives sit at ratio ≤ 0.375, genuine spacing/
- * concatenation variants (the recall the whole-string arm exists for) at ≥ 0.83 —
- * 0.5 sits in that gap with wide margin on both sides. A structural property of the
- * metric, not a per-deployment tuning surface, so it is a documented constant rather
- * than a config knob.
+ * A word that more names than this hold is common: beside another word it says
+ * little of which party is meant. It is about 2 names in 1,000 of the lists', and
+ * takes in 126 words, from `abu` (1,722 names), `ali` (1,446), and `group` (966)
+ * down to `oil` (313) and `energy` (247), and no surname as rare as `petrov` (58).
+ * At 400, `oil` is not common and `Fidesys Oil Group` misses Fidesys; at 100, a
+ * query for an unlisted name returns a fifth more for nothing found.
  */
-const WHOLE_STRING_MIN_LENGTH_RATIO = 0.5;
+const COMMON_WORD_NAMES = 200;
+
+/** The same share of the GLEIF names, counted from its entities, on a mirror large enough. */
+const COMMON_LEI_WORD_SHARE = 1 / 500;
 
 /**
  * The most name rows the strict LEI scan reads, and the most the exact-name
@@ -457,7 +459,7 @@ const LEGACY_LEI_FUZZY_ROWS_PER_PREFIX = 200;
 
 /**
  * The most `LIKE` lookups one legal-name LEI fuzzy pass runs: the query's
- * distinct distinctive-word prefixes in the order their words appear, up to
+ * distinct own-word prefixes in the order their words appear, up to
  * this many. A prefix in fewer than {@link LEGACY_LEI_FUZZY_ROWS_PER_PREFIX}
  * names reads all ~3.4M rows of `lei_entity` before its limit can stop it —
  * 1.2–1.7 s each on the 2026-10-03 GLEIF mirror, on the request thread — so an
@@ -481,8 +483,8 @@ interface BoundedScan<T> {
 /** An approximate match beside the count that ranks it, which is dropped before a result is returned. */
 interface Ranked<T> {
   readonly match: T;
-  /** `TokenPairScores.rankWords` of the matched name. */
-  readonly rankWords: number;
+  /** How the name it matched on measures. */
+  readonly name: NameMatch;
 }
 
 /** A fuzzy pass: its hits plus whether the candidate bound cut its pool. */
@@ -633,12 +635,15 @@ export class ScreeningService {
       });
       const due = stale();
       /**
-       * A check that has to rebuild takes the write lock before it reads. Two
+       * A check that has to write takes the write lock before it reads. Two
        * processes checking one file then queue, and the second finds the first's
-       * stamp; a transaction that read first would fail on that commit the moment
-       * it wrote. A check with nothing to rebuild takes no lock.
+       * stamp or column; a transaction that read first would fail on that commit
+       * the moment it wrote. A check with nothing to write takes no lock.
        */
-      const mode = due.identifiers || due.names ? 'immediate' : 'deferred';
+      const mode =
+        due.identifiers || due.names || designationAuxSchemaIncomplete(raw)
+          ? 'immediate'
+          : 'deferred';
       const { identifiers: identifiersRebuilt, names: namesRebuilt } = raw.transaction(() => {
         const now = stale();
         if (now.identifiers) rebuildIdentifierIndex(raw, state);
@@ -669,7 +674,7 @@ export class ScreeningService {
    * A mirror that holds no entity yet has its name index complete by definition,
    * and every write from here on keeps it so, so the first open records that
    * build. A mirror an earlier release populated gains the tables empty and no
-   * record: its index is built by the next golden-copy load (`mirror:init`).
+   * record: its index is built by the next golden-copy load (`mirror init`).
    */
   private async leiHandle(): Promise<SqliteHandle> {
     const raw = await this.leiMirror.raw();
@@ -686,12 +691,12 @@ export class ScreeningService {
     return raw;
   }
 
-  /** The sanctions designation mirror (for sync lifecycle scripts). */
+  /** The sanctions designation mirror (for the mirror commands). */
   get designations(): Mirror {
     return this.designationMirror;
   }
 
-  /** The GLEIF entity mirror (for sync lifecycle scripts). */
+  /** The GLEIF entity mirror (for the mirror commands). */
   get leiEntities(): Mirror {
     return this.leiMirror;
   }
@@ -707,7 +712,7 @@ export class ScreeningService {
    * rows, not the ones they replaced. A list the run never finished — the one a
    * caller abort interrupted, and every one after it — keeps what it had. A run
    * whose lease was taken over records nothing. The one entry point for
-   * `mirror:init`, `mirror:refresh`, and the HTTP refresh cron.
+   * `mirror init`, `mirror refresh`, and the HTTP refresh cron.
    *
    * @throws The sync's failure (one error naming every source that failed, or the
    *   caller's abort), or the rebuild's own failure, which replaces it.
@@ -1103,7 +1108,7 @@ export class ScreeningService {
   /**
    * Mark the sanctions mirror's sync state complete (sets `completedAt`/`total`),
    * so the read path's `ready()` gate opens. The MirrorService `runSync` path
-   * sets this automatically; the fixture-seed and lifecycle-rebuild paths call it
+   * sets this automatically; the fixture-seed and rebuild paths call it
    * explicitly after a direct ingest.
    */
   async markSanctionsReady(total: number): Promise<void> {
@@ -1179,7 +1184,7 @@ export class ScreeningService {
 
   /**
    * Build the exact-name index strict resolution reads first, in one pass over
-   * `lei_name`; a no-op once built. Run by the mirror scripts and the fixture
+   * `lei_name`; a no-op once built. Run by the mirror commands and the fixture
    * seed — never on open or by a request, since on full GLEIF it reads every name.
    */
   async indexLeiExactNames(): Promise<void> {
@@ -1227,6 +1232,15 @@ export class ScreeningService {
   }
 
   /**
+   * True when the typo index {@link indexLeiFuzzyNames} builds covers the names
+   * stored now. Without it a company search still runs, but misses a name whose
+   * first three letters are misspelled.
+   */
+  async leiFuzzyNamesIndexed(): Promise<boolean> {
+    return leiSignaturesIndexed(await this.leiHandle());
+  }
+
+  /**
    * Record that a GLEIF golden-copy load has started: the checkpoint is cleared, so
    * a load that never finishes leaves nothing for a refresh to apply deltas onto.
    * `completedAt` and `total` are durable in the store, so the mirror stays ready —
@@ -1241,9 +1255,9 @@ export class ScreeningService {
 
   /**
    * Load a synthetic fixture into both mirrors, build the exact-name index as the
-   * mirror scripts do, and mark them ready, reporting exceptions and entity status
+   * mirror commands do, and mark them ready, reporting exceptions and entity status
    * recorded as loaded. For tests and a quick local smoke run — NOT the real corpus, which
-   * loads via `mirror:init`.
+   * loads via `mirror init`.
    */
   async seedFixtures(fixtures: {
     designations: NormalizedDesignation[];
@@ -1270,13 +1284,13 @@ export class ScreeningService {
   /**
    * Screen a name against the loaded sanctions lists. Strict mode runs exact
    * then all-tokens-present (FTS5), a legal form counting in any spelling of
-   * the same form (`LEGAL_FORM_SPELLINGS`). A fuzzy pass adds Jaro-Winkler + phonetic
+   * the same form (`legal-forms`). A fuzzy pass adds Jaro-Winkler + phonetic
    * scoring against the per-alias index: over every selected list in fuzzy mode,
    * or in strict mode when no strict hit settles one ({@link runStrict}), and otherwise
    * over just the lists strict found nothing on or reached only by reading letters
    * as a legal form — and the UK and UN lists either way for a query holding a
    * letter outside the Latin script — keeping only the candidates that give every
-   * distinctive query word a word of their own, by spelling or by sound (see
+   * own word of the query a word of its own, by spelling or by sound (see
    * {@link ScreenNameResult.fuzzySources}). Beside them, a strict screen of a
    * query with a romanization reads every other list strict found something on
    * for the names holding a whole romanized word for each native word
@@ -1302,6 +1316,7 @@ export class ScreeningService {
     // legal form matching any spelling of the same form.
     const { hits: strictHits, settledSources } = this.runStrict(handle, {
       normalizedQuery,
+      query: opts.query,
       sourceFilter,
       typeFilter,
     });
@@ -1330,7 +1345,7 @@ export class ScreeningService {
             ? []
             : selected.filter((code) => !settled.has(code));
     // A completion beside a settled list keeps only the candidates that give every
-    // distinctive query word a word of their own, by spelling or by sound — the
+    // own word of the query a word of its own, by spelling or by sound — the
     // fuzzy analogue of strict's all-tokens rule: the same name, spelled
     // differently, on a list strict missed. Hits that only read letters as a legal
     // form leave the pass whole: `Tupolev AS` meets `Tupolev, a. s.`, and the Tupolev
@@ -1368,7 +1383,6 @@ export class ScreeningService {
         ? this.runRomanizedRead(handle, {
             rawQuery: opts.query,
             queryTokens,
-            romanizedTokens,
             sources: romanizedSources,
             typeFilter,
             minScore,
@@ -1428,7 +1442,7 @@ export class ScreeningService {
   /**
    * Strict pass: every name holding every query token, exact (normalized
    * equality) or strong, and every name one of whose legal-form readings
-   * ({@link legalFormReadings}) holds every token of one of the query's, strong —
+   * ({@link readName}) holds every token of one of the query's, strong —
    * a legal form present in any spelling of the same form. Unbounded — the most
    * common token on the lists reaches 6,940 of 102,467 alias rows — so the set it
    * returns is the whole strict set.
@@ -1443,6 +1457,7 @@ export class ScreeningService {
     handle: SqliteHandle,
     args: {
       normalizedQuery: string;
+      query: string;
       sourceFilter: string;
       typeFilter: string;
     },
@@ -1476,45 +1491,57 @@ export class ScreeningService {
       settledSources.add(hit.source);
     }
 
-    // Then the names a legal-form spelling alone keeps out. The query and each
-    // name are read the same way: a public-company spelling of PLC reads as
-    // `plc` in one reading and word by word in another, and `S.A.` as `sa` and
-    // as two initials. The widened expression reaches every spelling of each form
-    // in any query reading, a multi-word one only as adjacent words; a name it
-    // reaches is kept only when
-    // one of its readings holds every token of one query reading, so a word
-    // inside a longer form (`company` in `joint stock company`) never stands in
-    // for the form, and no reading borrows a token from another. So
-    // `Public Company Limited` meets a `PLC` query and a `Ltd` one, never
-    // `PLC Ltd`, and the query `X Public Company Limited` meets `X PLC` and
-    // `X Public Co Ltd` alike. A person has no legal form, so letters on either
-    // side of a person's name are initials: `S.A. Hassan` never meets `Sa'id Hassan`.
+    // Then the names that hold every part of the query but spell one otherwise: a
+    // legal form in another spelling, or separate letters joined (see `name-reading`).
+    // Whether letters are initials turns on whose name it is, so the query and the
+    // name are read alike, both as a person's or both as anything else's.
     // Designations the query's own tokens already reached keep that hit as is.
-    const queryReadings = {
-      form: legalFormReadings(args.normalizedQuery),
-      initials: legalFormReadings(args.normalizedQuery, 'initials'),
+    const queries = {
+      person: readName(args.query, 'person'),
+      entity: readName(args.query, 'entity'),
     };
-    const widened = queryReadings.form
-      .flatMap((reading) => buildLegalFormFtsMatch(reading) ?? [])
-      .map((expression) => `(${expression})`)
-      .join(' OR ');
-    /** Whether a name and the query meet when both read letters as `letters` says. */
-    const meets = (name: string, letters: 'form' | 'initials') =>
-      legalFormReadings(name, letters).some((reading) => {
-        const nameForms = new Set(reading);
-        return queryReadings[letters].some((query) => query.every((token) => nameForms.has(token)));
-      });
-    if (widened) {
-      for (const row of namesMatching.all(widened)) {
-        const held = byDesignation.has(row.designation_id);
-        const source = row.source as SourceCode;
-        if (held && settledSources.has(source)) continue;
-        const withoutLetters = meets(row.normalized, 'initials');
-        if (withoutLetters) settledSources.add(source);
-        if (held) continue;
-        if (withoutLetters || (row.entity_type !== 'person' && meets(row.normalized, 'form'))) {
-          byDesignation.set(row.designation_id, this.rowToHit(row, 'strong'));
-        }
+    const meets = (name: NameReading, owner: NameOwner) => {
+      const held = partTexts(name);
+      return queries[owner].parts.every(({ text }) => held.has(text));
+    };
+    /**
+     * Whether they meet without reading separate letters as a form or as 2-letter
+     * initials, on either side. Checked both under `'person'` (so an organization
+     * named after initials, `A.S. Yakovlev Works`, still meets `S. Yakovlev Works`)
+     * and under `ownersOf(row.entity_type)` (so a non-form 3+ letter dotted acronym,
+     * `S.M.G.`, settles its list while `S.A.` / `a. s.` / `V.V.` stay unsettled).
+     */
+    const inWords = ({ parts }: NameReading) =>
+      parts.every(
+        (part) => !part.spelledInLetters && !(part.kind === 'letter' && part.tokenCount > 1),
+      );
+    const queryInWords = {
+      person: inWords(queries.person),
+      entity: inWords(queries.entity),
+    };
+    const widened = buildPartsFtsMatch(queries.entity);
+    for (const row of widened ? namesMatching.all(widened) : []) {
+      const held = byDesignation.has(row.designation_id);
+      const source = row.source as SourceCode;
+      if (held && settledSources.has(source)) continue;
+      const owners = ownersOf(row.entity_type);
+      const readings: Partial<Record<NameOwner, NameReading>> = {};
+      const readingOf = (owner: NameOwner) => {
+        readings[owner] ??= readName(row.name, owner, row.normalized);
+        return readings[owner];
+      };
+      const matchesInWords = (owner: NameOwner) => {
+        if (!queryInWords[owner]) return false;
+        const name = readingOf(owner);
+        return inWords(name) && meets(name, owner);
+      };
+      const withoutLetters =
+        matchesInWords('person') ||
+        owners.some((owner) => owner !== 'person' && matchesInWords(owner));
+      if (withoutLetters) settledSources.add(source);
+      if (held) continue;
+      if (withoutLetters || owners.some((owner) => meets(readingOf(owner), owner))) {
+        byDesignation.set(row.designation_id, this.rowToHit(row, 'strong'));
       }
     }
     // Exact hits first, then strong; designation identity breaks same-band ties.
@@ -1527,27 +1554,18 @@ export class ScreeningService {
   }
 
   /**
-   * Fuzzy pass over the name index. Every distinct query-token prefix and every
-   * query word's phonetic key is a blocking key: a prefix reaches the names with
-   * a token, or an unsegmented-script suffix, that opens with it — the
-   * Jaro-Winkler-near variants (Volkov/Volkow) — and a phonetic key reaches the
-   * names with a word of that key — the transliteration-class variants
-   * (Mohammed/Muhammad share MHMT) whose Jaro-Winkler is low. Each list in
-   * `sources` is pooled on its own: a key's block on a list is the names the key
-   * matches there under the request's type filter, and {@link poolCandidates}
-   * pools each list's blocks under a budget of its own. A list's pool depends
-   * only on the query, that list, and the type filter — never on table order,
-   * and never on which other lists were selected, whose blocks would otherwise
-   * share the budget and push a block that fits on its own list out of the
-   * pool. A stoplisted word (`FUZZY_STOPLIST`) keys no block of its own; its
-   * prefix only pairs with a block that did not fit. With `fullCoverage`, a
-   * candidate must also give every distinct distinctive query word a name word
-   * of its own, by spelling or by sound ({@link oneToOneCoverage}), and every
-   * word by spelling when all are stoplisted; a stoplisted legal form, spelled in
-   * letters or in words, needs none in a name that holds every other word exactly,
-   * nor does a ship's prefix in letters or any other form in a name that is no
-   * person's and, when one word is left, has no other distinctive word or holds
-   * the prefix or that form too.
+   * Fuzzy pass over the name index. The query's own words block its candidates
+   * ({@link blockingWords}): a word's prefix reaches the names with a word, or an
+   * unsegmented-script suffix, that opens with it (Volkov/Volkow), and its phonetic
+   * key the names with a word of that key (Mohammed/Muhammad), whose Jaro-Winkler
+   * is low. Forms and articles key no block; their prefixes only narrow one that
+   * did not fit. Each list in `sources` is pooled on its own, so its pool depends
+   * on the query, the list, and the type filter alone, never on table order or on
+   * which other lists were selected.
+   *
+   * {@link matchName} admits and measures each candidate. With `fullCoverage`, one
+   * is kept only when every own word of the query has a word of its own in the
+   * name (`NameMatch.complete`): the same name, spelled otherwise.
    */
   private runFuzzy(
     handle: SqliteHandle,
@@ -1560,28 +1578,19 @@ export class ScreeningService {
       typeFilter: string;
     },
   ): FuzzyPass<Ranked<ScreeningHit>> {
-    const { distinctive, stoplisted } = splitOnStoplist(args.queryTokens);
+    const queries = readQuery(args.rawQuery, (word) => this.isCommon(handle, word));
+    const { published, romanized, beside } = blockingWords(queries, args.queryTokens);
     const blockingKeys = [
-      ...blockingPrefixes(distinctive).map(prefixKey),
-      ...doubleMetaphone(distinctive.join(' '))
-        .split(' ')
-        .filter(Boolean)
-        .map((key) => `phonetic : "${key}"`),
+      ...blockingPrefixes(published).map(prefixKey),
+      ...letterPhrases(published).map((phrase) => `normalized : "${phrase}"`),
+      ...phoneticKeys(published).map((key) => `phonetic : "${key}"`),
     ];
-    const partners = blockingPrefixes(stoplisted).map(prefixKey);
-    const queryForms = comparisonForms(args.rawQuery);
-    const supplementaryTokens = queryForms.flatMap(
-      (form) => splitOnStoplist(tokenize(form)).distinctive,
-    );
+    const partners = blockingPrefixes(beside).map(prefixKey);
+    const supplementary = [...published, ...romanized];
     const supplementKeys = [
-      ...blockingPrefixes(supplementaryTokens).map(
-        (prefix) => `comparison_normalized : "${prefix}"*`,
-      ),
-      ...doubleMetaphone(supplementaryTokens.join(' '))
-        .split(' ')
-        .filter(Boolean)
-        .map((key) => `comparison_phonetic : "${key}"`),
-      ...deletionSignatures(supplementaryTokens).map(signatureKey),
+      ...blockingPrefixes(supplementary).map((prefix) => `comparison_normalized : "${prefix}"*`),
+      ...phoneticKeys(supplementary).map((key) => `comparison_phonetic : "${key}"`),
+      ...deletionSignatures(supplementary).map(signatureKey),
     ];
     // One read per key, or pair of keys, serves every list: the names it matches
     // on the selected lists, each joined to its designation — in that order, so
@@ -1651,126 +1660,32 @@ export class ScreeningService {
       .all(JSON.stringify([...pooled]))
       .sort((a, b) => a.rowid - b.rowid);
 
-    // Pooling only seeds candidates; admission is decided here.
-    //
-    // The surfaced `score` stays a RAW Jaro-Winkler measurement — the max of the
-    // whole-string similarity and the single best token-pair similarity — never a
-    // blended/averaged composite. Admission is a SEPARATE gate (`admitFuzzy`): the
-    // raw score must clear `minScore` AND the candidate must explain enough of the
-    // query, so one strong token pair (e.g. `nonexistent` ~ a short `Noni` alias)
-    // can't carry an otherwise-unrelated multi-token query. Transliteration
-    // variants (their significant tokens each score high) and word-order swaps (all
-    // tokens present) stay admitted; a high explicit `minScore` still suppresses
-    // uniformly; single-token queries are unchanged (the floor alone governs).
-    //
-    // A word covered by sound alone (`soundKeys`: `gaddafi`/`qadhafi`, Jaro-Winkler
-    // 0.8095) counts toward the surfaced coverage and the completion's every-word
-    // rule, never toward admission, so it only completes a candidate the spelled
-    // words admit. Keys are memoized for the pass: thousands of names share tokens.
-    //
-    // The completion's every-word rule is `oneToOneCoverage`: each distinct
-    // distinctive word takes a name word of its own, a stoplisted name word only
-    // when identical or for a one-letter word, and a sound match only at
-    // SOUND_MIN_SIMILARITY or above. A romanized token's word is the native word
-    // it romanizes (`nativeWords`), so `Мэр Мер`, romanized `mer mer`, needs two.
-    // A stoplisted legal form in letters (`B.V.`) or in words (`Public Joint Stock
-    // Company`) may go without when the name holds every other word exactly
-    // (`completionWords`): the same company listed without its form. So may a
-    // ship's prefix in letters or any other form (`SAL`), in any name but a
-    // person's, one word left having to be the whole name, unless the name holds
-    // the prefix or that form too (`S.C. Orlanda` for `S.C. Orlanda S.R.L.`). By
-    // similarity alone, one near word would complete it.
-    // `scoreTokenPairs` applies the same one-to-one matching, stoplist rule
-    // (without the one-letter carve-out), and sound floor to admission and the
-    // surfaced coverage; what admission asks of a name is in `fuzzyGates`.
+    // Pooling only seeds candidates; `matchName` decides admission. Every admitted
+    // name counts, since a cut here would leave scored matches no offset could
+    // reach, and the best-ranked name of a designation stands for it.
     const soundKey = soundKeys();
-    const native = nativeQuery(args.rawQuery);
-    const queries = scoringForms(args.rawQuery, args.queryTokens).map(({ normalized, scoring }) => {
-      // A comparison form needs as many words as the query: a romanization that
-      // drops one (`ъ` alone) never completes on fewer.
-      const wordCount = Math.max(queryWords(scoring.person).length, queryWords(native).length);
-      const wordsBeside = (letters: 'form' | 'initials') => {
-        const words = completionWords(scoring.person, letters);
-        return words.length >= completionWords(native, letters).length ? words : undefined;
-      };
-      // Letters beside a person's name are its initials; beside any other they may also be a form.
-      const besideInitials = wordsBeside('initials');
-      const besideForm = wordsBeside('form');
-      // One word left beside a form off the stoplist has to be the whole name: `H.K.
-      // Trading` and `OHG Holding` are names of their own, and not every `… Trading`.
-      const wholeName =
-        besideForm?.length === 1 && completionWords(scoring.person, 'initials').length > 1;
-      return {
-        completes: (kind: NameKind, nameTokens: readonly string[]) =>
-          oneToOneCoverage(scoring[kind], nameTokens, args.minScore, soundKey) >= wordCount ||
-          (besideInitials !== undefined && holdsEveryWord(besideInitials, nameTokens)) ||
-          (kind !== 'person' &&
-            besideForm !== undefined &&
-            holdsEveryWord(besideForm, nameTokens) &&
-            (!wholeName || splitOnStoplist(nameTokens).distinctive.length === 1)),
-        gates: fuzzyGates(normalized, native, scoring.person),
-        scoring,
-      };
-    });
-    // Best alias per designation, every admitted one, since a cut here would leave
-    // scored matches no offset could reach. Two aliases of one designation can tie
-    // on score, so the rank picks the one that explains the most of the query — the
-    // surfaced matchedName/score/coverage then describe one alias.
     const byDesignation = new Map<string, Ranked<ScreeningHit>>();
     for (const row of rows) {
-      const names = comparisonForms(row.name).map((normalized) => ({
-        normalized,
-        tokens: tokenize(normalized),
-      }));
-      const kind = nameKind(row.entity_type);
-      for (const query of queries) {
-        const scoring = query.scoring[kind];
-        const gate = query.gates[kind];
-        for (const name of names) {
-          if (args.fullCoverage && !query.completes(kind, name.tokens)) continue;
-          const pairs = scoreTokenPairs(scoring, name.tokens, args.minScore, soundKey);
-          const wholeScore = jaroWinkler(gate.normalized, name.normalized);
-          if (!this.admitFuzzy(gate, name.normalized, { ...pairs, wholeScore }, args.minScore)) {
-            continue;
-          }
-          keepBest(byDesignation, row.designation_id, {
-            match: this.approximateHit(
-              row,
-              { tokenScore: pairs.best, wholeScore },
-              {
-                covered: pairs.covered,
-                phonetic: pairs.phonetic,
-                total: args.queryTokens.length,
-              },
-            ),
-            rankWords: pairs.rankWords,
-          });
-        }
-      }
+      const match = this.matchRow(queries, row, args.minScore, soundKey);
+      if (!match || (args.fullCoverage && !match.complete)) continue;
+      keepBest(byDesignation, row.designation_id, {
+        match: this.approximateHit(row, match, args.queryTokens.length),
+        name: match,
+      });
     }
     return { hits: [...byDesignation.values()], poolBounded };
   }
 
   /**
-   * The romanized read: on each list in `sources`, every name with a comparison
-   * form (the fold, or a Russian-alphabet name's romanization) holding a whole
-   * word for each word of `romanizedTokens` — the query's romanization — legal
-   * forms and function words included. It is strict's all-tokens rule over
-   * romanizations, by exact spelling ({@link holdsEveryWord}): no prefix term, no
-   * similarity, no sound, so `integral` never reaches `international`, `ao` never
-   * stands in for `joint stock company`, and the fuzzy pass's admission routes
-   * never apply. Identical words count once, as strict reads them, and a romanized
-   * word is the native word it spells (`nativeWords`), so `Мэр Мер`, romanized
-   * `mer mer`, reads `Mer Mer`, never `Mer Trading`. One FTS `AND` of the distinct
-   * romanized words over `comparison_normalized`, every form of a name joined,
-   * finds the names; each form is then held to the words on its own.
-   * Unbounded, like strict, so it never makes a count a lower bound.
+   * The romanized read: on each list in `sources`, every name holding every part of
+   * the query's romanization, by exact spelling ({@link holdsEveryPart}). It is
+   * strict's rule over romanizations: no prefix, no similarity, no sound, so
+   * `integral` never reaches `international`. Unbounded, like strict, so it never
+   * makes a count a lower bound. `Мэр Мер`, romanized `mer mer`, is two words and
+   * asks for two.
    *
-   * A name it returns is `approximate`, scored as the fuzzy pass scores a
-   * candidate: the best of every query comparison form against every comparison
-   * form of the name, by raw score, then coverage (see {@link compareFuzzyRank}),
-   * the first-written name of a designation winning a tie. A designation in
-   * `strictIds` keeps its strict hit, so its names are never scored.
+   * A name it returns is `approximate`, scored as the fuzzy pass scores one. A
+   * designation in `strictIds` keeps its strict hit.
    */
   private runRomanizedRead(
     handle: SqliteHandle,
@@ -1778,17 +1693,13 @@ export class ScreeningService {
       rawQuery: string;
       minScore: number;
       queryTokens: string[];
-      romanizedTokens: string[];
       sources: SourceCode[];
       strictIds: ReadonlySet<string>;
       typeFilter: string;
     },
   ): Ranked<ScreeningHit>[] {
-    // Each word quoted as an FTS string, a `"` inside one doubled, so no word reads
-    // as an operator; the parentheses hold every word to the one column.
-    const terms = [...new Set(args.romanizedTokens)]
-      .map((word) => `"${word.replaceAll('"', '""')}"`)
-      .join(' AND ');
+    const queries = readQuery(args.rawQuery, (word) => this.isCommon(handle, word));
+    // The parentheses hold every word to the one column, each form of a name joined.
     const rows = handle
       .prepare<NameJoinRow & { rowid: number }>(
         `SELECT n.rowid AS rowid, ${NAME_JOIN_COLUMNS}
@@ -1797,113 +1708,53 @@ export class ScreeningService {
          CROSS JOIN designation d ON d.id = n.designation_id
          WHERE ${NAME_SUPPLEMENT_FTS_TABLE} MATCH ?${this.sourceFilterClause(args.sources)}${args.typeFilter}`,
       )
-      .all(`comparison_normalized : (${terms})`)
+      .all(`comparison_normalized : (${romanizedFtsMatch(queries.person.reading)})`)
       .sort((a, b) => a.rowid - b.rowid);
 
-    const words = scoringQuery(
-      args.romanizedTokens,
-      nativeWords(args.queryTokens, args.romanizedTokens),
-    );
     const soundKey = soundKeys();
-    const queries = scoringForms(args.rawQuery, args.queryTokens);
     const byDesignation = new Map<string, Ranked<ScreeningHit>>();
     for (const row of rows) {
       if (args.strictIds.has(row.designation_id)) continue;
-      const names = comparisonForms(row.name).map((normalized) => ({
-        normalized,
-        tokens: tokenize(normalized),
-      }));
-      if (!names.some((name) => holdsEveryWord(words, name.tokens))) continue;
-      for (const name of names) {
-        for (const query of queries) {
-          const { best, covered, phonetic, rankWords } = scoreTokenPairs(
-            query.scoring[nameKind(row.entity_type)],
-            name.tokens,
-            args.minScore,
-            soundKey,
-          );
-          keepBest(byDesignation, row.designation_id, {
-            match: this.approximateHit(
-              row,
-              { tokenScore: best, wholeScore: jaroWinkler(query.normalized, name.normalized) },
-              { covered, phonetic, total: args.queryTokens.length },
-            ),
-            rankWords,
-          });
-        }
-      }
+      // Read as a person's on both sides, so that each letter is a word to hold.
+      const name = readName(row.name, 'person', row.normalized);
+      const holds = holdsEveryPart(queries.person.reading, name);
+      const match = holds && this.matchRow(queries, row, args.minScore, soundKey);
+      if (!match) continue;
+      keepBest(byDesignation, row.designation_id, {
+        match: this.approximateHit(row, match, args.queryTokens.length),
+        name: match,
+      });
     }
     return [...byDesignation.values()];
   }
 
-  /**
-   * Fuzzy admission gate, shared by {@link runFuzzy} and {@link rankFuzzy} so both
-   * paths admit on one consistent rule. This is a SEPARATE predicate from the
-   * surfaced score, which stays the raw Jaro-Winkler max of the whole-string and
-   * best token-pair measurements (never a composite). A candidate is admitted when
-   * it explains enough of the query, not merely one fragment of it — via either arm:
-   *
-   *  - WHOLE-STRING arm: the whole-string score clears `minScore` AND the two folded
-   *    strings are of comparable length (ratio ≥ {@link WHOLE_STRING_MIN_LENGTH_RATIO}).
-   *    This arm exists for matches token-pair scoring cannot see — spacing /
-   *    concatenation variants ("van den berg" vs "vandenberg") and whole-name near-
-   *    misses. The length guard is issue #8: Jaro-Winkler's shared-prefix boost
-   *    inflates a short string that is a bare (near-)prefix of a much longer one
-   *    (`jaroWinkler('nicolas maduroo moros', 'nicolas')` = 0.8667 ≥ the 0.85 floor
-   *    at token coverage 1/3), so without the guard a short single-token alias clears
-   *    admission against a long multi-token query on whole-string similarity alone.
-   *    Real spacing/concatenation variants keep near-equal lengths (measured ratio ≥
-   *    0.83 across the live mirror) — far above the prefix-inflation failures (≤ 0.375)
-   *    — so the guard drops the false positive while preserving that recall. OR
-   *
-   *  - TOKEN-PAIR + coverage arm (issues #4, #55): the best token pair clears
-   *    `minScore` AND the candidate covers `gate.required` of the query's
-   *    distinctive tokens — those off `FUZZY_STOPLIST` — each individually clearing
-   *    it (`distinctiveCovered`). The requirement is half the query's tokens,
-   *    rounded up, or every distinctive token when fewer remain (see
-   *    {@link requiredCoverage}), so one strong token pair can't carry an
-   *    otherwise-unrelated multi-token query, a shared legal form or article
-   *    carries nothing, and a query whose one distinctive word is wrapped in
-   *    legal forms (`SOVCOMFLOT (UK) LTD`) still admits that word's matches.
-   *
-   *    Separate letters (`A.O.`, `M/V`) and a form's words off the stoplist
-   *    (`public`, `cv`) count one by one there, and a listed name often leaves
-   *    them out. So the arm also admits a candidate that spells
-   *    `gate.requiredWords` of the query's own words (issue #125), when a legal
-   *    form or a ship's prefix is what stands beside them (`gate.besideForm`), or
-   *    when the candidate holds no other word. Any other letters may be the name
-   *    itself (`M.S.D. Group`), and a name sharing only `Group` stays out.
-   *
-   * A candidate that fails the whole-string arm's length guard still admits through
-   * the token arm when it genuinely covers the query. By construction the length
-   * guard removes only whole-string-ONLY admissions where the two strings' lengths
-   * diverge sharply. Without a stoplisted token, the coverage arm only tightens
-   * queries of three or more tokens (a one- or two-token query with a passing token
-   * score already has half-or-more coverage, so the `minScore` floor alone governs).
-   *
-   * Every measurement arrives precomputed — the callers need the all-token
-   * coverage for ranking regardless (see {@link compareFuzzyRank}), and it is the
-   * distinctive coverage whenever the query has no stoplisted token, so computing
-   * both at the call site keeps this a pure predicate over the candidate's
-   * measurements.
-   */
-  private admitFuzzy(
-    gate: FuzzyGate,
-    candidateNormalized: string,
-    measures: TokenPairScores & { wholeScore: number },
-    minScore: number,
-  ): boolean {
-    if (
-      measures.wholeScore >= minScore &&
-      lengthRatio(gate.normalized, candidateNormalized) >= WHOLE_STRING_MIN_LENGTH_RATIO
-    ) {
-      return true;
-    }
-    if (measures.best < minScore) return false;
-    return (
-      measures.distinctiveCovered >= gate.required ||
-      (measures.wordsSpelled >= gate.requiredWords && (gate.besideForm || measures.coversName))
+  /** Whether many listed names hold `word`, as published or romanized ({@link COMMON_WORD_NAMES}). */
+  private isCommon(handle: SqliteHandle, { latin, text }: NamePart): boolean {
+    return holdMany(
+      handle,
+      NAME_SUPPLEMENT_FTS_TABLE,
+      `comparison_normalized : (${[...new Set([text, latin])]
+        .filter(Boolean)
+        .map((word) => `"${word}"`)
+        .join(' OR ')})`,
+      COMMON_WORD_NAMES,
     );
+  }
+
+  /** The best match of a listed name, read as each kind of name it may be. */
+  private matchRow(
+    queries: Record<NameOwner, PreparedName>,
+    row: NameJoinRow,
+    minScore: number,
+    soundKey: SoundKey,
+  ): NameMatch | undefined {
+    let best: NameMatch | undefined;
+    for (const owner of ownersOf(row.entity_type)) {
+      const name = prepareName(readName(row.name, owner, row.normalized));
+      const match = matchName(queries[owner], name, minScore, soundKey);
+      if (match && (!best || compareNameMatch(match, best) < 0)) best = match;
+    }
+    return best;
   }
 
   private mergeHits(strict: ScreeningHit[], fuzzy: ScreeningHit[]): ScreeningHit[] {
@@ -1941,17 +1792,13 @@ export class ScreeningService {
    * raw score (the better of the token-pair and whole-string measurements) and the
    * query-token coverage beside it, `phonetic` only when a word matched by sound.
    */
-  private approximateHit(
-    row: NameJoinRow,
-    measures: { tokenScore: number; wholeScore: number },
-    coverage: { covered: number; phonetic: number; total: number },
-  ): ScreeningHit {
+  private approximateHit(row: NameJoinRow, match: NameMatch, queryWords: number): ScreeningHit {
     const hit = this.rowToHit(row, 'approximate');
-    hit.score = Number(Math.max(measures.tokenScore, measures.wholeScore).toFixed(4));
+    hit.score = Number(match.score.toFixed(4));
     hit.queryTokenCoverage = {
-      covered: coverage.covered,
-      total: coverage.total,
-      ...(coverage.phonetic > 0 ? { phonetic: coverage.phonetic } : {}),
+      covered: match.covered,
+      total: queryWords,
+      ...(match.phonetic > 0 ? { phonetic: match.phonetic } : {}),
     };
     return hit;
   }
@@ -2274,22 +2121,34 @@ export class ScreeningService {
           });
     const strictScan = scanStrict(statusClause);
     const strict = strictScan.results;
-    const excludedStrict =
-      statusClause && strict.length === 0 && queryTokens.length > 0
-        ? summarizeExcludedStrict(scanStrict(''))
-        : undefined;
+    const isExact = (match: LeiMatch) => match.matchType === 'exact';
+    let excludedStrict: ResolveEntityResult['excludedStrict'];
+    if (statusClause && queryTokens.length > 0 && !strict.some(isExact)) {
+      const excluded = scanStrict('');
+      const kept = new Set(strict.map(({ lei }) => lei));
+      const hidden = excluded.results.filter(({ lei }) => !kept.has(lei));
+      // Beside other strict matches, only a hidden exact name is worth saying.
+      if (strict.length === 0 || hidden.some(isExact)) {
+        excludedStrict = summarizeExcludedStrict({ results: hidden, capped: excluded.capped });
+      }
+    }
     const wantFuzzy = queryTokens.length > 0 && (opts.matchMode === 'fuzzy' || strict.length === 0);
-    const scoring = {
-      rawQuery: opts.query,
-      normalizedQuery,
-      queryTokens,
-      minScore: opts.minScore ?? this.config.fuzzyMinScore,
-    };
-    const fuzzy = !wantFuzzy
-      ? undefined
-      : indexed
+    let fuzzy: FuzzyPass<LeiMatch> | undefined;
+    if (wantFuzzy) {
+      // Only the name index can tell how many names hold a word.
+      const entities = indexed ? ((await this.leiMirror.store.readState()).total ?? 0) : 0;
+      const scoring = {
+        queryTokens,
+        minScore: opts.minScore ?? this.config.fuzzyMinScore,
+        queries: readQuery(
+          opts.query,
+          (word) => indexed && isCommonLeiWord(handle, word, entities),
+        ),
+      };
+      fuzzy = indexed
         ? this.runLeiFuzzy(handle, { ...scoring, ...indexScope })
         : this.runLegacyLeiFuzzy(handle, { ...scoring, ...legacyScope });
+    }
 
     // Strict matches ahead of fuzzy, one per LEI. This is the whole ordered
     // candidate set: it is counted and paged as one, so every candidate it holds
@@ -2324,7 +2183,7 @@ export class ScreeningService {
    * jurisdiction intersected inside the same FTS lookup. The scan reads at most
    * {@link LEI_STRICT_SCAN_BOUND} names, in the order the index holds them. When
    * it reaches the bound on a mirror with the exact-name index
-   * (`lei_name_normalized_idx`, built by the mirror scripts), the names equal to
+   * (`lei_name_normalized_idx`, built by the mirror commands), the names equal to
    * the query are read through that index too, under the same filters — so the
    * bound can drop a strong match, never an exact one, and exact matches rank
    * first as always. A mirror without it runs the scan alone; the equality is
@@ -2414,7 +2273,7 @@ export class ScreeningService {
    * stops one name past the budget; only a block or pair that fits is joined to
    * its LEIs, under the status filter. A block is therefore measured in names,
    * which bound its LEIs from above: names past the budget leave it out even when
-   * fewer LEIs hold them. A stoplisted word (`FUZZY_STOPLIST`) keys no block of
+   * fewer LEIs hold them. A form or an article keys no block of
    * its own; its prefix only pairs with a block that did not fit, so `deu` ×
    * `akt` still narrows `Deutsche` to the names that carry `Aktiengesellschaft`.
    * The pooled LEIs' names are then read by LEI and scored.
@@ -2423,7 +2282,7 @@ export class ScreeningService {
     handle: SqliteHandle,
     args: LeiFuzzyArgs & { jurisdictionTerm: string; statusClause: string },
   ): FuzzyPass<LeiMatch> {
-    const { distinctive, stoplisted } = splitOnStoplist(args.queryTokens);
+    const { published, beside } = blockingWords(args.queries, args.queryTokens);
     const within = args.jurisdictionTerm ? ` AND ${jurisdictionMatch(args.jurisdictionTerm)}` : '';
     const names = handle.prepare<{ rowid: number }>(
       `SELECT rowid FROM ${LEI_NAME_FTS_TABLE} WHERE ${LEI_NAME_FTS_TABLE} MATCH ? LIMIT ?`,
@@ -2435,7 +2294,10 @@ export class ScreeningService {
        WHERE n.rowid IN (SELECT value FROM json_each(?))${args.statusClause}`,
     );
     let pool = poolCandidates(
-      blockingPrefixes(distinctive).map(prefixKey),
+      [
+        ...blockingPrefixes(published).map(prefixKey),
+        ...letterPhrases(published).map((phrase) => `normalized : "${phrase}"`),
+      ],
       (keys, limit) => {
         const rows = names.all(
           `${keys.map((key) => `(${key})`).join(' AND ')}${within}`,
@@ -2444,14 +2306,14 @@ export class ScreeningService {
         if (rows.length > limit) return;
         return leisOf.all(JSON.stringify(rows.map((row) => row.rowid))).map((row) => row.lei);
       },
-      blockingPrefixes(stoplisted).map(prefixKey),
+      blockingPrefixes(beside).map(prefixKey),
     );
     if (leiSignaturesIndexed(handle)) {
       const signatures = handle.prepare<{ rowid: number }>(
         `SELECT rowid FROM ${LEI_SIGNATURE_FTS_TABLE} WHERE ${LEI_SIGNATURE_FTS_TABLE} MATCH ? LIMIT ?`,
       );
       const supplemented = poolCandidates(
-        deletionSignatures(distinctive).map(signatureKey),
+        deletionSignatures(published).map(signatureKey),
         (keys, limit) => {
           const rows = signatures.all(
             `${keys.map((key) => `(${key})`).join(' AND ')}${within}`,
@@ -2536,7 +2398,7 @@ export class ScreeningService {
   /**
    * Fuzzy pass of a mirror whose name index is not built, as 0.3.0 ran it but
    * for a bound on its scans: a `LIKE '%prefix%'` scan of legal names per
-   * distinct distinctive-word prefix (a stoplisted word scans nothing), the
+   * distinct own-word prefix (a form or an article scans nothing), the
    * first {@link LEGACY_LEI_FUZZY_PREFIX_SCANS} in query order, each stopping at
    * {@link LEGACY_LEI_FUZZY_ROWS_PER_PREFIX} rows. A prefix left unscanned, like
    * a scan that reaches its row limit, marks the pool bounded. Other names
@@ -2548,7 +2410,7 @@ export class ScreeningService {
     args: LeiFuzzyArgs & { filterClause: string },
   ): FuzzyPass<LeiMatch> {
     const byLei = new Map<string, LeiCandidateRow>();
-    const prefixes = blockingPrefixes(splitOnStoplist(args.queryTokens).distinctive);
+    const prefixes = blockingPrefixes(blockingWords(args.queries, args.queryTokens).published);
     let bounded = prefixes.length > LEGACY_LEI_FUZZY_PREFIX_SCANS;
     for (const prefix of prefixes.slice(0, LEGACY_LEI_FUZZY_PREFIX_SCANS)) {
       const part = handle
@@ -2579,49 +2441,29 @@ export class ScreeningService {
   }
 
   /**
-   * Score each pooled LEI's names — legal name first — and keep its best
-   * admitted name, then rank every admitted LEI. The admission gate is runFuzzy's, applied
-   * per name: a name is eligible only when it explains enough of the query (the
-   * whole string clears the floor, or it covers enough of the query's distinctive
-   * tokens), so one strong token pair — or a shared legal form — can't carry an
-   * unrelated multi-token query on a short name. The surfaced score is the raw
-   * Jaro-Winkler max of that one name, and coverage is the same name's, over
-   * every query token, so matchedName / matchedNameType / score / coverage
-   * describe one name. Ties on score go by {@link compareFuzzyRank}'s keys, then to the earlier name.
+   * Match each pooled LEI's names, legal name first, and keep the best of each, so
+   * matchedName, matchedNameType, score, and coverage describe one name; a tie goes
+   * to the earlier. Admission and rank are {@link runFuzzy}'s ({@link matchName}).
    */
   private rankFuzzy(candidates: LeiCandidateName[][], args: LeiFuzzyArgs): LeiMatch[] {
-    const native = nativeQuery(args.rawQuery);
-    const query = withoutOpenings(native);
-    const gate = fuzzyGates(args.normalizedQuery, native).entity;
     const scored: Ranked<LeiMatch>[] = [];
     for (const names of candidates) {
-      let best:
-        | { covered: number; name: (typeof names)[number]; rankWords: number; score: number }
-        | undefined;
+      let best: { match: NameMatch; name: LeiCandidateName } | undefined;
       for (const name of names) {
-        const folded = fold(name.name);
-        const wholeScore = jaroWinkler(args.normalizedQuery, folded);
-        const pairs = scoreTokenPairs(query, tokenize(folded), args.minScore);
-        if (!this.admitFuzzy(gate, folded, { ...pairs, wholeScore }, args.minScore)) continue;
-        const { covered, rankWords } = pairs;
-        const score = Math.max(wholeScore, pairs.best);
-        if (
-          !best ||
-          (score - best.score || rankWords - best.rankWords || covered - best.covered) > 0
-        ) {
-          best = { name, score, covered, rankWords };
-        }
+        const listed = prepareName(readName(name.name, 'entity'));
+        const match = matchName(args.queries.entity, listed, args.minScore);
+        if (match && (!best || compareNameMatch(match, best.match) < 0)) best = { match, name };
       }
-      if (best) {
-        scored.push({
-          match: {
-            ...leiMatch(best.name, 'approximate', best.name),
-            score: Number(best.score.toFixed(4)),
-            queryTokenCoverage: { covered: best.covered, total: args.queryTokens.length },
-          },
-          rankWords: best.rankWords,
-        });
-      }
+      if (!best) continue;
+      const { match, name } = best;
+      scored.push({
+        match: {
+          ...leiMatch(name, 'approximate', name),
+          score: Number(match.score.toFixed(4)),
+          queryTokenCoverage: { covered: match.covered, total: args.queryTokens.length },
+        },
+        name: match,
+      });
     }
     return scored
       .sort((a, b) => compareFuzzyRank(a, b) || a.match.lei.localeCompare(b.match.lei))
@@ -2808,7 +2650,7 @@ export class ScreeningService {
     return value.replace(/'/g, "''");
   }
 
-  /** Close both mirrors (lifecycle scripts / shutdown). */
+  /** Close both mirrors (mirror commands / shutdown). */
   async close(): Promise<void> {
     await Promise.allSettled([this.designationMirror.close(), this.leiMirror.close()]);
   }
@@ -2840,83 +2682,64 @@ function signatureKey(signature: string): string {
   return `signatures : "${signature}"`;
 }
 
-/**
- * Whose name a record holds, which decides how a query's separate letters are
- * read against it. In a `person`'s they are initials: they open its words
- * ({@link withoutOpenings}), and two of them are no legal form
- * ({@link fuzzyGates}). In an `entity`'s they are a form's or its own. The CSL
- * lists type no party, so an `untyped` name is read both ways.
- */
-type NameKind = 'entity' | 'person' | 'untyped';
+/** How a record's names are read. The CSL lists type no party, so an `unknown` name is read both ways. */
+const ownersOf = (entityType: string): readonly NameOwner[] =>
+  entityType === 'person'
+    ? ['person']
+    : entityType === 'unknown'
+      ? ['entity', 'person']
+      : ['entity'];
 
-/** The {@link NameKind} of a record's names. */
-const nameKind = (entityType: string): NameKind =>
-  entityType === 'person' ? 'person' : entityType === 'unknown' ? 'untyped' : 'entity';
+/** Whether more than `limit` rows of an FTS table match `expression`; reads no further than one more. */
+const holdMany = (handle: SqliteHandle, table: string, expression: string, limit: number) =>
+  handle
+    .prepare(`SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT 1 OFFSET ?`)
+    .get(expression, limit) != null;
+
+/** A query prepared to be held to each kind of name, `isCommon` telling the words many listed names hold. */
+function readQuery(
+  query: string,
+  isCommon: (word: NamePart) => boolean,
+): Record<NameOwner, PreparedName> {
+  const memo = new Map<string, boolean>();
+  const prepare = (owner: NameOwner) => {
+    const reading = readName(query, owner);
+    const words = reading.own.filter(({ kind }) => kind === 'word');
+    // One word has no other to weigh less than.
+    if (words.length < 2) return prepareName(reading);
+    for (const word of words) if (!memo.has(word.text)) memo.set(word.text, isCommon(word));
+    return prepareName(
+      reading,
+      new Set(words.map(({ text }) => text).filter((text) => memo.get(text))),
+    );
+  };
+  return { person: prepare('person'), entity: prepare('entity') };
+}
 
 /**
- * Each comparison form of a query, its tokens prepared for scoring as the native
- * words they spell, once for each kind of name it is held to.
+ * The words that block a query's candidates: its own, as published and as
+ * romanized, however its letters are read, and the rest, `beside` them, which
+ * only narrow a block that did not fit.
  */
-function scoringForms(
-  rawQuery: string,
+function blockingWords(
+  queries: Record<NameOwner, PreparedName>,
   queryTokens: readonly string[],
-): { normalized: string; scoring: Record<NameKind, ScoringToken[]> }[] {
-  return comparisonForms(rawQuery).map((normalized) => {
-    const tokens = tokenize(normalized);
-    const person = scoringQuery(tokens, nativeWords(queryTokens, tokens));
-    return { normalized, scoring: { entity: withoutOpenings(person), person, untyped: person } };
-  });
-}
-
-/** What one comparison form of a query asks of a name of one kind, for {@link ScreeningService.admitFuzzy}. */
-interface FuzzyGate {
-  /** Whether a legal form or a ship's prefix stands beside the query's own words. */
-  readonly besideForm: boolean;
-  readonly normalized: string;
-  /** The distinctive tokens to cover by spelling, letters and form words counted one by one. */
-  readonly required: number;
-  /** The query's own words to cover by spelling, as its joined spelling is held to them. */
-  readonly requiredWords: number;
-}
-
-/**
- * The gates one comparison form of a query holds names to. What stands beside its
- * words is read on the `native` query, so a romanization takes the same decision,
- * and a form that spells more words than it is held to all of them.
- */
-function fuzzyGates(
-  normalized: string,
-  native: readonly ScoringToken[],
-  form: readonly ScoringToken[] = native,
-): Record<NameKind, FuzzyGate> {
-  const { beside, total, words } = wordsBesideForm(native);
-  const gate = {
-    normalized,
-    required: requiredCoverage(
-      native.length,
-      Math.max(queryWords(form).length, queryWords(native).length),
-    ),
-    requiredWords: requiredCoverage(total, Math.max(wordsBesideForm(form).words, words)),
-  };
-  const anyForm = { ...gate, besideForm: beside !== 'none' };
-  // Two letters beside a surname are as likely the person's initials: `M.S. Mikhailov`.
+): { beside: string[]; published: string[]; romanized: string[] } {
+  const own = [queries.person.reading, queries.entity.reading]
+    .filter(({ hasWord }) => hasWord)
+    .flatMap((reading) => reading.own.filter(({ kind }) => kind === 'word'));
+  // A query of forms and articles alone has nothing else to block on.
+  const published = own.length > 0 ? [...new Set(own.map(({ text }) => text))] : [...queryTokens];
   return {
-    entity: anyForm,
-    person: { ...gate, besideForm: beside === 'form' },
-    untyped: anyForm,
+    published,
+    romanized: [...new Set(own.map(({ latin }) => latin))].filter((text) => text !== ''),
+    beside: queryTokens.filter((token) => !published.includes(token)),
   };
 }
 
-/**
- * How many distinctive tokens (off `FUZZY_STOPLIST`) a candidate must cover to
- * pass the token arm of the fuzzy gate: half the query's tokens, rounded up — so
- * a stoplisted token never lowers the bar — capped at distinct distinctive words
- * so repeated-word queries still admit records holding each word once. A query
- * with no stoplisted or repeated distinctive token keeps the plain half-coverage gate.
- */
-function requiredCoverage(queryTokenCount: number, distinctDistinctiveCount: number): number {
-  return Math.min(Math.ceil(queryTokenCount / 2), distinctDistinctiveCount);
-}
+/** The Double-Metaphone keys of `words`, those without one left out. */
+const phoneticKeys = (words: readonly string[]): string[] =>
+  doubleMetaphone(words.join(' ')).split(' ').filter(Boolean);
 
 /**
  * A token in a script written without word separators: its fold is one token
@@ -2946,9 +2769,14 @@ function suffixTerms(normalized: string): string {
 /** The inputs of a fuzzy LEI pass that scoring needs. */
 interface LeiFuzzyArgs {
   minScore: number;
-  normalizedQuery: string;
+  queries: Record<NameOwner, PreparedName>;
   queryTokens: string[];
-  rawQuery: string;
+}
+
+/** Whether many GLEIF names hold `word`, of the `entities` stored ({@link COMMON_LEI_WORD_SHARE}). */
+function isCommonLeiWord(handle: SqliteHandle, { text }: NamePart, entities: number): boolean {
+  const limit = Math.max(COMMON_WORD_NAMES, Math.ceil(entities * COMMON_LEI_WORD_SHARE));
+  return holdMany(handle, LEI_NAME_FTS_TABLE, `normalized : "${text}"`, limit);
 }
 
 /** One candidate name with the entity fields a match reports. */
@@ -2985,7 +2813,7 @@ function leiMatch(
   };
 }
 
-/** Summarize a strict scan whose results already contain one match per LEI. */
+/** Count the matches a status filter hides by status, one match per LEI. */
 function summarizeExcludedStrict(
   scan: BoundedScan<LeiMatch>,
 ): ResolveEntityResult['excludedStrict'] {
@@ -3292,41 +3120,29 @@ function keepBest(
 }
 
 /**
- * Rank two admitted fuzzy candidates: raw score descending, then `rankWords`
- * descending, then query-token coverage descending, then fewer words covered by
- * sound alone — of two equal counts, spelling outranks sound. Shared by every
- * fuzzy path so both surfaces order by the same rule; only sanctions hits carry a
- * sound count, so LEI matches order without it.
- *
- * `rankWords` is the query's own words the name holds when the query also holds
- * an initial or a word of a legal form off the stoplist, and its coverage
- * otherwise (`scoreTokenPairs`). `M/V Vladimir Tikhonov` covers three tokens of
- * `Mazur Vladimir Vladimirovich` and two of the vessel that holds both words.
- * Among names holding as many words the letters still decide, so `V. Putin`
- * ranks Vladimir above Igor.
- *
- * The score stays the primary key AND keeps its raw Jaro-Winkler value — coverage
- * is a separate real measurement that orders candidates, never a term blended into
- * the score. It earns the second key because `score` is a max over a whole-string
- * and a single best token-pair comparison, so every candidate sharing one exact
- * query token reports 1.0 regardless of how much of the rest of the query it
- * explains; without a second key those ties fall through to an identity key that
- * carries no quality signal at all.
- *
- * Callers append that identity key ({@link compareDesignationIdentity} / LEI) as
- * the terminal tie-break, which is what makes the order total — the precondition
- * offset pagination depends on.
+ * Rank two admitted fuzzy candidates; see {@link compareNameMatch}. Callers append
+ * an identity key ({@link compareDesignationIdentity}, LEI) as the last tie-break,
+ * which makes the order total, as offset pagination requires.
  */
-function compareFuzzyRank(
-  a: Ranked<{ queryTokenCoverage?: QueryTokenCoverage; score?: number }>,
-  b: Ranked<{ queryTokenCoverage?: QueryTokenCoverage; score?: number }>,
-): number {
+function compareFuzzyRank(a: Ranked<unknown>, b: Ranked<unknown>): number {
+  return compareNameMatch(a.name, b.name);
+}
+
+/**
+ * Order two matches, the better first: the query's rare words held, then the raw
+ * score, then its own words held, then its words covered, forms and articles
+ * included, then the fewer covered by sound alone. The score is the best single
+ * pair, so every name sharing one exact word reports 1.0; the counts say how much
+ * of the query each explains. Rare words come first because a misspelled name
+ * beside `Group` would otherwise rank below every `… Group` on the lists.
+ */
+function compareNameMatch(a: NameMatch, b: NameMatch): number {
   return (
-    (b.match.score ?? 0) - (a.match.score ?? 0) ||
+    b.rareWords - a.rareWords ||
+    b.score - a.score ||
     b.rankWords - a.rankWords ||
-    (b.match.queryTokenCoverage?.covered ?? 0) - (a.match.queryTokenCoverage?.covered ?? 0) ||
-    // `phonetic` is absent when zero.
-    (a.match.queryTokenCoverage?.phonetic ?? 0) - (b.match.queryTokenCoverage?.phonetic ?? 0)
+    b.covered - a.covered ||
+    a.phonetic - b.phonetic
   );
 }
 
@@ -3412,7 +3228,7 @@ export function getScreeningService(): ScreeningService {
   return _service;
 }
 
-/** Build a standalone instance (lifecycle scripts run outside createApp). */
+/** Build a standalone instance (the mirror commands run outside createApp). */
 export function buildScreeningService(): ScreeningService {
   return new ScreeningService(getServerConfig());
 }
@@ -3421,9 +3237,3 @@ export function buildScreeningService(): ScreeningService {
 export function resetScreeningService(): void {
   _service = undefined;
 }
-
-/** Re-export ingester type for the sync wiring. */
-export type { SanctionsIngester };
-
-/** The framework logger, re-exported for lifecycle scripts. */
-export { logger };

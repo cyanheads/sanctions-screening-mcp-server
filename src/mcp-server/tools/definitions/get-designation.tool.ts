@@ -27,6 +27,7 @@ import {
   designationNotFound,
   HARVEST_AND_PARSER_NOTICE_TEXT,
   identifierValueText,
+  LISTS_NOT_LOADED_RECOVERY,
   renderNotice,
   SCREENING_CAVEAT,
   ValiditySchema,
@@ -37,7 +38,7 @@ const RELATIONSHIPS_PAGE_LIMIT = 100;
 export const getDesignationTool = tool('sanctions_get_designation', {
   title: 'sanctions-screening-mcp-server: get designation',
   description:
-    "Fetch the full record for one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — the drill-in after sanctions_screen_name or sanctions_screen_identifier surfaces a candidate, or the lookup for a reference a notice cites (UN QDe.004, EU EU.27.28, UK OFSI Group ID, or UN TAe.010 on the UK list). Returns all published aliases, identifiers (passport, national ID, tax and registration numbers, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone and fax numbers, email addresses, websites; validity carries the mark OFAC or the EU puts on one it knows to be fraudulent, false, expired, lost, or revoked), addresses, dates and places of birth at the precision the source published, nationalities, descriptive features (a vessel's flag, type, and tonnage; an aircraft's model and operator; a title or gender on OFAC; a person's functions or roles on eu and un; sanctions notes; the UK measures imposed and designation source), sanctioning program, legal basis, designation date, the UN reference number a UK or EU designation implements, last-updated date (on uk and un), remarks, statement of reasons, parent companies, and subsidiaries (on uk), and paged bidirectional OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). Values are as the source published them, but the server does not read every published field (document issue and expiry dates, for example), so a missing field does not show that the source omitted it. This is a screening aid — the designation record supports a compliance review, it is not itself a determination.",
+    "Fetch the full record of one designation. Pass the source and sourceEntryId of a hit from sanctions_screen_name or sanctions_screen_identifier, or look up a reference that a notice cites: the list's own number (UN QDe.004, EU EU.27.28, a UK OFSI Group ID) or, on the UK and EU lists, the UN number that the entry implements (TAe.010). Returns every alias, identifier, address, birth date and place, and nationality, plus the program, legal basis, designation date, remarks, and descriptive features such as a vessel's flag, a person's role, or the UK measures imposed. UK records can add a statement of reasons, parent companies, and subsidiaries; OFAC records list their links to other designations, in pages. Values are as the source published them, but not every published field is read (document expiry dates, for example), so a missing field does not show that the source omitted it. This is a screening aid: the record supports a compliance review and is not itself a determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   // Result rows name the entry `sourceEntryId`; each two-word alias needs both case styles.
   inputAliases: {
@@ -66,7 +67,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .min(0)
       .default(0)
       .describe(
-        'Zero-based index of the first OFAC relationship to return (ofac_sdn and ofac_consolidated only). Re-call with the returned nextOffset to page through every relationship when hasMore is true; an offset past the end returns an empty page, not an error.',
+        'How many OFAC relationships to skip (ofac_sdn and ofac_consolidated only). Pass nextOffset from the page before while hasMore is true. An offset past the end returns an empty page, not an error.',
       ),
   }),
   output: z.object({
@@ -217,7 +218,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
             direction: z
               .enum(['from', 'to'])
               .describe(
-                "Direction relative to this entry: 'from' when this entry is OFAC's From-ProfileID (outgoing), 'to' when this entry is To-ProfileID (incoming).",
+                'Which side this entry is on. from: this entry is the subject of type (this entry, type, linked entry). to: the linked entry is the subject (linked entry, type, this entry).',
               ),
             type: z.string().describe("OFAC's published RelationType label verbatim."),
             entryId: z
@@ -228,11 +229,11 @@ export const getDesignationTool = tool('sanctions_get_designation', {
               .boolean()
               .describe('True when OFAC flags the relationship as former (Former="true").'),
           })
-          .describe('One OFAC ProfileRelationship link to another designation on the same list.'),
+          .describe('One link that OFAC publishes to another designation on the same list.'),
       )
       .optional()
       .describe(
-        'Published OFAC ProfileRelationship links for this page (ofac_sdn and ofac_consolidated only; empty array when none; omitted on non-OFAC lists). Ordered by direction (from before to), former (false before true), type, entry ID, and relationship ID.',
+        'The links to other designations that OFAC publishes for this one, on this page. Only on ofac_sdn and ofac_consolidated: empty when there are none, omitted on other lists. Ordered by direction (from first), current before former, type, and entry ID.',
       ),
     statementOfReasons: z
       .string()
@@ -273,7 +274,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .string()
       .optional()
       .describe(
-        `Guidance when relationshipsOffset sits past the end of the relationship list, or when relationshipsLimit was clamped. ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
+        `Says when relationshipsOffset is past the end, or when relationshipsLimit was lowered to the maximum. ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -297,7 +298,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The sanctions mirror has never completed an initial sync.',
       retryable: true,
-      recovery: 'Run the mirror:init lifecycle script to load the sanctions lists, then retry.',
+      recovery: LISTS_NOT_LOADED_RECOVERY,
     },
   ],
 

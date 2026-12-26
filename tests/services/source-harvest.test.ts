@@ -92,6 +92,38 @@ const parserNotices = async (
   codes: readonly SourceCode[] = SOURCE_CODES,
 ) => earlierParserNotices(await service.harvestStates(codes), 'record');
 
+describe('harvestStates — entries a list kept although its document dropped them', () => {
+  const withheldOn = (run: Run, withheld: number) =>
+    harvested(run).map((outcome) => (outcome.source === 'eu' ? { ...outcome, withheld } : outcome));
+  const KEPT =
+    'eu still holds 1,204 entries that its latest document leaves out, kept because they were more than half of the list, so a match on eu may be a party it no longer lists.';
+
+  it('says so on a current list, through a later failure, until a harvest withholds nothing', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', withheldOn(DAY_1, 1204));
+    expect(await notices(service)).toEqual([KEPT]);
+    expect(await notices(service, ['uk'])).toEqual([]);
+    expect(
+      (await service.sanctionsFreshness()).sources.find(({ code }) => code === 'eu'),
+    ).toMatchObject({ lastHarvestedAt: DAY_1.end, withheld: 1204 });
+
+    const rest = SOURCE_CODES.filter((code) => code !== 'eu');
+    await record(service, DAY_2, 'error', [...harvested(DAY_2, rest), ...failed('eu')]);
+    expect(await notices(service)).toEqual([expect.stringMatching(/^eu was last harvested/), KEPT]);
+
+    await record(service, DAY_3, 'complete', harvested(DAY_3));
+    expect(await notices(service)).toEqual([]);
+  });
+
+  it('stops counting once a release that does not know the column updates the row', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', withheldOn(DAY_1, 3));
+    recordAsV080(await service.designations.raw(), DAY_2, harvested(DAY_2));
+    await record(service, DAY_2, 'complete', []);
+    expect(await notices(service)).toEqual([]);
+  });
+});
+
 describe('harvestStates — which lists the last refresh left behind', () => {
   it('says nothing when every list was harvested in the last run', async () => {
     const service = await storedService();

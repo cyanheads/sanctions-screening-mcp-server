@@ -1,7 +1,7 @@
 /**
  * @fileoverview The mirror refresh — the sanctions lists, then the GLEIF delta
- * windows — run in a scheduled HTTP child or by hand via `mirror:refresh` —
- * and the long-run time bound both share with `mirror:init`. Every run goes
+ * windows — run in a scheduled HTTP child or by hand via `mirror refresh` —
+ * and the long-run time bound both share with `mirror init`. Every run goes
  * through {@link refreshMirrors} under a {@link longRunSignal}, so a run that
  * stalls ends as a failure instead of holding the job open.
  * @module services/screening/sanctions-refresh
@@ -23,7 +23,7 @@ import type { ScreeningService } from '@/services/screening/screening-service.js
 /** The scheduler job id of the HTTP server's mirror refresh. */
 export const SANCTIONS_REFRESH_JOB = 'sanctions-mirror-refresh';
 
-/** Hours a refresh run, scheduled or `mirror:refresh`, may run before it is aborted. */
+/** Hours a refresh run, scheduled or `mirror refresh`, may run before it is aborted. */
 export const REFRESH_HOURS = 4;
 
 /**
@@ -53,8 +53,9 @@ export function longRunSignal(hours: number): AbortSignal {
 export interface RefreshMirrorsOptions {
   context: RequestContext;
   /**
-   * Load the reporting-exceptions golden copy when no load of it is recorded.
-   * `mirror:refresh` does; the schedule never loads a golden copy.
+   * Fill in what an earlier release never loaded: the reporting-exceptions golden
+   * copy when no load of it is recorded, and the two GLEIF name indexes when they
+   * are missing. `mirror refresh` does; the schedule applies deltas only.
    */
   loadMissingExceptions: boolean;
 }
@@ -73,9 +74,10 @@ export interface RefreshMirrorsResult {
  *
  * A sanctions failure does not stop the GLEIF leg: the datasets are independent,
  * and a list that stayed down for days would otherwise let the GLEIF mirror fall
- * past its one-month delta window into needing `mirror:init`. A run the signal
- * ended stops there. A gap that needs `mirror:init` is reported in the result and
- * logged, never attempted.
+ * past its one-month delta window into needing `mirror init`. The index builds are
+ * part of that leg, so a list that is down does not hold them back either. A run
+ * the signal ended stops there. A gap that needs `mirror init` is reported in the
+ * result and logged, never attempted.
  *
  * @throws The sanctions failure once the GLEIF leg has run, the GLEIF failure, or
  *   both together as an `AggregateError`.
@@ -103,6 +105,11 @@ export async function refreshMirrors(
   } else if (!signal.aborted) {
     try {
       gleif = await refreshGleif(service, signal, options);
+      if (options.loadMissingExceptions) {
+        await service.indexLeiFuzzyNames();
+        // A mirror that needs `mirror init` gets its exact-name index at the end of that load.
+        if (gleif.needsInit.length === 0) await service.indexLeiExactNames();
+      }
     } catch (err) {
       failures.push(err);
     }

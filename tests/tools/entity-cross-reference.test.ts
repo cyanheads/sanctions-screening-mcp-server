@@ -613,7 +613,7 @@ describe('sanctions_trace_ownership per-node cross-reference (issues #37, #56)',
     });
     expect(text).not.toContain(`legal_name "${MISSING}"`);
     expect(text).toContain(
-      '  - Screened: the LEI lookup only (no Level 1 record, so no name was screened)',
+      '  - Screened: the LEI lookup only (no GLEIF record, so no name was screened)',
     );
   });
 
@@ -644,13 +644,13 @@ describe('sanctions_trace_ownership per-node cross-reference (issues #37, #56)',
   it('says a node with no Level 1 record has no name to screen, in format() and in missingEntityLeis', async () => {
     const { text } = await trace();
     expect(text).toContain(
-      `- Absent from the GLEIF Level 1 entity mirror (1): \`${MISSING}\`. Those nodes show their LEI where a legal name would be; a per-node screen of one is its LEI lookup alone, since with no record there is no name to screen.`,
+      `- No GLEIF record loaded here (1): \`${MISSING}\`. Each shows its LEI in place of a legal name, and only that LEI can be screened.`,
     );
     expect(text).not.toContain('ran against that LEI');
 
     const { description } = traceOwnershipTool.output.shape.missingEntityLeis;
     expect(description).not.toMatch(/as its name/);
-    expect(description).toMatch(/looked up as an identifier, nothing else/);
+    expect(description).toMatch(/screened by its LEI alone/);
   });
 
   it('runs no screen at all when screening is not requested', async () => {

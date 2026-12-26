@@ -520,7 +520,7 @@ describe('ownership segment pagination', () => {
           screeningStatus: 'screened',
         });
     }
-    expect(render(pages[0]!)).toContain('elsewhere in the assembled graph');
+    expect(render(pages[0]!)).toContain('edge not on this page');
   });
 
   it('keeps segment-wide missing hydration on edge-only and empty terminal pages', async () => {
@@ -842,7 +842,7 @@ describe('ownership segment pagination', () => {
     ]);
     for (const page of pages) {
       const text = render(page);
-      expect(text).toContain('ultimate-parent edge, which is never walked');
+      expect(text).toContain('only through an ultimate-parent link, which is not followed');
       expect(text).not.toContain('Re-run with a higher depth');
       expect(text).not.toContain('A higher depth');
       expect(page).toMatchObject({
@@ -1231,10 +1231,10 @@ describe('sanctions_trace_ownership walk sides and ultimate edges (issues #38, #
     expect(nodeOf(three, PARENT)?.sanctionsScreen).toBeDefined();
     expect(three.screenedNodeCount).toBe(2);
     const text = render(three);
-    expect(text).toMatch(/Testland Holdings PLC.*reached only via an ultimate-parent edge/);
+    expect(text).toMatch(/Testland Holdings PLC.*reached only through an ultimate-parent link/);
     expect(text).toContain('**Graph coverage:** incomplete');
     expect(text).toContain(
-      '- Truncated: the loaded relationships hold ownership links on the walked side that this graph does not show — past the requested depth, or of a node reached only via an ultimate-parent edge, which is never walked.',
+      '- Truncated: more ownership links are loaded than this graph shows, past the requested depth or beyond a node reached only through an ultimate-parent link, which is not followed.',
     );
     expect(text).not.toContain('Truncated at the requested depth');
 

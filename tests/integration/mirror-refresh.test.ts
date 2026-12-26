@@ -1,26 +1,19 @@
 /**
- * @fileoverview `mirror:refresh` run as the operator runs it — the script in a
+ * @fileoverview `mirror refresh` run as the operator runs it — the command in a
  * child process, against a local stand-in for the sanctions feeds and the GLEIF
  * Golden Copy API — over a GLEIF mirror seeded as last loaded at a known
  * publication. Pins the GLEIF leg end to end: the delta window is chosen from the
  * stored checkpoint, deletions apply, rows a delta does not restate survive, and a
  * gap no window covers (or a mirror with no checkpoint at all) applies nothing,
- * leaves `leiAsOf` where it was, and exits non-zero naming `mirror:init` — after
+ * leaves `leiAsOf` where it was, and exits non-zero naming `mirror init` — after
  * the sanctions lists have refreshed.
- * @module tests/integration/gleif-refresh-script.test
+ * @module tests/integration/mirror-refresh.test
  */
 
-import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { resetServerConfig } from '@/config/server-config.js';
-import {
-  buildScreeningService,
-  type ScreeningService,
-} from '@/services/screening/screening-service.js';
 import {
   type Change,
   deltaFiles,
@@ -30,8 +23,7 @@ import {
   rrFile,
   startGleifStandIn,
 } from '../services/_gleif-publication.js';
-
-const REPO = fileURLToPath(new URL('../..', import.meta.url));
+import { LIST_BODIES, runMirror, sourceEnv, withMirror } from './_mirror-command.js';
 
 const A = '213800AAAAAAAAAAAA11';
 const B = '213800BBBBBBBBBBBB22';
@@ -104,36 +96,12 @@ const CHANGES: Change[] = [
 
 const SEEDED_AS_OF = '2026-09-19T09:00:00.000Z';
 
-/** One-record sanctions documents, so the sanctions leg of the script can run. */
-const FEEDS: Record<string, [env: string, body: string]> = {
-  '/sdn.xml': [
-    'OFAC_SDN_URL',
-    '<?xml version="1.0"?><sdnList><sdnEntry><uid>SDN-1</uid><firstName>Alder</firstName><lastName>Quill</lastName><sdnType>Individual</sdnType></sdnEntry></sdnList>',
-  ],
-  '/cons.xml': [
-    'OFAC_CONSOLIDATED_URL',
-    '<?xml version="1.0"?><sdnList><sdnEntry><uid>CONS-1</uid><firstName>Cedar</firstName><lastName>Wren</lastName><sdnType>Individual</sdnType></sdnEntry></sdnList>',
-  ],
-  '/eu.xml': [
-    'EU_FSF_URL',
-    '<?xml version="1.0"?><export><sanctionEntity logicalId="EU-1"><subjectType code="person"/><nameAlias wholeName="Dahlia Finch" strong="true"/></sanctionEntity></export>',
-  ],
-  '/uk.xml': [
-    'UK_SANCTIONS_URL',
-    '<?xml version="1.0"?><Designations><Designation><UniqueID>UK-1</UniqueID><IndividualEntityShip>Individual</IndividualEntityShip><Names><Name><Name6>Fern Lark</Name6><NameType>Primary Name</NameType></Name></Names></Designation></Designations>',
-  ],
-  '/un.xml': [
-    'UN_SC_URL',
-    '<?xml version="1.0"?><CONSOLIDATED_LIST><INDIVIDUALS><INDIVIDUAL><DATAID>UN-1</DATAID><FIRST_NAME>Hazel</FIRST_NAME><SECOND_NAME>Crane</SECOND_NAME></INDIVIDUAL></INDIVIDUALS></CONSOLIDATED_LIST>',
-  ],
-};
-
 let dir: string;
 let mirrorPath: string;
 let standIn: GleifStandIn;
 
 beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), 'gleif-refresh-script-'));
+  dir = mkdtempSync(join(tmpdir(), 'mirror-refresh-'));
   mirrorPath = join(dir, 'sanctions.db');
   standIn = await startGleifStandIn();
   const files = deltaFiles(CHANGES, CONTENT_DATE, STARTS);
@@ -152,23 +120,14 @@ beforeEach(async () => {
         deltas: files.repex,
       },
     },
-    Object.fromEntries(Object.entries(FEEDS).map(([path, [, body]]) => [path, body])),
+    LIST_BODIES,
   );
 });
 
 afterEach(async () => {
   await standIn.close();
   rmSync(dir, { recursive: true, force: true });
-  delete process.env.SANCTIONS_MIRROR_PATH;
-  resetServerConfig();
 });
-
-/** Open the scratch mirror in this process. */
-function openMirror(): ScreeningService {
-  process.env.SANCTIONS_MIRROR_PATH = mirrorPath;
-  resetServerConfig();
-  return buildScreeningService();
-}
 
 /**
  * Seed a ready GLEIF mirror as its last load left it, then close it: the gap
@@ -176,7 +135,6 @@ function openMirror(): ScreeningService {
  * is the stored sync-state checkpoint, or none for a mirror an earlier release wrote.
  */
 async function seed(checkpoint: Record<string, string> | undefined): Promise<void> {
-  const svc = openMirror();
   const names: [string, string][] = [
     [A, 'A OLD'],
     [B, 'B OLD'],
@@ -187,56 +145,35 @@ async function seed(checkpoint: Record<string, string> | undefined): Promise<voi
     [GAP_CHILD, 'GAP CHILD'],
     [GAP_PARENT, 'GAP PARENT'],
   ];
-  await svc.ingestLeiEntities(
-    names.map(([lei, legalName]) => ({ lei, legalName, otherNames: [] })),
-  );
-  await svc.ingestLeiRelationships([
-    { childLei: X, parentLei: Y, relationshipType: DIRECT, relationshipStatus: 'ACTIVE' },
-    { childLei: X, parentLei: Z, relationshipType: ULTIMATE, relationshipStatus: 'ACTIVE' },
-  ]);
-  await svc.leiEntities.store.writeState({
-    status: 'complete',
-    completedAt: SEEDED_AS_OF,
-    total: names.length,
-    ...(checkpoint ? { checkpoint: JSON.stringify(checkpoint) } : {}),
+  await withMirror(mirrorPath, async (svc) => {
+    await svc.ingestLeiEntities(
+      names.map(([lei, legalName]) => ({ lei, legalName, otherNames: [] })),
+    );
+    await svc.ingestLeiRelationships([
+      { childLei: X, parentLei: Y, relationshipType: DIRECT, relationshipStatus: 'ACTIVE' },
+      { childLei: X, parentLei: Z, relationshipType: ULTIMATE, relationshipStatus: 'ACTIVE' },
+    ]);
+    await svc.leiEntities.store.writeState({
+      status: 'complete',
+      completedAt: SEEDED_AS_OF,
+      total: names.length,
+      ...(checkpoint ? { checkpoint: JSON.stringify(checkpoint) } : {}),
+    });
   });
-  await svc.close();
 }
 
-/** Run `mirror:refresh` in a child process against the stand-in. */
-function runRefresh(): Promise<{ code: number; output: string }> {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    SANCTIONS_MIRROR_PATH: mirrorPath,
-    GLEIF_GOLDEN_COPY_BASE_URL: standIn.base,
-    MCP_LOG_LEVEL: 'info',
-  };
-  delete env.SANCTIONS_REFRESH_SKIP_GLEIF;
-  for (const [path, [name]] of Object.entries(FEEDS)) env[name] = `${standIn.base}${path}`;
-  return new Promise((resolve) => {
-    const child = spawn('bun', ['run', 'scripts/mirror-refresh.ts'], {
-      cwd: REPO,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 45_000,
-    });
-    let output = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    child.on('close', (code, signal) => {
-      resolve({ code: code ?? 1, output: signal ? `killed by ${signal}\n${output}` : output });
-    });
+/** Run `mirror refresh` in a child process against the stand-in. */
+async function runRefresh(): Promise<{ code: number | null; output: string }> {
+  const { code, stderr, stdout } = await runMirror(['refresh'], {
+    cwd: dir,
+    env: { ...sourceEnv(standIn.base), SANCTIONS_MIRROR_PATH: mirrorPath },
   });
+  return { code, output: `${stdout}${stderr}` };
 }
 
 /** Read back what the tests assert on, then close the mirror. */
-async function readBack() {
-  const svc = openMirror();
-  try {
+function readBack() {
+  return withMirror(mirrorPath, async (svc) => {
     const state = await svc.leiEntities.store.readState();
     const names = Object.fromEntries(
       (await svc.getLeiEntitiesBatch([A, B, C])).map((e) => [e.lei, e.legalName]),
@@ -255,12 +192,10 @@ async function readBack() {
       sanctionsReady: await svc.sanctionsReady(),
       exactNamesIndexed: await svc.leiExactNamesIndexed(),
     };
-  } finally {
-    await svc.close();
-  }
+  });
 }
 
-describe('mirror:refresh — the GLEIF leg', () => {
+describe('mirror refresh — the GLEIF leg', () => {
   it('applies the smallest window that covers the stored checkpoint, deletions and all', async () => {
     const at = '2026-09-19T08:08:49Z'; // six days back: only LastWeek covers it
     await seed({ lei2: at, rr: at, repex: at });
@@ -294,10 +229,9 @@ describe('mirror:refresh — the GLEIF leg', () => {
     const run = await runRefresh();
     expect(run.code, run.output).toBe(0);
 
-    const svc = openMirror();
-    try {
+    await withMirror(mirrorPath, async (svc) => {
       expect(await svc.reportingExceptionsLoaded()).toBe(true);
-      expect([...(await svc.getReportingExceptions([B])).get(B)!]).toEqual([
+      expect((await svc.getReportingExceptions([B])).get(B)).toEqual([
         { category: 'DIRECT_ACCOUNTING_CONSOLIDATION_PARENT', reasons: ['NATURAL_PERSONS'] },
       ]);
       const checkpoint = JSON.parse((await svc.leiEntities.store.readState()).checkpoint ?? '{}');
@@ -306,9 +240,7 @@ describe('mirror:refresh — the GLEIF leg', () => {
         rr: CONTENT_DATE,
         repex: EXCEPTIONS_GOLDEN_DATE,
       });
-    } finally {
-      await svc.close();
-    }
+    });
     expect(standIn.requested).toContain('/files/repex-full.xml');
   }, 60_000);
 
@@ -319,15 +251,15 @@ describe('mirror:refresh — the GLEIF leg', () => {
     ],
     ['no recorded checkpoint (a mirror an earlier release wrote)', undefined],
   ])(
-    'applies nothing on %s, keeps leiAsOf, and exits non-zero naming mirror:init',
+    'applies nothing on %s, keeps leiAsOf, and exits non-zero naming mirror init',
     async (_label, checkpoint) => {
       await seed(checkpoint);
 
       const run = await runRefresh();
       const after = await readBack();
 
-      expect(run.code).not.toBe(0);
-      expect(run.output).toContain('mirror:init');
+      expect(run.code).toBe(1);
+      expect(run.output).toContain('mirror init');
       expect(after.state.completedAt).toBe(SEEDED_AS_OF);
       expect(after.checkpoint).toEqual(checkpoint ?? {});
       expect(after.names).toEqual({ [A]: 'A OLD', [B]: 'B OLD', [C]: 'C OLD' });
@@ -343,15 +275,12 @@ describe('mirror:refresh — the GLEIF leg', () => {
 
   it('never makes a never-initialized GLEIF mirror ready (#5)', async () => {
     const run = await runRefresh();
-    expect(run.code).not.toBe(0);
-    expect(run.output).toContain('mirror:init');
+    expect(run.code).toBe(1);
+    expect(run.output).toContain('mirror init');
 
-    const svc = openMirror();
-    try {
+    await withMirror(mirrorPath, async (svc) => {
       expect(await svc.leiReady()).toBe(false);
       expect((await svc.leiReadiness()).entityCount).toBe(0);
-    } finally {
-      await svc.close();
-    }
+    });
   }, 60_000);
 });

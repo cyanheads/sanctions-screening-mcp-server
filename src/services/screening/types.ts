@@ -348,7 +348,7 @@ export type GleifDataset = 'lei2' | 'rr' | 'repex';
 /**
  * The GLEIF mirror's durable checkpoint: per dataset, the header `ContentDate` of
  * the last file applied to it (golden copy or delta). A dataset absent here has no
- * recorded load — for Level 1 and Level 2 that means `mirror:init`; for the
+ * recorded load — for Level 1 and Level 2 that means `mirror init`; for the
  * reporting exceptions, that its data is not loaded.
  */
 export type GleifCheckpoint = Partial<Record<GleifDataset, string>>;
@@ -357,32 +357,27 @@ export type GleifCheckpoint = Partial<Record<GleifDataset, string>>;
 export type MatchType = 'exact' | 'strong' | 'approximate';
 
 /**
- * How much of a multi-token query a candidate actually explains: a one-to-one
- * count of query tokens matched against distinct candidate tokens at the
- * applied score floor, by a candidate token that starts with an initial of the
- * query (`scoringQuery`) — or, in sanctions screening, by sound (see `soundKeys`,
- * at Jaro-Winkler 0.65 or more) — alongside the query's total token count.
+ * How much of a query a candidate explains, in words of the query as typed. Its
+ * own words pair one to one with the candidate's: by spelling at the applied
+ * score floor, by an initial, or, in sanctions screening, by sound (see
+ * `name-scoring`). A legal form or an article both names hold counts every word
+ * it was typed with.
  *
  * This is a second real measurement, never a blend — `score` stays the raw
- * Jaro-Winkler value. It exists because `score` is the max over a whole-string
- * and a single best token-pair comparison, so any two candidates sharing one
- * exact query token both report 1.0 no matter how much of the rest of the query
- * they explain. Coverage separates those ties and is surfaced so a caller can
- * account for the resulting order. When the query holds an initial or a word of a
- * legal form off the stoplist, how many of its own words the candidate covers
- * separates them first (`TokenPairScores.rankWords`).
+ * Jaro-Winkler value. It exists because `score` is the best single pair of words
+ * or the two whole names compared, so any two candidates sharing one word of the
+ * query both report 1.0 no matter how much of the rest they explain.
  */
 export interface QueryTokenCoverage {
-  /** Query tokens matched one-to-one by distinct candidate tokens, at the applied floor, as an initial, or by sound. */
+  /** Words of the query the candidate accounts for. */
   covered: number;
   /**
-   * Of `covered`, the tokens matched by sound alone: paired one-to-one with a
-   * candidate token sharing their primary Double-Metaphone key at Jaro-Winkler
-   * 0.65 or more. Absent when zero, and always on LEI matches, which never
-   * match by sound.
+   * Of `covered`, the words matched by sound alone: a shared primary
+   * Double-Metaphone key at Jaro-Winkler 0.65 or more. Absent when zero, and
+   * always on LEI matches, which never match by sound.
    */
   phonetic?: number;
-  /** Total tokens in the folded query. */
+  /** Words in the folded query. */
   total: number;
 }
 
@@ -411,9 +406,8 @@ export interface ScreeningHit {
   primaryName: string;
   program?: string;
   /**
-   * Query-token coverage for `approximate` hits — the ranking key applied after
-   * {@link ScreeningHit.score}. Omitted for exact/strong hits, which are ranked
-   * by match type.
+   * Query-token coverage for `approximate` hits. Omitted for exact/strong hits,
+   * which are ranked by match type.
    */
   queryTokenCoverage?: QueryTokenCoverage;
   /** The list's published reference number, when it publishes one. */

@@ -5,7 +5,7 @@
  * smallest first, until the pool's budget is spent; for the blocks that did not
  * fit, the rows matching two of their keys are pooled the same way, through a
  * bounded number of pair lookups taken in the order the blocks were measured; a
- * stoplisted word's key takes part in that pair round only. Pool membership
+ * legal form's or an article's key takes part in that pair round only. Pool membership
  * therefore depends only on the keys and what each lookup matches — never on
  * the order rows were written in or an index returns them in.
  * @module services/screening/candidate-pool
@@ -65,7 +65,7 @@ export interface CandidatePool<Id> {
  * with every later one, and each pair's shared ids pooled by the same rule, up
  * to {@link FUZZY_POOL_PAIR_LOOKUPS} lookups.
  *
- * `partners` are keys that never form a block of their own — a stoplist word's
+ * `partners` are keys that never form a block of their own — a legal form's
  * prefix, whose block is every name with a legal form — but follow the left-out
  * blocks in the pair round, so `deu` × `akt` can still narrow `Deutsche` to the
  * names that also carry `Aktiengesellschaft`. They never pair with each other.

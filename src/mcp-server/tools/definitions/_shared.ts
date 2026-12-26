@@ -13,7 +13,11 @@ import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
-import { harvestNotices, type SourceHarvestState } from '@/services/screening/source-harvest.js';
+import {
+  type SourceHarvestState,
+  standingNotices,
+  withheldNotices,
+} from '@/services/screening/source-harvest.js';
 import {
   SOURCE_CODES,
   SOURCE_LABELS,
@@ -28,7 +32,26 @@ import type { SourcesPayloadSchema } from './list-sources.tool.js';
  * is not a finding of fact, and an empty result is not a clearance.
  */
 export const SCREENING_CAVEAT =
-  'Screening aid, not a compliance determination. Results are potential matches to verify against the official source — a hit is not a finding of fact, and an empty result is not a clearance. Real sanctions compliance is a legal process this server feeds, not one it performs. Check sanctions_list_sources for coverage: zero-record CSL lists are not loaded and were not screened. Verify CSL export-control entries against agency lists and Federal Register publications. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.';
+  'Screening aid, not a compliance determination. Results are potential matches to verify against the official source — a hit is not a finding of fact, and an empty result is not a clearance. Real sanctions compliance is a legal process this server feeds, not one it performs. Check sanctions_list_sources for coverage: a list with no records is not loaded and was not screened. Verify CSL export-control entries against agency lists and Federal Register publications. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.';
+
+/** A `mirror` command as someone types it, for an npm install and for the image or a clone. */
+const mirrorCommand = (action: 'init' | 'refresh'): string =>
+  `npx -y @cyanheads/sanctions-screening-mcp-server mirror ${action} (in the Docker image or a clone: bun run mirror:${action})`;
+
+/**
+ * The `mirror_not_ready` recovery wherever the lists are read. The caller often
+ * cannot run a command on the server, so each text says who has to.
+ */
+export const LISTS_NOT_LOADED_RECOVERY = `The sanctions and export-control lists have never finished loading here, and only whoever runs this server can load them, with ${mirrorCommand('init')}. Set SANCTIONS_INIT_SKIP_GLEIF=1 to load the lists alone; without it the command also loads the GLEIF company data, which takes hours. Call again once sanctions_list_sources reports sanctionsReady true.`;
+
+/** The `mirror_not_ready` recovery wherever GLEIF is read. */
+export const GLEIF_NOT_LOADED_RECOVERY = `The GLEIF company data has never finished loading here, and only whoever runs this server can load it, with ${mirrorCommand('init')}, which takes hours. sanctions_screen_name and sanctions_screen_identifier do not need it. Call again once sanctions_list_sources reports leiReady true.`;
+
+/** What brings a loaded GLEIF mirror the fields and names an earlier release did not store. */
+export const GLEIF_RELOAD_TEXT = `a full GLEIF load, which takes hours and which whoever runs this server starts with ${mirrorCommand('init')}`;
+
+/** What loads GLEIF reporting exceptions a mirror was never given. */
+export const EXCEPTIONS_LOAD_TEXT = `Whoever runs this server loads them with ${mirrorCommand('refresh')}, or with mirror init if that command asks for it.`;
 
 /**
  * The most characters and words `sanctions_screen_name` and
@@ -53,7 +76,7 @@ export function renderNotice(notice: string | undefined): string {
 
 /** What every `notice` over the lists says beside its own guidance, on hits as on empty results. */
 export const HARVEST_NOTICE_TEXT =
-  'It also names each list the call covers whose latest refresh did not complete, that has no recorded harvest, or that has no stored entries, whether or not anything matched.';
+  'It also names each list searched whose latest refresh did not complete, that has no recorded harvest, that has no stored entries, or that kept entries its latest document leaves out, whether or not anything matched.';
 
 /** {@link HARVEST_NOTICE_TEXT}, where the result shows fields an earlier release may not have read. */
 export const HARVEST_AND_PARSER_NOTICE_TEXT = `${HARVEST_NOTICE_TEXT} A list last harvested by an earlier version of this server is named with the fields its entries may be missing.`;
@@ -73,14 +96,15 @@ const CSL_NOT_FOUND_HINT =
  * The `designation_not_found` failure of `sanctions_get_designation` and its
  * resource: a message that says when the list searched is not current, and, for
  * a CSL list, a hint in place of the declared recovery. Neither lets a miss read
- * as a delisting where the mirror cannot show one.
+ * as a delisting where the mirror cannot show one. Entries a list kept qualify
+ * a match, not a miss, so they go unmentioned here.
  */
 export function designationNotFound(
   source: SourceCode,
   entryId: string,
   states: readonly SourceHarvestState[],
 ): { data: { recovery?: { hint: string } }; message: string } {
-  const harvest = harvestNotices(states);
+  const harvest = standingNotices(states);
   const csl = CSL_SOURCE_CODES.some((code) => code === source);
   return {
     data: csl ? { recovery: { hint: CSL_NOT_FOUND_HINT } } : {},
@@ -156,11 +180,15 @@ export async function buildSourcesPayload(svc: ScreeningService): Promise<Source
     svc.leiEntityStatusLoaded(),
   ]);
   const urlFor = sourceUrls();
-  const missingCsl = counts
-    .filter(
-      (source) => source.recordCount === 0 && CSL_SOURCE_CODES.some((code) => code === source.code),
-    )
-    .map((source) => source.code);
+  const unloaded = counts.filter(({ recordCount }) => recordCount === 0).map(({ code }) => code);
+  const coverage = [
+    ...(unloaded.length > 0
+      ? [
+          `No records are loaded for ${unloaded.join(', ')}, so nothing here is searched on ${unloaded.length === 1 ? 'that list' : 'those lists'}; sanctionsReady and sanctionsAsOf can predate a list. Whoever runs this server can load the lists with ${mirrorCommand('refresh')}, adding SANCTIONS_REFRESH_SKIP_GLEIF=1 to leave GLEIF alone.`,
+        ]
+      : []),
+    ...withheldNotices(sanctions.sources),
+  ];
   const refresh = sanctions.lastRefresh;
   const lastRefresh =
     refresh.status === 'error'
@@ -174,11 +202,7 @@ export async function buildSourcesPayload(svc: ScreeningService): Promise<Source
   const harvests = new Map(sanctions.sources.map((source) => [source.code, source]));
   return {
     sanctionsReady: sanctions.ready,
-    ...(missingCsl.length
-      ? {
-          coverageNotice: `CSL export-control coverage is not loaded for ${missingCsl.join(', ')}; zero records do not mean no listed parties. Mirror readiness and sanctionsAsOf can predate these lists. Run SANCTIONS_REFRESH_SKIP_GLEIF=1 bun run mirror:refresh to load them, then check sanctions_list_sources again.`,
-        }
-      : {}),
+    ...(coverage.length > 0 ? { coverageNotice: coverage.join(' ') } : {}),
     ...(sanctions.completedAt ? { sanctionsAsOf: sanctions.completedAt } : {}),
     ...(lastRefresh ? { lastRefresh } : {}),
     leiReady: lei.ready,
@@ -239,7 +263,7 @@ export const ValiditySchema = z
   .string()
   .optional()
   .describe(
-    "The mark the list puts on this identifier, in the list's own term: Fraudulent on an OFAC document, IMO number, or MMSI; knownExpired, knownFalse, reportedLost, or revokedByIssuer on an EU document, several joined with '; '. unknown (ValidityID N) is a mark OFAC's file uses without defining. Absent when the list calls the identifier valid or marks nothing. Read from the OFAC and EU lists only, so on any other list its absence says nothing. Expiry dates are not read: an unmarked document can still have expired.",
+    "The list's own mark on an identifier it knows to be bad: Fraudulent (OFAC); knownExpired, knownFalse, reportedLost, or revokedByIssuer (EU, several joined with '; '); or unknown (ValidityID N), an OFAC mark its file does not define. Absent when the list marks nothing. Only the OFAC and EU lists publish marks. Expiry dates are not read: an unmarked document can still have expired.",
   );
 
 /** A designation's identifier, as its list publishes it, that the cross-reference matched. */
@@ -266,7 +290,7 @@ export const MatchedIdentifierSchema = z
 export const HitSourcesSchema = z
   .array(z.enum(SOURCE_CODES))
   .describe(
-    'Every screened list this candidate is on, in list order: one list, or ofac_sdn and ofac_consolidated together for an OFAC party both OFAC lists publish under one entry ID — one hit, not two. Read this, not source, for every list; the entry ID resolves in sanctions_get_designation under each.',
+    'Every searched list this party is on: one, or ofac_sdn and ofac_consolidated together when OFAC publishes it on both under one entry ID, which makes one hit, not two. That ID opens in sanctions_get_designation under each list.',
   );
 
 /** The lists beyond `source` a hit's party is on, as `format()` names them; undefined for a hit on one list. */
@@ -289,6 +313,14 @@ export function entryRefText(sourceEntryId: string, also: string | undefined): s
   const entry = escapeMarkdownInline(also ? `${sourceEntryId};` : sourceEntryId);
   return `entry ${entry}${also ? ` also listed on ${also}` : ''}`;
 }
+
+/** A cross-reference hit's `score`, declared because the hit shape is shared, and never set. */
+export const CrossReferenceScoreSchema = z
+  .number()
+  .optional()
+  .describe(
+    'Never set here: name matches are exact or strong, and only approximate ones are scored. To see those too, screen the name with sanctions_screen_name.',
+  );
 
 /** A screened input as the tools' output carries it. */
 type ScreenedInputOutput = z.infer<typeof ScreenedInputSchema>;

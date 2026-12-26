@@ -26,6 +26,7 @@ import {
   CSL_ENTRY_ID_TEXT,
   HARVEST_NOTICE_TEXT,
   HitSourcesSchema,
+  LISTS_NOT_LOADED_RECOVERY,
   renderNotice,
   SCREENING_CAVEAT,
 } from './_shared.js';
@@ -36,7 +37,7 @@ const PAGE_LIMIT = 100;
 const DesignationRowSchema = z
   .object({
     source: SOURCE_ENUM.describe(
-      "The watchlist whose record this row's fields come from — its provenance. For an OFAC party both OFAC lists publish, ofac_sdn unless only ofac_consolidated matched the active filters; sources names every selected list.",
+      "The list whose record this row's fields come from. For a party on both OFAC lists, ofac_sdn unless only the Consolidated record matched the filters; sources names both.",
     ),
     sourceLabel: z.string().describe('Human-readable name of the source list.'),
     sourceEntryId: z
@@ -87,7 +88,7 @@ const DesignationRowSchema = z
 export const listDesignationsTool = tool('sanctions_list_designations', {
   title: 'sanctions-screening-mcp-server: list designations',
   description:
-    'List designations from loaded sanctions and export-control watchlists — OFAC SDN + Consolidated, EU, UK, UN, and the six BIS/State CSL lists — by source list, sanctioning program or regime, published identifier category, and/or designation date without needing a name or identifier value. Check sanctions_list_sources for coverage before interpreting an empty result; zero-record CSL lists are not loaded. program matches one whole published program, never part of one, and a program no stored entry has comes back with the published ones to choose from; five CSL lists (bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc) publish no program. identifierType requires at least one published identifier in that category and reports matchingIdentifierCount for the kept source record; pass source and sourceEntryId to sanctions_get_designation for full aliases, identifiers, and details. designatedFrom and designatedTo bound the designation date, which is not the day a list published the entry; the notice counts the entries left out because their list gives them no date. An OFAC party published on both OFAC lists under one entry ID collapses into one row with sources naming both lists and counts once in totalAvailable. Results are deterministically paged by source list then entry ID, or newest designation first when a date bound is set: totalAvailable and hasMore report records beyond this page, and nextOffset retrieves them. This is a screening AID for a human/compliance review, NOT a compliance determination: an empty result never means "cleared."',
+    'Browse the loaded sanctions and export-control lists (OFAC SDN and Consolidated, EU, UK, UN, and six BIS and State Department lists) by list, program, identifier category, or designation date, when there is no name or number to search. program matches one whole published program, never part of one; when none matches, the notice lists the published ones to choose from. A date window covers designation dates, which are not the day a list published the entry, and the notice counts entries left out for having no date. Rows are summaries: open one with sanctions_get_designation. They come in list and entry ID order, or newest designation first when a date is set, and are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: an empty result never means cleared.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { source: 'sources' },
   input: z.object({
@@ -99,7 +100,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        'Filter by sanctioning program or regime: one whole program as a list publishes it, such as DPRK3 (OFAC), UKR (EU), or The Russia (Sanctions) (EU Exit) Regulations 2019 (UK). Part of a program never matches. Letter case and accents are ignored, and any spacing or punctuation between words reads as one space. A row can join several programs, with ", " on OFAC and "; " on CSL lists: pass one of them. When no stored entry on the selected lists has the program, the notice names the published ones that contain the text, or every one if none does. Five CSL lists (bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc) publish no program. An empty string is the same as omitting it; whitespace alone is an error.',
+        'Filter by sanctioning program or regime: one whole program as a list publishes it, such as DPRK3 (OFAC), UKR (EU), or The Russia (Sanctions) (EU Exit) Regulations 2019 (UK). Part of a program never matches, but letter case, accents, spacing, and punctuation do not matter. A row can join several programs, with ", " on OFAC and "; " on CSL lists: pass one of them. When nothing matches, notice names the published programs that contain the text, or all of them. bis_el, bis_dpl, bis_uvl, bis_meu, and state_dtc publish no program. An empty string means no filter; whitespace alone is an error.',
       ),
     identifierType: z
       .enum(IDENTIFIER_TYPES)
@@ -111,13 +112,13 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        'Earliest designation date to list, YYYY-MM-DD, that day included; usable with or without designatedTo. It bounds the designation date a list gives an entry, not the day the list published the entry, which can be later. An entry with no date, or with date text that is not a calendar date, never matches: the notice counts those per list (bis_uvl and state_dtc publish no dates). An empty string is the same as omitting it.',
+        'Earliest designation date to list, YYYY-MM-DD, that day included. Works with or without designatedTo. This is the date a list gives the designation, not the day it published the entry, which can be later. An entry with no calendar date never matches, and notice counts those for each list (bis_uvl and state_dtc publish no dates). An empty string means no bound.',
       ),
     designatedTo: z
       .string()
       .optional()
       .describe(
-        'Latest designation date to list, YYYY-MM-DD, that day included; usable with or without designatedFrom, and bounding the same date. An empty string is the same as omitting it.',
+        'Latest designation date to list, YYYY-MM-DD, that day included. Works with or without designatedFrom, on the same date. An empty string means no bound.',
       ),
     limit: pageLimitSchema(PAGE_LIMIT, 50, 'Maximum number of designations to return in one page.'),
     offset: z
@@ -126,7 +127,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .min(0)
       .default(0)
       .describe(
-        'Zero-based index of the first designation to return. Re-call with the returned nextOffset to page through every designation when hasMore is true; an offset past the end returns an empty page, not an error.',
+        'How many designations to skip. Pass nextOffset from the page before while hasMore is true. An offset past the end returns an empty page, not an error.',
       ),
   }),
   output: z.object({
@@ -161,7 +162,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        `Guidance when no designation matched (not a clearance), when offset sits past the end of the result set, or when limit was clamped. For a program filter that matched nothing, it says whether the selected lists publish the program and names published programs by list, each with the number of stored entries on that list that carry it whatever other filters are set. With a date bound set, on every page, it counts the entries each list left out because they have no calendar date. ${HARVEST_NOTICE_TEXT}`,
+        `Says what to do when no designation matched (never a clearance), when offset is past the end, or when limit was lowered to the maximum. For a program that matched nothing, it says whether the selected lists publish it and names published programs by list, each with how many stored entries carry it, other filters aside. With a date bound set, it counts on every page the entries each list left out for having no calendar date. ${HARVEST_NOTICE_TEXT}`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -185,8 +186,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The sanctions mirror has never completed an initial sync.',
       retryable: true,
-      recovery:
-        'Run the mirror:init lifecycle script to load the sanctions lists, then retry; check sanctions_list_sources for readiness.',
+      recovery: LISTS_NOT_LOADED_RECOVERY,
     },
   ],
 

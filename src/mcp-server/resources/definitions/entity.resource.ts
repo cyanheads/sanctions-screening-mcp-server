@@ -8,6 +8,7 @@
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { canonicalLei, LeiInputSchema } from '@/mcp-server/normalize-inputs.js';
+import { GLEIF_NOT_LOADED_RECOVERY } from '@/mcp-server/tools/definitions/_shared.js';
 import { leiChecksumValid } from '@/services/screening/lei-checksum.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
 
@@ -15,9 +16,9 @@ export const entityResource = resource('sanctions://entity/{lei}', {
   name: 'sanctions-screening-mcp-server: entity',
   title: 'sanctions-screening-mcp-server: entity',
   description:
-    "Fetch one GLEIF Level 1 legal-entity record by LEI — a read-only URI mirror of sanctions_get_entity's entity payload. The sanctions cross-reference is available only via the tool.",
+    'The GLEIF record of one company or other legal entity, by LEI: what sanctions_get_entity returns, without its screening against the lists, which only the tool runs.',
   mimeType: 'application/json',
-  // GLEIF Level 1 records change only when a delta is applied out-of-band.
+  // A GLEIF record changes only when a refresh applies a GLEIF delta or load.
   // Private for the same reason as the designation resource.
   cacheHint: { ttlMs: 3_600_000, cacheScope: 'private' },
   params: z.object({
@@ -43,7 +44,7 @@ export const entityResource = resource('sanctions://entity/{lei}', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The GLEIF (LEI) mirror has never completed an initial sync.',
       retryable: true,
-      recovery: 'Run the mirror:init lifecycle script to load the GLEIF golden copy, then retry.',
+      recovery: GLEIF_NOT_LOADED_RECOVERY,
     },
   ],
 

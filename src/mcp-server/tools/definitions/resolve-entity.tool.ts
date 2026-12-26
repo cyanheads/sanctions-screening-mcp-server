@@ -16,14 +16,21 @@ import {
   LEI_STRICT_SCAN_BOUND,
 } from '@/services/screening/screening-service.js';
 import { fold, tokenize } from '@/services/screening/text-matching.js';
-import { gleifNameTypeText, MAX_NAME_CHARS, MAX_NAME_WORDS, renderNotice } from './_shared.js';
+import {
+  GLEIF_NOT_LOADED_RECOVERY,
+  GLEIF_RELOAD_TEXT,
+  gleifNameTypeText,
+  MAX_NAME_CHARS,
+  MAX_NAME_WORDS,
+  renderNotice,
+} from './_shared.js';
 
 const PAGE_LIMIT = 50;
 
 export const resolveEntityTool = tool('sanctions_resolve_entity', {
   title: 'sanctions-screening-mcp-server: resolve entity',
   description:
-    "Resolve a company or organization name (with an optional jurisdiction: a country code, which includes its subdivisions, or an ISO 3166-2 subdivision code) to candidate GLEIF Legal Entity Identifiers (LEIs), ranked. This turns a free-text counterparty name into a stable global identifier that sanctions_get_entity and sanctions_trace_ownership key off. Every name GLEIF publishes takes part: the legal name, previous legal names, trading names, alternative-language legal names, and ASCII transliterations of a legal name in another script — each candidate reports the name it matched on and that name's type, one candidate per LEI. Strict mode (default) matches exact-normalized then all-tokens-present; fuzzy mode (or auto when strict is empty) adds Jaro-Winkler scoring labeled approximate with a raw 0–1 score plus the count of query tokens the matched name covers, which orders candidates that tie on score (beside separate letters or a legal form such as A.O. or Public Joint Stock Company, the name's own words the candidate covers count first). Results are paged: totalAvailable and hasMore report candidates beyond the returned page, and nextOffset retrieves them. Returns potential matches to confirm against the GLEIF record — name resolution is a candidate ranking, not an authoritative identification.",
+    'Find the Legal Entity Identifier (LEI) of a company or organization in the GLEIF registry, the identifier that sanctions_get_entity and sanctions_trace_ownership take. Searches every name GLEIF publishes: legal, previous, trading, and alternative-language names, and transliterations. Returns ranked candidates, one per LEI, each with the name that matched and its type. Strict mode (default) finds the same name (exact) and names holding every word of it (strong), and falls back to scored approximate matches when there are none. By default only companies whose registration is current are returned: set status to any for one that failed, merged, or let its LEI lapse. A jurisdiction narrows the search to a country, subdivisions included, or to one subdivision. Results are paged: pass nextOffset as offset while hasMore is true. A candidate is not an identification: confirm it with the address and registration number from sanctions_get_entity. A company without an LEI is not in GLEIF at all, so an empty result does not mean that it does not exist.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { mode: 'matchMode', query: 'name' },
   input: z.object({
@@ -54,13 +61,13 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
       .enum(['strict', 'fuzzy'])
       .default('strict')
       .describe(
-        'strict (default): exact then all-tokens-present. fuzzy: also scored Jaro-Winkler.',
+        'strict (default): exact names, then names holding every word, then approximate matches if there are none. fuzzy: always adds approximate matches, scored by spelling.',
       ),
     status: z
       .enum(['any', 'issued', 'lapsed'])
       .default('issued')
       .describe(
-        "Registration status filter. issued (default) matches ISSUED; lapsed matches exactly LAPSED; any also reaches other or missing statuses. If the filter leaves no strict match, notice reports strict candidates it excluded. Each candidate's status field names its published state.",
+        'Which registrations to return. issued (default) leaves out every company whose registration is lapsed, retired, merged, or otherwise no longer current, so use any for a counterparty that failed, merged, or was dissolved. lapsed returns exactly LAPSED. When the filter hides every strict match, or an exact match with none left in the results, notice says how many it hid and their statuses.',
       ),
     minScore: z
       .number()
@@ -100,13 +107,13 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
             matchType: z
               .enum(['exact', 'strong', 'approximate'])
               .describe(
-                'exact = normalized equality; strong = all tokens present; approximate = fuzzy.',
+                'exact: the same name, ignoring case, accents, and punctuation. strong: the name holds every word of the query and may hold more, so it can be another company of the group. approximate: similar spelling.',
               ),
             score: z
               .number()
               .optional()
               .describe(
-                'Raw Jaro-Winkler similarity (0–1) for approximate hits only — a real measurement.',
+                'Spelling similarity (raw Jaro-Winkler, 0–1) of the closest pair of words, or of the two whole names where that is higher; legal forms and articles never set it. One shared word scores 1, so read it with queryTokenCoverage. Absent for exact and strong matches.',
               ),
             queryTokenCoverage: z
               .object({
@@ -114,13 +121,13 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
                   .number()
                   .int()
                   .describe(
-                    "Query tokens matched one-to-one by the matched name's tokens (each name token covering at most one query token) at the applied score floor. A lone Latin, Cyrillic, or Greek letter beside a longer word that is not a common legal form, article, or other function word (the S and A of Acme S.A.) is compared like any other token, never read as an initial of a longer one, and such letters alone admit no candidate by its words, unless they are all the words it has (M.S.D.).",
+                    'Words of the query, as typed, that the matched name accounts for by spelling at the score floor. A legal form that both names have counts for every word it is typed with (Public Joint Stock Company: 4), however the name spells it.',
                   ),
-                total: z.number().int().describe('Total tokens in the normalized query.'),
+                total: z.number().int().describe('Words in the query.'),
               })
               .optional()
               .describe(
-                'How much of the query the matched name explains, as a literal token count — a second real measurement, never folded into score. It breaks ties in score, because one shared exact token pins several candidates at the same score. When the query holds a separate letter (A.O.) or a legal-form word such as public or cv, the candidate covering more of its other words ranks first, even at a lower count here. Absent for exact/strong matches.',
+                'How many of the query words the matched name accounts for: a count, never part of score. Absent for exact and strong matches.',
               ),
             jurisdiction: z
               .string()
@@ -131,7 +138,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
           .describe('One LEI candidate — confirm against the GLEIF record before relying on it.'),
       )
       .describe(
-        'LEI candidates, ranked by match type, then score, then how much of the query each matched name explains (see queryTokenCoverage).',
+        'LEI candidates: exact, then strong, then approximate. When the query mixes words that many GLEIF names hold (Holdings, International) with rarer ones, approximate matches that hold more of the rarer ones come first, even at a lower score. Then they are ordered by score, by how many words of the query other than legal forms and articles they hold, and by queryTokenCoverage. Ties are in LEI order, which says nothing about relevance.',
       ),
   }),
   enrichment: {
@@ -186,8 +193,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The GLEIF (LEI) mirror has never completed an initial sync.',
       retryable: true,
-      recovery:
-        'Run the mirror:init lifecycle script to load the GLEIF golden copy, then retry; check sanctions_list_sources for readiness.',
+      recovery: GLEIF_NOT_LOADED_RECOVERY,
     },
   ],
 
@@ -257,8 +263,10 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
         status === undefined ? `no published status: ${count}` : `${status}: ${count}`,
       );
       const bound = countBasis === 'lower_bound' ? 'at least ' : '';
+      // True in both cases the service reports: no strict match left, and strict
+      // matches left but none of them exact.
       notices.push(
-        `The registration-status filter excluded ${bound}${count} strict candidates (${buckets.join(', ')}). Set status:"any" to include them.`,
+        `None of the results has exactly this name, and the status filter "${input.status}" hid ${bound}${count} ${count === 1 ? 'record' : 'records'} whose name holds every word of it (${buckets.join(', ')}). The company you are looking for may be among them: repeat with status "any".`,
       );
     }
     if (result.strictScanBounded) {
@@ -273,7 +281,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
     }
     if (!result.alternateNamesIndexed) {
       notices.push(
-        "Alternate names — GLEIF's trading, previous, alternative-language, and ASCII-transliterated names — are not yet indexed on this mirror, so only legal names were searched; an entity published only under one of them cannot be found until mirror:init reloads the GLEIF golden copy.",
+        `Only legal names were searched: GLEIF's alternate names (previous, trading, alternative-language, and transliterated) are not yet indexed here, so a company cannot be found by one. Search its legal name. The index needs ${GLEIF_RELOAD_TEXT}.`,
       );
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));

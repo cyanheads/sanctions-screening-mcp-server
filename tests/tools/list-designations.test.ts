@@ -231,7 +231,7 @@ describe('sanctions_list_designations (empty / unready mirror)', () => {
         data: {
           reason: 'mirror_not_ready',
           retryable: true,
-          recovery: { hint: expect.stringContaining('mirror:init') },
+          recovery: { hint: expect.stringContaining('mirror init') },
         },
       },
     });

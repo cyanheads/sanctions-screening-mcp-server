@@ -317,16 +317,14 @@ describe('per-list fuzzy completion on both surfaces (#59)', () => {
     );
   });
 
-  it('states the per-list rule in the tool and matchMode descriptions', () => {
-    for (const description of [
-      screenNameTool.description,
-      screenNameTool.input.shape.matchMode.description,
-    ]) {
-      expect(description).toMatch(/each selected list strict finds nothing on/);
-      expect(description).toMatch(
-        /over the UK and UN lists either way for a name holding a letter outside the Latin script/,
-      );
-    }
+  it('states the per-list rule in the tool description, and points there from matchMode', () => {
+    expect(screenNameTool.description).toMatch(/each list with no strict hit/);
+    expect(screenNameTool.description).toMatch(
+      /the UK and UN lists for any name with a letter outside the Latin script/,
+    );
+    expect(screenNameTool.input.shape.matchMode.description).toMatch(
+      /lists that does not settle also get approximate matches, as the tool description explains/,
+    );
   });
 });
 

@@ -21,6 +21,7 @@ import {
   CSL_ENTRY_ID_TEXT,
   HARVEST_NOTICE_TEXT,
   HitSourcesSchema,
+  LISTS_NOT_LOADED_RECOVERY,
   MAX_NAME_CHARS,
   MAX_NAME_WORDS,
   renderNotice,
@@ -30,18 +31,10 @@ import {
 const SOURCE_ENUM = z.enum(SOURCE_CODES);
 const PAGE_LIMIT = 100;
 
-/** The query words a completion candidate need not cover — `FUZZY_STOPLIST` in words. */
-const UNCOUNTED_WORDS =
-  'common legal forms (Ltd, LLC), articles and other function words, and the jurisdiction codes uk, usa, uae, and rf';
-
-/** The query words a completion candidate may lack when it holds the rest exactly — `completionWords` in words. */
-const WORDS_LEFT_OUT =
-  "a common legal form in letters or words, such as S.A. or Public Joint Stock Company, may go without when the name holds every other word exactly, and so, except in a person's name, may a ship's prefix such as M/V or a less common form such as S.A.L., beside a single word only when the name has no other";
-
 const HitSchema = z
   .object({
     source: SOURCE_ENUM.describe(
-      "The watchlist whose record this hit's fields come from — its provenance. For an OFAC party both OFAC lists publish, ofac_sdn unless the Consolidated record matched alone or better; sources names every list.",
+      "The list whose record this hit's fields come from. For a party on both OFAC lists, ofac_sdn unless the Consolidated record matched alone or better; sources names both.",
     ),
     sourceLabel: z.string().describe('Human-readable name of the source list.'),
     sourceEntryId: z
@@ -75,13 +68,13 @@ const HitSchema = z
     matchType: z
       .enum(['exact', 'strong', 'approximate'])
       .describe(
-        'exact = native normalized name equality; strong = all native query tokens present, a legal form counting in any spelling of the same form (Ltd and Limited, S.A. and SA, LLC and OOO, PLC and Public Company Limited; never LLC and Ltd); approximate = fuzzy/phonetic, optionally comparing Russian-alphabet romanizations, or a whole-word read of the romanization of a Russian-alphabet name, retaining the published matchedName.',
+        'exact: the same name, ignoring case, accents, and punctuation. strong: the listed name holds every word of the query and may hold more, so it can be another party (a parent, a relative, a subsidiary); spellings of one legal form count as equal (Ltd and Limited, LLC and OOO), different forms do not (LLC and Ltd). approximate: similar in spelling or sound, or equal once a Russian-alphabet name is written in Latin letters.',
       ),
     score: z
       .number()
       .optional()
       .describe(
-        'Raw Jaro-Winkler similarity (0–1) for approximate hits only, measured on native or Russian-alphabet romanized comparison forms — not a confidence verdict or an official alias. Absent for exact/strong hits.',
+        'Spelling similarity (raw Jaro-Winkler, 0–1) of the closest pair of words, or of the two whole names where that is higher; legal forms and articles never set it. It is not a confidence that the parties are the same: one shared word scores 1, so read it with queryTokenCoverage. Absent for exact and strong hits.',
       ),
     queryTokenCoverage: z
       .object({
@@ -89,20 +82,20 @@ const HitSchema = z
           .number()
           .int()
           .describe(
-            `Query tokens matched one-to-one by this candidate's tokens (each candidate token covering at most one query token): by spelling at the applied score floor, by a candidate token that starts with an initial of the query (V. and Vladimir; on a person or a record of unknown type only), or by sound (counted again in phonetic). An initial is a lone Latin, Cyrillic, or Greek letter beside a longer word of the name, and neither that word nor the token it matches is among ${UNCOUNTED_WORDS}. Initials alone admit no candidate by its words, unless they are all the words it has (M.S.D.).`,
+            'Words of the query, as typed, that the matched name accounts for: by spelling at the score floor, by an initial on either side (V. for Vladimir, on a person or an entry of unknown type), or by sound. A legal form that both names have counts for every word it is typed with (Public Joint Stock Company: 4), however the list spells it.',
           ),
         phonetic: z
           .number()
           .int()
           .optional()
           .describe(
-            `Of covered, the query tokens matched by sound alone: paired one-to-one with a candidate token sharing their primary Double-Metaphone key (at least three characters long, e.g. gaddafi and qadhafi, both KTF) at Jaro-Winkler 0.65 or more, with neither word among ${UNCOUNTED_WORDS}. A sound match on its own never admits a candidate or raises its score; beside one, a matched initial can (M. Gaddafi and M. Qadhafi). Absent when zero.`,
+            'Of covered, the words matched by sound alone (gaddafi and qadhafi). Sound never raises score. Absent when zero.',
           ),
-        total: z.number().int().describe('Total tokens in the normalized query.'),
+        total: z.number().int().describe('Words in the query.'),
       })
       .optional()
       .describe(
-        'How much of the query this candidate explains, as a literal token count — a second real measurement, never folded into score. It breaks ties in score, because one shared exact token pins several candidates at the same score; of two equal counts, the one with fewer words matched by sound ranks first. When the query holds a separate letter (V., M/V) or a legal-form word such as public or cv, the candidate covering more of its other words ranks first, even at a lower count here. Absent for exact/strong hits.',
+        'How many of the query words the matched name accounts for: a count, never part of score. Absent for exact and strong hits.',
       ),
     program: z
       .string()
@@ -143,7 +136,8 @@ const HitSchema = z
 
 export const screenNameTool = tool('sanctions_screen_name', {
   title: 'sanctions-screening-mcp-server: screen name',
-  description: `Screen a name (person, company, vessel, aircraft) against loaded sanctions and export-control watchlists — OFAC SDN + Consolidated, EU, UK, UN, and the six BIS/State CSL lists — alias- and fuzzy-aware. Check sanctions_list_sources for coverage before interpreting an empty result; zero-record CSL lists are not loaded. Returns scored potential matches with the source list, sanctioning program, designation date, and the matched alias; an OFAC party both OFAC lists publish under one entry ID is one hit, its sources naming both lists. Strict mode (default) matches exact-normalized then all-tokens-present, a legal form matching any spelling of the same form (Ltd and Limited, S.A. and SA, LLC and OOO), then runs a fuzzy pass over each selected list strict finds nothing on, or matches only by reading a legal form's letters as the form (S.A. as SA), and over the UK and UN lists either way for a name holding a letter outside the Latin script: a full pass when strict matches no list in any other way, otherwise one that adds only candidates giving every word of the name other than ${UNCOUNTED_WORDS} a word of their own, by spelling, by an initial (V. and Vladimir, on a person or a record of unknown type), or by a close sound (${WORDS_LEFT_OUT}), ranked after the strict hits. For a name in the Russian alphabet, each other list strict found something on is also read for names holding every word of the name's romanization as a whole word, labeled approximate. Fuzzy mode runs the fuzzy pass over every selected list. It adds Jaro-Winkler and phonetic matching and labels hits approximate with a raw 0–1 similarity score plus the count of query tokens the candidate covers, which orders candidates that tie on score (beside separate letters or a legal form such as M/V or Public Joint Stock Company, the name's own words the candidate covers count first); fuzzySources names the lists a fuzzy pass or that read searched. Results are paged: totalAvailable and hasMore report matches beyond the returned page, and nextOffset retrieves them. This is a screening AID for a human/compliance review, NOT a compliance determination: a hit means "review this candidate against the official source," and an empty result never means "cleared."`,
+  description:
+    'Screen a name (person, company, vessel, or aircraft) against the loaded sanctions and export-control lists: OFAC SDN and Consolidated, EU, UK, UN, and six BIS and State Department lists, with every alias they publish. Each hit gives the list, the program, the designation date, and the listed name that matched. Strict mode (default) finds the same name (exact) and names holding every word of it (strong), with spellings of one legal form equal (Ltd and Limited). It then searches the lists that did not settle for approximate matches, scored by spelling: each list with no strict hit, or with hits only through the letters of a legal form (S.A. as SA), and the UK and UN lists for any name with a letter outside the Latin script. When some list did settle, only names accounting for every word of the query except legal forms and articles are kept, by spelling, sound, or initial. A name in the Russian alphabet is also compared in Latin letters. fuzzySources names the lists searched for approximate matches. Fuzzy mode searches every selected list that way. Pass one name per call, without titles or job descriptions, since a strict match needs every word. Results are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { mode: 'matchMode', query: 'name', source: 'sources' },
   input: z.object({
@@ -163,7 +157,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .enum(['strict', 'fuzzy'])
       .default('strict')
       .describe(
-        `strict (default): exact-normalized, then all-tokens-present with a legal form matching any spelling of the same form (Ltd and Limited, S.A. and SA, LLC and OOO), then a fuzzy pass over each selected list strict finds nothing on, or matches only by reading a legal form's letters as the form (S.A. as SA), and over the UK and UN lists either way for a name holding a letter outside the Latin script — a full pass when strict matches no list in any other way, otherwise adding only candidates that give every word of the name other than ${UNCOUNTED_WORDS} a word of their own, by spelling, by an initial (V. and Vladimir, on a person or a record of unknown type), or by a close sound (${WORDS_LEFT_OUT}); for a name in the Russian alphabet, each other list strict found something on is also read for names holding every word of its romanization as a whole word, labeled approximate. fuzzy: a scored Jaro-Winkler + phonetic pass over every selected list.`,
+        'strict (default): exact names, then names holding every word, with spellings of one legal form equal (Ltd and Limited); lists that does not settle also get approximate matches, as the tool description explains. fuzzy: also a scored similarity and sound pass over every selected list.',
       ),
     minScore: z
       .number()
@@ -171,7 +165,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .max(1)
       .optional()
       .describe(
-        "Score floor for approximate hits (0–1), applied uniformly to every fuzzy candidate regardless of how it was matched (Jaro-Winkler, token, or phonetic); a query token counts toward queryTokenCoverage by spelling only when its match clears it too, an initial also when a token of a person's name, or of a record of unknown type, starts with it, and a token matched by sound counts toward coverage without admitting a candidate on its own. It governs every fuzzy pass: fuzzy mode, and in strict mode the pass that follows strict matching, so raising it can remove approximate hits from a strict screen as well. Exact and strong hits are unaffected. Defaults to the server's configured floor.",
+        "Lowest score an approximate hit may have (0–1), in strict mode as well as fuzzy: lower it for loose transliterations, raise it to drop weak matches. Exact and strong hits are unaffected. Defaults to the server's configured floor (0.85 unless changed).",
       ),
     sources: z
       .array(SOURCE_ENUM)
@@ -195,7 +189,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Potential matches, ranked by match type, then score, then how much of the query each candidate explains (see queryTokenCoverage). Candidates tied on all three are ordered by source list, then entry ID — not by relevance.',
+        'Potential matches: exact, then strong, then approximate. When the query mixes words that many listed names hold (Group, Trading, Vladimir) with rarer ones, approximate hits that hold more of the rarer ones come first, even at a lower score. Then they are ordered by score, by how many words of the query other than legal forms and articles they hold, and by queryTokenCoverage. Ties are in list and entry ID order, which says nothing about relevance.',
       ),
     caveat: z
       .string()
@@ -208,14 +202,12 @@ export const screenNameTool = tool('sanctions_screen_name', {
     matchModeUsed: z
       .string()
       .describe(
-        "fuzzy when a full fuzzy pass searched every selected list (fuzzy mode, or a strict screen that matched no list, or matched only by reading a legal form's letters as the form, S.A. as SA); strict otherwise, including a strict screen completed by a fuzzy pass over the lists strict found nothing on or matched only that way and, for a name holding a letter outside the Latin script, the UK and UN lists, and one that also read the other strict-matched lists for the romanized words of a Russian-alphabet name.",
+        'fuzzy when every selected list was searched for approximate matches: in fuzzy mode, or in strict mode when no list settled. strict otherwise, even when fuzzySources names lists that were.',
       ),
     fuzzySources: z
       .array(SOURCE_ENUM)
       .optional()
-      .describe(
-        `The selected lists a fuzzy pass or the romanized read searched, in list order; absent when neither ran. With matchModeUsed strict, the fuzzy pass searched the lists strict found nothing on or matched only by reading a legal form's letters as the form (S.A. as SA), plus the UK and UN lists for a name holding a letter outside the Latin script, and only its candidates giving every word of the name other than ${UNCOUNTED_WORDS} a word of their own, by spelling, by an initial (V. and Vladimir, on a person or a record of unknown type), or by a close sound (${WORDS_LEFT_OUT}), were added. For a Russian-alphabet name the read searched every other list strict found something on, and added only names holding every word of the name's romanization as a whole word.`,
-      ),
+      .describe('The lists searched for approximate matches, in list order; absent when none was.'),
     totalCount: z.number().describe('Number of potential matches returned in this page.'),
     totalAvailable: z
       .number()
@@ -225,7 +217,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
     totalAvailableBasis: z
       .enum(['exact', 'lower_bound'])
       .describe(
-        'How to read totalAvailable: exact = no fuzzy pass ran: the strict set plus any romanized-read hits (fuzzySources is absent unless that read ran); lower_bound = a fuzzy pass ran (fuzzySources is present), which scores only the candidates blocking pooled, so more matches may exist beyond the result set.',
+        'exact: totalAvailable counts every match. lower_bound: a similarity search ran, which compares a limited pool of names, so more approximate matches may exist; a more distinctive name narrows it.',
       ),
     hasMore: z
       .boolean()
@@ -266,8 +258,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The sanctions mirror has never completed an initial sync.',
       retryable: true,
-      recovery:
-        'Run the mirror:init lifecycle script to load the sanctions lists, then retry; check sanctions_list_sources for readiness.',
+      recovery: LISTS_NOT_LOADED_RECOVERY,
     },
   ],
 

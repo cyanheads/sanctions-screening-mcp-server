@@ -641,7 +641,7 @@ describe('sanctions://sources provenance parity', () => {
     expect(contentText(before)).toContain('**GLEIF alternate-name index:** not built');
     expect(contentText(before)).toContain('sanctions_resolve_entity searches legal names only');
 
-    // What a golden-copy load (mirror:init) records once it has rewritten every entity.
+    // What a golden-copy load (mirror init) records once it has rewritten every entity.
     await global.service.markLeiReady(FIXTURE_LEI_ENTITIES.length, undefined, {
       namesIndexed: true,
     });
@@ -662,7 +662,7 @@ describe('sanctions://sources provenance parity', () => {
     const text = contentText(result);
     expect(text).toContain('**GLEIF mirror:** NOT ready');
     expect(text).toContain(
-      '**GLEIF alternate-name index:** none yet — the GLEIF mirror has never completed a load. mirror:init loads the golden copy and builds the index with it.',
+      '**GLEIF alternate-name index:** none yet — the GLEIF mirror has never completed a load. It needs a full GLEIF load, which takes hours and which whoever runs this server starts with npx -y @cyanheads/sanctions-screening-mcp-server mirror init (in the Docker image or a clone: bun run mirror:init).',
     );
     expect(text).not.toContain('**GLEIF alternate-name index:** built');
   });

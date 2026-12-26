@@ -228,7 +228,7 @@ describe('screening tools (seeded)', () => {
         .filter((b) => b.type === 'text')
         .map((b) => b.text)
         .join('\n');
-      expect(text).toContain('Restart sanctions_trace_ownership');
+      expect(text).toContain('Start sanctions_trace_ownership again');
       expect(text).toContain('no cursor');
     }
   });
@@ -540,7 +540,7 @@ describe('query-token coverage on both client surfaces (issue #15)', () => {
 
   it('adds excluded strict registration statuses to both result surfaces', async () => {
     const result = await runToolContract(resolveEntityTool, { name: 'Qorvath Nominee Services' });
-    const counts = '2 strict candidates (LAPSED: 1, RETIRED: 1)';
+    const counts = 'hid 2 records whose name holds every word of it (LAPSED: 1, RETIRED: 1)';
     expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(counts) });
     expect(result.content).toEqual(
       expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(counts) })]),
@@ -557,7 +557,7 @@ describe('query-token coverage on both client surfaces (issue #15)', () => {
       })),
     );
     const result = await runToolContract(resolveEntityTool, { name: 'Qorvath Bounded Registry' });
-    const notice = 'excluded at least 2000 strict candidates (LAPSED: 2000)';
+    const notice = 'hid at least 2000 records whose name holds every word of it (LAPSED: 2000)';
     expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(notice) });
     expect(result.content).toEqual(
       expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(notice) })]),

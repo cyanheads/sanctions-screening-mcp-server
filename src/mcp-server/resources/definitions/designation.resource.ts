@@ -13,6 +13,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   CSL_ENTRY_ID_TEXT,
   designationNotFound,
+  LISTS_NOT_LOADED_RECOVERY,
   SCREENING_CAVEAT,
 } from '@/mcp-server/tools/definitions/_shared.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
@@ -43,7 +44,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
   name: 'sanctions-screening-mcp-server: designation',
   title: 'sanctions-screening-mcp-server: designation',
   description:
-    "Fetch one sanctions designation by source list + entry ID, the list's published reference number, or, for a UK or EU designation, the UN reference number it implements — a read-only URI mirror of sanctions_get_designation, including last-updated date (on uk and un), statement of reasons, parent companies, and subsidiaries (on uk) and full unpaged OFAC ProfileRelationship links (on ofac_sdn and ofac_consolidated). On each link, direction says which side this entry is on: from, this entry is the subject of type (this entry, type, linked entry); to, the linked entry is the subject (linked entry, type, this entry). notice, when present, says that the list's latest refresh did not complete, that no harvest of it is recorded, or that an earlier version of this server harvested it, with the fields its entries may be missing. Values are as the source published them, but the server does not read every published field, so a missing field does not show that the source omitted it. A screening aid, not a determination.",
+    "The full record of one designation, by source list and entry ID, the list's published reference number, or, on uk and eu, the UN reference number it implements. It holds what sanctions_get_designation returns, except that an OFAC record's links to other designations come all at once, not in pages. On each link, direction says which side this entry is on: from, this entry is the subject of type (this entry, type, linked entry); to, the linked entry is the subject (linked entry, type, this entry). notice, when present, says that the list's latest refresh did not complete, that no harvest of it is recorded, that it kept entries its latest document leaves out, or that an earlier version of this server harvested it, with the fields its entries may be missing. Values are as published, but not every published field is read, so a missing field does not show that the source omitted it. A screening aid, not a determination.",
   mimeType: 'application/json',
   // A designation only changes when its source list republishes, which this
   // server picks up on the daily refresh cron. Scoped private, not public: the
@@ -79,7 +80,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The sanctions mirror has never completed an initial sync.',
       retryable: true,
-      recovery: 'Run the mirror:init lifecycle script to load the sanctions lists, then retry.',
+      recovery: LISTS_NOT_LOADED_RECOVERY,
     },
   ],
 

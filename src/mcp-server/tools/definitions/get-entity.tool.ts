@@ -21,9 +21,11 @@ import { earlierParserNotices, harvestNotices } from '@/services/screening/sourc
 import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
   alsoListedText,
+  CrossReferenceScoreSchema,
   CSL_ENTRY_ID_TEXT,
   crossReferencePointer,
   entryRefText,
+  GLEIF_NOT_LOADED_RECOVERY,
   gleifNameTypeText,
   HARVEST_AND_PARSER_NOTICE_TEXT,
   HitSourcesSchema,
@@ -48,7 +50,7 @@ const CROSS_REFERENCE_SCREEN_LIMIT = 25;
 export const getEntityTool = tool('sanctions_get_entity', {
   title: 'sanctions-screening-mcp-server: get entity',
   description:
-    "Fetch the full GLEIF Level 1 record for one LEI: legal name, other/trading names, legal and headquarters addresses, registration status, entity status and successor entities, jurisdiction, registration authority and ID, and last-update date — plus a sanctions cross-reference against all loaded watchlists. The cross-reference screens the legal name and every other and transliterated name strict (exact, then all tokens present with a legal form matching any spelling of the same form, such as Ltd and Limited or LLC and OOO — never fuzzy, unlike sanctions_screen_name), and looks up the LEI and the registration number as exact non-document identifiers, the registration number matching only an identifier published for the country of the entity's legal jurisdiction. Hits merge to one per designation, an OFAC party both OFAC lists publish to one hit whose sources names both: matchedOn names every input that produced each, and a hit only an identifier produced carries matchedIdentifiers and no matchedName. The screening cross-reference is a screening AID: a hit is a candidate to verify against the official source, and no hit is not a clearance. screeningStatus says whether that cross-reference actually ran — an empty sanctionsHits under not_ready means the sanctions mirror was unavailable, not that nothing matched. sanctionsScreen says whether the hit list is the whole set: it reports how many potential matches existed before the cap, so a capped cross-reference is distinguishable from a complete one. A retired, merged, or duplicate LEI can name successors, the entities that took it over: pass a successor's LEI to sanctions_get_entity or sanctions_trace_ownership, since successors are listed, never screened or followed; entityStatusLoaded false means the record was stored before entity status and successors were read, not that it has none. LEI must be a 20-character GLEIF identifier (18 alphanumerics + 2 check digits).",
+    "Get the GLEIF record of one company by LEI (names, addresses, jurisdiction, registration number, status, and successors), screened against the loaded sanctions and export-control lists in the same call. The screen covers the legal name and every other and transliterated name, strict (exact, or every word present, never fuzzy), plus the LEI and the registration number; a registration number counts only when the list gives it the company's own country. It misses other spellings, so screen the name with sanctions_screen_name too. Each hit is one designation, and matchedOn says which names or numbers found it. A hit is a candidate to verify against the official source, and no hit is not a clearance. Check screeningStatus: under not_ready the lists were not loaded and nothing was screened. When sanctionsScreen.hasMore is true, the hits shown are not all of them. A retired or merged company can name successors, which are not screened here: call this tool again with the successor's LEI. This is a screening aid, not a compliance determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     lei: LeiInputSchema.describe('The 20-character GLEIF Legal Entity Identifier to look up.'),
@@ -109,7 +111,7 @@ export const getEntityTool = tool('sanctions_get_entity', {
     entityStatusLoaded: z
       .boolean()
       .describe(
-        'False when this record was stored before entity status and successors were read: their absence then says nothing. A GLEIF refresh that updates the record, or mirror:init, loads them.',
+        'False when entity status and successors were never read for this record, so whether it has a successor is unknown.',
       ),
     legalAddress: z.string().optional().describe('Single-line legal address, when published.'),
     headquartersAddress: z
@@ -155,10 +157,7 @@ export const getEntityTool = tool('sanctions_get_entity', {
               .enum(['exact', 'strong', 'approximate'])
               .optional()
               .describe('Exact or strong, never approximate. Absent for identifier-only hits.'),
-            score: z
-              .number()
-              .optional()
-              .describe('Never set here: the cross-reference uses strict matching.'),
+            score: CrossReferenceScoreSchema,
             matchedIdentifiers: z
               .array(MatchedIdentifierSchema)
               .optional()
@@ -238,7 +237,7 @@ export const getEntityTool = tool('sanctions_get_entity', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The GLEIF (LEI) mirror has never completed an initial sync.',
       retryable: true,
-      recovery: 'Run the mirror:init lifecycle script to load the GLEIF golden copy, then retry.',
+      recovery: GLEIF_NOT_LOADED_RECOVERY,
     },
   ],
 
@@ -344,7 +343,7 @@ export const getEntityTool = tool('sanctions_get_entity', {
     if (r.entityStatus) lines.push(`**Entity status:** ${escapeMarkdownInline(r.entityStatus)}`);
     if (!r.entityStatusLoaded) {
       lines.push(
-        '**Entity status and successors:** not loaded for this record — it was stored before they were read, so this does not mean no successor. A GLEIF refresh that updates the record, or mirror:init, loads them.',
+        '**Entity status and successors:** not loaded for this record, so whether it has a successor is unknown. Check the LEI at https://search.gleif.org.',
       );
     } else if (r.successors?.length) {
       // GLEIF names a successor by LEI, by name (one without an LEI), or both.

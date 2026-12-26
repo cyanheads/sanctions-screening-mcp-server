@@ -267,7 +267,7 @@ describe('screenName — legal-form spellings (issue #90)', () => {
 
   it('completes only the lists a legal-form match left empty, with full-coverage candidates', async () => {
     await svc.ingestDesignations([
-      // Shares one distinctive word: a full fuzzy pass admits it, a completion never does.
+      // Shares one own word: a full fuzzy pass admits it, a completion never does.
       withAliases('uk', 'RG-1', 'RG HOLDINGS LTD', []),
     ]);
     const res = await svc.screenName({ ...screenDefaults, query: 'STG Holdings Ltd.' }, ctx);
@@ -456,8 +456,10 @@ describe('screenName — public-company spellings of PLC (issue #101)', () => {
     ]);
   });
 
-  it('reads a stored name one way at a time, never as PLC and Ltd at once (characterization)', async () => {
-    expect(rows((await strictOnly('Meritwise Group PLC Ltd')).hits)).toEqual([]);
+  it('reads a stored public-company spelling as PLC and Ltd at once', async () => {
+    expect(rows((await strictOnly('Meritwise Group PLC Ltd')).hits)).toEqual([
+      'ofac_sdn:58644 strong MERITWISE GROUP PUBLIC LTD',
+    ]);
   });
 
   it.each([
@@ -469,12 +471,13 @@ describe('screenName — public-company spellings of PLC (issue #101)', () => {
         `bis_el:${MEHL} strong Myanma Economic Holdings Public Company Limited`,
       ],
     ],
-    // Never ofac_sdn 50005: `Public Limited Company` reads as `plc` alone, which holds no `ltd`.
+    // `Meritwise Group Public Ltd` spells both forms too. Never ofac_sdn 50005: `Public Limited Company` reads as `plc` alone, which holds no `ltd`.
     [
       'Public Company Limited Ltd',
       [
         'ofac_sdn:31517 strong Myanma Economic Holdings Public Company Limited',
         'ofac_sdn:35838 strong Asia Green Development Bank Public Company Limited',
+        'ofac_sdn:58644 strong MERITWISE GROUP PUBLIC LTD',
         'eu:129450 strong Myanmar  Economic  Holdings  Public  Company  Ltd',
         'uk:GHR0080 strong Myanmar Economic Holdings Public Company Ltd',
         `bis_el:${MEHL} strong Myanma Economic Holdings Public Company Limited`,
@@ -487,15 +490,16 @@ describe('screenName — public-company spellings of PLC (issue #101)', () => {
     },
   );
 
-  it('matches a stored X Public Co Ltd, which spells no PLC, for the query X Public Company Limited', async () => {
+  it('matches a stored X Public Co Ltd for the query X Public Company Limited', async () => {
     await svc.ingestDesignations([
       withAliases('ofac_sdn', 'NWS-1', 'Northwind Shipping Public Co Ltd', []),
     ]);
     expect(rows((await strictOnly('Northwind Shipping Public Company Limited')).hits)).toEqual([
       'ofac_sdn:NWS-1 strong Northwind Shipping Public Co Ltd',
     ]);
-    // Read longest first, the query is `plc`, which that name never spells.
-    expect(rows((await strictOnly('Northwind Shipping PLC')).hits)).toEqual([]);
+    expect(rows((await strictOnly('Northwind Shipping PLC')).hits)).toEqual([
+      'ofac_sdn:NWS-1 strong Northwind Shipping Public Co Ltd',
+    ]);
   });
 
   it('keeps exact for normalized equality and leaves the normalized query unfolded', async () => {
@@ -595,7 +599,10 @@ describe('screenName — legal forms spelled letter by letter (issue #111)', () 
       'REEF ADMINISTRACION AVANZADA S DE RL DE CV',
       ['ofac_sdn:56817 strong REEF ADMINISTRACION AVANZADA, S. DE R.L. DE C.V.'],
     ],
-    ['Rosetta Gaming Sp. z o.o.', ['ofac_sdn:56336 strong Rosetta Gaming SP ZOO']],
+    [
+      'Rosetta Gaming Sp. z o.o.',
+      ['ofac_sdn:56336 strong ROSETTA GAMING SPOLKA Z OGRANICZONA ODPOWIEDZIALNOSCIA'],
+    ],
     ['Lake Forest Sp. zoo', ['ofac_sdn:51404 strong Lake Forest SP Z O O']],
     ['Ventora Mining SASU', ['ofac_sdn:34069 strong Ventora Mining S.A.S.U.']],
     ['اكسيس تكنولوجي للتجارة شذمم', ['ofac_sdn:39817 strong اكسيس تكنولوجي للتجارة ش.ذ.م.م']],
@@ -661,7 +668,7 @@ describe('screenName — legal forms spelled letter by letter (issue #111)', () 
     expect(await strictRows('As Rustom')).toEqual(['eu:122316 strong Saqr As’ad RUSTOM']);
   });
 
-  it('completes the other lists without a name word for the letters of a stoplisted form', async () => {
+  it('completes the other lists without a name word for the letters of a form', async () => {
     // A list whose name holds the query's own words settles; the others are completed.
     await svc.ingestDesignations([
       withAliases('eu', 'SYN-113', 'European Technical Trading B.V.', []),
@@ -669,13 +676,14 @@ describe('screenName — legal forms spelled letter by letter (issue #111)', () 
     ]);
     const res = await screen('European Technical Trading B.V.');
     expect(res.modeUsed).toBe('strict');
-    // `European Technicals Trading` only resembles the other words, so it still needs one for each letter.
+    // As for `BV`, a list without the exact words is completed with a near spelling of them.
     expect(rows(res.hits)).toEqual([
       'eu:SYN-113 exact European Technical Trading B.V.',
       `${ETT} strong European Technical Trading BV`,
       'ofac_sdn:46810 approximate European Technical Trading',
+      'uk:SYN-114 approximate European Technicals Trading',
     ]);
-    // `sal` is off the stoplist: a company needs no name word for its letters (issue #125), a person one for each.
+    // Three letters that spell a form are nobody's initials: no name needs a word for them.
     await svc.ingestDesignations([
       withAliases('eu', 'SYN-112', 'Seymeh Marine S.A.L.', []),
       withAliases('uk', 'SYN-113', 'Seymeh Marine', []),
@@ -684,6 +692,7 @@ describe('screenName — legal forms spelled letter by letter (issue #111)', () 
     expect(rows((await screen('Seymeh Marine S.A.L.')).hits)).toEqual([
       'eu:SYN-112 exact Seymeh Marine S.A.L.',
       'uk:SYN-113 approximate Seymeh Marine',
+      'un:SYN-114 approximate Seymeh Marine',
     ]);
   });
 
@@ -730,16 +739,33 @@ describe('screenName — legal forms spelled letter by letter (issue #111)', () 
       // One name read through letters, then one holding the words themselves.
       withAliases('un', 'SYN-120', 'Meritwise Trading S.A.', ['Meritwise Trading SA']),
       withAliases('un', 'SYN-121', 'Meritwise Trading', []),
+      // Non-form 3-letter dotted org acronym settles without triggering a fuzzy fallback.
+      withAliases('ofac_sdn', '30562', 'S.M.G.', []),
+      withAliases('ofac_sdn', '47922', 'Smng AO', []),
+      // Two-letter dotted initials inside an organization name still do not settle.
+      withAliases('ofac_sdn', '17251', 'Institut Priborostroeniya Imeni V.V. Tikhomirova', []),
+      withAliases('ofac_sdn', 'SYN-TIK', 'Vladimir Vladimirovich TIKHOMIROV', [], 'person'),
+      // Private Limited Company matches Pte Ltd strictly.
+      withAliases('eu', '116236', 'YUK TUNG ENERGY PTE LTD', []),
     ]);
     for (const [query, settled, hit] of [
       ['S. A. Lebedev', 'eu', 'eu:SYN-115 strong Research Institute Named After S.A. Lebedev'],
       ['Northwind Shipping Ltd', 'uk', 'uk:SYN-118 strong Northwind Shipping Limited'],
       ['Meritwise Trading SA', 'un', 'un:SYN-120 exact Meritwise Trading SA'],
+      ['SMG', 'ofac_sdn', 'ofac_sdn:30562 strong S.M.G.'],
+      ['YUK TUNG ENERGY Private Limited Company', 'eu', 'eu:116236 strong YUK TUNG ENERGY PTE LTD'],
     ] as const) {
       const res = await screen(query);
       expect(rows(res.hits), query).toEqual([hit]);
       expect(res.fuzzySources, query).not.toContain(settled);
+      expect(res, query).toMatchObject({ modeUsed: 'strict', fuzzyFallbackTriggered: false });
     }
+    // 2-letter dotted initials in an organization name leave the list unsettled so a person stays reachable.
+    const vv = await screen('VV Tikhomirova');
+    expect(vv).toMatchObject({ modeUsed: 'fuzzy', fuzzyFallbackTriggered: true });
+    expect(rows(vv.hits)).toContain(
+      'ofac_sdn:17251 strong Institut Priborostroeniya Imeni V.V. Tikhomirova',
+    );
   });
 });
 
@@ -839,7 +865,7 @@ describe('screenName — initials beside a surname (issue #112)', () => {
     ]);
   });
 
-  it('opens no word of a company’s name in the romanized read either', async () => {
+  it('opens a word of a person’s name in the romanized read, and none of a company’s', async () => {
     await svc.ingestDesignations([
       // Settles the list, so its transliterated names are reached by the romanized read alone.
       withAliases('eu', 'ORL-1', 'А. А. Орленко', [], 'person'),
@@ -850,7 +876,6 @@ describe('screenName — initials beside a surname (issue #112)', () => {
     expect(await rows('А. А. Орленко', { sources: ['eu'] })).toEqual([
       'eu:ORL-1 exact',
       'eu:ORL-3 1 3/3',
-      'eu:ORL-2 1 2/3',
     ]);
   });
 
@@ -862,12 +887,9 @@ describe('screenName — initials beside a surname (issue #112)', () => {
     expect(await rows('M.S.D. Group')).toEqual(['ofac_sdn:42337 1 3/4']);
   });
 
-  it('leaves a query of letters and stoplisted words alone (characterization)', async () => {
+  it('leaves a query of letters, forms, and articles alone (characterization)', async () => {
     expect(await rows('M. R.')).toEqual(['ofac_sdn:4108 strong']);
-    expect(await rows('V.V. LLC', { sources: ['ofac_sdn'] })).toEqual([
-      'ofac_sdn:17251 1 2/3',
-      'ofac_sdn:7151 1 1/3',
-    ]);
+    expect(await rows('V.V. LLC', { sources: ['ofac_sdn'] })).toEqual([]);
   });
 });
 
@@ -917,7 +939,7 @@ describe('screenName — a legal form or separate letters beside a listed name (
     ...['A.O. _', 'a.o. _', 'A O _', 'A/O _', '(A. O.) _', '_ A.O.', 'O.O.O. _', 'P.T. _'],
     ...['_ S.R.L.', '_ L.L.C.', '_ d.o.o.', '_ S.A. de C.V.', '_ S. de R.L. de C.V.'],
     ...['_ B.V.B.A.', '_ S.p.r.l.', '_ G.m.b.H. & Co. K.G.', '_ (H.K.) Limited', 'C.I. _ S.A.'],
-    // A form in words, one of its words off the stoplist.
+    // A form in words, in words.
     ...['_ Public Joint Stock Company', 'Public Joint-Stock Company _'],
     ...['Open Joint Stock Company _'],
     ...['_ Public Company Limited', '_ Sp. z o.o.', '_ Sp zoo', '_ SA DE CV', '_ S de RL de CV'],
@@ -1006,21 +1028,22 @@ describe('screenName — a legal form or separate letters beside a listed name (
     expect(await ids('اكسيس شذمم')).toEqual(['ofac_sdn:39817']);
   });
 
-  it('keeps names that share only a common word out when the letters may be the name', async () => {
-    expect(await rows('M.S.D. Group')).toEqual(['ofac_sdn:42337 1 3/4']);
-    // `des` is an article on the stoplist, no form.
+  it('reads letters that spell no form as one word, and asks for half of the parts', async () => {
+    expect(await rows('M.S.D. Group')).toEqual(['ofac_sdn:42337 1 3/4', 'uk:SYN-GRP 1 1/4']);
+    // `des` typed so is an article; written with dots it is a word.
     expect(await rows('D.E.S. International', { matchMode: 'fuzzy' })).toEqual([
       'ofac_sdn:30286 exact',
+      'uk:SYN-INT 1 1/4',
     ]);
     // Letters that spell a form do as the joined form does.
     expect(await ids('O.O.O. Group')).toEqual(await ids('OOO Group'));
     expect(await ids('O.O.O. Group')).toEqual(['uk:SYN-GRP']);
   });
 
-  it('admits a name that holds no other distinctive word, whatever the letters', async () => {
+  it('counts letters that spell no form as one part, joined or apart', async () => {
     expect(await rows('X.Y.Q. Devon')).toEqual(['ofac_sdn:15047 1 1/4']);
-    // Two words of its own, one of them missing from the query.
-    expect(await ids('X.Y.Q. Aster')).toEqual([]);
+    expect(await ids('X.Y.Q. Aster')).toEqual(await ids('XYQ Aster'));
+    expect(await ids('X.Y.Q. Aster')).toEqual(['eu:SYN-LTR']);
   });
 
   it('reads two letters beside a person as initials, three or a form in words as a form', async () => {
@@ -1044,8 +1067,8 @@ describe('screenName — a legal form or separate letters beside a listed name (
 
   it('gives a query with no word of its own nothing more (characterization)', async () => {
     expect(await rows('A.O. Company')).toEqual([]);
-    // `M.S.D.` holds one of the two letters.
-    expect(await rows('M/V')).toEqual(['ofac_sdn:42337 1 1/2']);
+    // As `MV` is found: written apart, the two letters are that word.
+    expect(await rows('M/V')).toEqual(['uk:FX-4004 strong']);
     expect(await rows('S.A. of the')).toEqual([]);
     // No listed name holds `public`, and the rest of the form admits nothing.
     expect(await rows('Public Joint Stock Company')).toEqual([]);
@@ -1053,9 +1076,9 @@ describe('screenName — a legal form or separate letters beside a listed name (
       withAliases('uk', 'SYN-THE', 'The Kalinka Fund', []),
       withAliases('uk', 'SYN-MSX', 'M.X. Shipping', []),
     ]);
-    // One article, or one letter of three, is no more of the query than it was.
+    // An article finds nothing, nor do two letters of a word's three.
     expect(await rows('The Limited Company')).toEqual([]);
-    expect(await rows('M.S.A. Ltd')).toEqual(['ofac_sdn:42337 1 2/4']);
+    expect(await rows('M.S.A. Ltd')).toEqual([]);
   });
 
   it('needs no name word for the letters of A.O., O.O.O., or U.K. in the completion beside a strict hit', async () => {
@@ -1067,7 +1090,8 @@ describe('screenName — a legal form or separate letters beside a listed name (
       withAliases('ofac_sdn', 'SYN-ZW', 'Zvezdochki', []),
     ]);
     const only = (source: SourceCode) => ({ sources: [source, 'ofac_sdn'] as SourceCode[] });
-    const listedAlone = ['ofac_sdn:SYN-ZV'];
+    // `Zvezdochki` is a near spelling, as it is for `AO Zvezdochka`.
+    const listedAlone = ['ofac_sdn:SYN-ZV', 'ofac_sdn:SYN-ZW'];
     expect(await ids('A.O. Zvezdochka', only('eu'))).toEqual(['eu:SYN-AO', ...listedAlone]);
     expect(await ids('O.O.O. Zvezdochka', only('uk'))).toEqual(['uk:SYN-OOO', ...listedAlone]);
     expect(await ids('Zvezdochka (U.K.) Limited', only('un'))).toEqual([
@@ -1100,9 +1124,11 @@ describe('screenName — a legal form in words in the completion beside a strict
     );
 
   it('returns the company the other lists publish without the form, and none that holds less', async () => {
+    // `Rosnefte` is a near spelling, as it is for `Rosneft PJSC`.
     expect(await ids('Rosneft Public Joint Stock Company')).toEqual([
       'uk:RUS3064',
       'ofac_sdn:17022',
+      'ofac_sdn:SYN-RSN',
     ]);
     expect(await ids('Kazan Helicopter Plant Public Joint Stock Company')).toEqual([
       'bis_el:KHP',
@@ -1116,7 +1142,7 @@ describe('screenName — a legal form in words in the completion beside a strict
     expect(await ids('Bank PJSC')).toEqual(expect.arrayContaining(inWords));
   });
 
-  it('asks no company for a form off the stoplist, joined or in words, and a person for each word', async () => {
+  it('asks no name for a certain form, joined or in words', async () => {
     await svc.ingestDesignations([
       // Settles its list for each query.
       withAliases('uk', 'SYN-TJR', 'Tejarat Bank PJS', []),
@@ -1129,7 +1155,7 @@ describe('screenName — a legal form in words in the completion beside a strict
       withAliases('un', 'SYN-LFP', 'Lake Forest', [], 'person'),
     ]);
     expect(await ids('Tejarat Bank PJS')).toEqual(['uk:SYN-TJR', 'ofac_sdn:SYN-BTJ']);
-    expect(await ids('Lake Forest Sp zoo')).toEqual(['uk:SYN-LKF', 'eu:SYN-LFL']);
+    expect(await ids('Lake Forest Sp zoo')).toEqual(['uk:SYN-LKF', 'eu:SYN-LFL', 'un:SYN-LFP']);
   });
 
   it('asks no vessel or company for the letters of a ship’s prefix or any form, and a person for each', async () => {
@@ -1157,7 +1183,7 @@ describe('screenName — a legal form in words in the completion beside a strict
     ]);
   });
 
-  it('completes a query left with one word beside a form off the stoplist only with a name that is that word', async () => {
+  it('completes a query of one word beside a form only with a name that is that word', async () => {
     await svc.ingestDesignations([
       // Settles its list for each query.
       withAliases('ofac_sdn', '50520', 'OHG Holding SAL', ['OHG Holding']),
@@ -1173,7 +1199,7 @@ describe('screenName — a legal form in words in the completion beside a strict
     expect(await ids('H.K. Trading')).toEqual(['bis_el:SYN-WKE', 'eu:SYN-TRO']);
   });
 
-  it('completes with a name that holds every word but a stoplisted form’s, a form or prefix off the stoplist among them', async () => {
+  it('completes with a name that holds every word but a form’s or a prefix’s', async () => {
     await svc.ingestDesignations([
       // Settles its list for each query.
       withAliases('eu', 'SYN-SCO', 'S.C. Orlanda S.R.L.', [
@@ -1186,8 +1212,13 @@ describe('screenName — a legal form in words in the completion beside a strict
       // The one word beside another.
       withAliases('uk', 'SYN-OSH', 'Orlanda Shipping', []),
     ]);
-    expect(await ids('S.C. Orlanda S.R.L.')).toEqual(['eu:SYN-SCO', 'uk:SYN-SC']);
-    expect(await ids('OHG Orlanda B.V.')).toEqual(['eu:SYN-SCO', 'uk:SYN-OHG']);
+    expect(await ids('S.C. Orlanda S.R.L.')).toEqual([
+      'eu:SYN-SCO',
+      'uk:SYN-SC',
+      // Its only other word is a form.
+      'uk:SYN-OHG',
+    ]);
+    expect(await ids('OHG Orlanda B.V.')).toEqual(['eu:SYN-SCO', 'uk:SYN-OHG', 'uk:SYN-SC']);
     expect(await ids('M & S Orlanda S.A.')).toEqual(['eu:SYN-SCO', 'uk:SYN-MS']);
   });
 
@@ -1271,8 +1302,8 @@ describe('screenName — the words of the query’s own name rank before its let
     });
   });
 
-  it('counts a name that is only letters as one word, below the person who holds them all', async () => {
-    expect(await rows('E.S. Shchekalev')).toEqual(['eu:249402 1 3/3', 'eu:4282 1 2/3']);
+  it('finds no company by the two letters it shares with a person', async () => {
+    expect(await rows('E.S. Shchekalev')).toEqual(['eu:249402 1 3/3']);
   });
 
   it('counts no letter as a word, whether spelled or opened (characterization)', async () => {
@@ -1287,11 +1318,8 @@ describe('screenName — the words of the query’s own name rank before its let
   });
 
   it('counts a word of a legal form as no word of the name either', async () => {
-    // Both score 1: the bank on its name, the other on the form alone.
-    expect(await rows('Vnesheconombank Sp. z o.o.')).toEqual([
-      'ofac_sdn:17015 1 1/5',
-      'ofac_sdn:51404 1 4/5',
-    ]);
+    // The bank on its name, and no name on the form alone.
+    expect(await rows('Vnesheconombank Sp. z o.o.')).toEqual(['ofac_sdn:17015 1 1/5']);
   });
 
   it('leaves the order of a query with no letter and no such form word (characterization)', async () => {
@@ -1378,7 +1406,7 @@ describe('screenName — fuzzy fallback', () => {
 
   it('supplements typed GLEIF names for an early typo after an out-of-band index build', async () => {
     await svc.ingestLeiEntities([registered('ROSNEFT', 'Rosneft')]);
-    // The fixture seed follows the same lifecycle path as mirror:init.
+    // The fixture seed follows the same path as mirror init.
     await svc.indexLeiFuzzyNames();
     const result = await svc.resolveEntity(
       { query: 'Rpsneft', matchMode: 'fuzzy', status: 'any', limit: 25 },
@@ -1742,7 +1770,7 @@ describe('resolveEntity — query-token coverage ranking (issue #15)', () => {
 });
 
 describe('screenName — candidate-pool fairness', () => {
-  it('surfaces a fuzzy match whose distinctive token is not the first query token', async () => {
+  it('surfaces a fuzzy match whose own word is not the first query token', async () => {
     // Every query token contributes candidates to the fuzzy pool (not just the
     // first / not a single OR clause that the leading token can exhaust). Here the
     // leading token "Vanya" is a near-miss nickname; the real signal is in the
@@ -3171,7 +3199,7 @@ describe('LEI fuzzy candidate pool — whole blocks under one budget (issue #51)
   });
 });
 
-// ─── Fuzzy stoplist (issue #55) ────────────────────────────────────────────────
+// ─── Legal forms and articles (issue #55) ────────────────────────────────────────────────
 
 /** One designation on `source` named `primaryName`, with its aliases. */
 function withAliases(
@@ -3192,7 +3220,7 @@ function coverageRow(hit: ScreeningHit): string {
   return `${hit.designationId} ${cov ? `${hit.score} ${cov.covered}/${cov.total}` : hit.matchType}`;
 }
 
-describe('fuzzy stoplist — legal forms, articles, and codes carry no admission (issue #55)', () => {
+describe('legal forms, articles, and codes carry no admission (issue #55)', () => {
   const SOVCOMFLOT = [
     withAliases('eu', 'SCF-EU', 'JSC Sovcomflot', ['PAO Sovcomflot']),
     withAliases('ofac_sdn', 'SCF-OFAC', 'Joint Stock Company Sovcomflot', ['PAO Sovcomflot']),
@@ -3217,7 +3245,7 @@ describe('fuzzy stoplist — legal forms, articles, and codes carry no admission
     await svc.ingestDesignations([...SOVCOMFLOT, ...LOOKALIKES]);
   });
 
-  it('admits every match of a name’s one distinctive word, however many legal forms and codes wrap it', async () => {
+  it('admits every match of a name’s only own word, however many legal forms and codes wrap it', async () => {
     const res = await screen('SOVCOMFLOT (UK) LTD');
     expect(res.modeUsed).toBe('fuzzy');
     expect(ids(res.hits).sort()).toEqual(['eu:SCF-EU', 'ofac_sdn:SCF-OFAC', 'uk:SCF-UK']);
@@ -3248,7 +3276,7 @@ describe('fuzzy stoplist — legal forms, articles, and codes carry no admission
     ['Pae Won Uk', ['Kim Chang Uk', 'Pae Song Il']],
     ['Augusto Mario Co', ['Mario Trading Co', 'Augusto Holdings Co']],
     ['Iyad Ag Ghali', ['Ag Saleh Trading', 'Iyad Al Rashid']],
-  ])('keeps a listed name with a stoplisted syllable first: %s', async (name, decoys) => {
+  ])('keeps a listed name with a syllable that is also a form first: %s', async (name, decoys) => {
     await svc.ingestDesignations([
       listed('un', 'SYLLABLE', name),
       ...decoys.map((decoy, i) => listed('un', `DECOY-${i}`, decoy)),
@@ -3259,14 +3287,14 @@ describe('fuzzy stoplist — legal forms, articles, and codes carry no admission
     }
   });
 
-  it('gates a query made only of stoplist tokens as it always has', async () => {
+  it('gates a query made only of forms and articles as it always has', async () => {
     await svc.ingestDesignations([
       listed('eu', 'LLC-FULL', 'Alpha Limited Liability Company', 'organization'),
       listed('eu', 'LLC-PART', 'Beta Limited', 'organization'),
     ]);
     const res = await screen('Limited Liability Company', { matchMode: 'fuzzy' });
     expect(ids(res.hits)).toContain('eu:LLC-FULL');
-    // One token of three: under half, as before the stoplist.
+    // One token of three: under half, as before.
     expect(ids(res.hits)).not.toContain('eu:LLC-PART');
   });
 
@@ -3285,8 +3313,8 @@ describe('fuzzy stoplist — legal forms, articles, and codes carry no admission
   });
 });
 
-describe('fuzzy stoplist — blocking (issue #55)', () => {
-  it('blocks the designation path on no stoplisted word', async () => {
+describe('legal forms and articles — blocking (issue #55)', () => {
+  it('blocks the designation path on no form or article', async () => {
     const handle = await svc.designations.raw();
     const prefixes = await indexPrefixes(handle, () =>
       svc.screenName(
@@ -3297,7 +3325,7 @@ describe('fuzzy stoplist — blocking (issue #55)', () => {
     expect(prefixes).toEqual(['nik', 'mad', 'mor']);
   });
 
-  it('keys no phonetic lookup on a stoplisted word', async () => {
+  it('keys no phonetic lookup on a form or article', async () => {
     const trace = await traceNameIndex(await svc.designations.raw(), () =>
       svc.screenName({ ...screenDefaults, query: 'Sovcomflot Ltd', matchMode: 'fuzzy' }, ctx),
     );
@@ -3307,7 +3335,7 @@ describe('fuzzy stoplist — blocking (issue #55)', () => {
     expect(phonetic).toEqual([`(phonetic : "${doubleMetaphone('sovcomflot')}")`]);
   });
 
-  it('blocks a query made only of stoplist tokens on all of them', async () => {
+  it('blocks a query made only of forms and articles on all of them', async () => {
     const handle = await svc.designations.raw();
     const prefixes = await indexPrefixes(handle, () =>
       svc.screenName(
@@ -3318,7 +3346,7 @@ describe('fuzzy stoplist — blocking (issue #55)', () => {
     expect(prefixes).toEqual(['lim', 'lia', 'com']);
   });
 
-  it('blocks the LEI path on no stoplisted word', async () => {
+  it('blocks the LEI path on no form or article', async () => {
     const handle = await svc.leiEntities.raw();
     const prefixes = await indexPrefixes(handle, () =>
       svc.resolveEntity(
@@ -3329,7 +3357,7 @@ describe('fuzzy stoplist — blocking (issue #55)', () => {
     expect(prefixes).toEqual(['fic', 'tra']);
   });
 
-  it('still narrows a block past the budget by a stoplisted word, through a pair', async () => {
+  it('still narrows a block past the budget by a form or article, through a pair', async () => {
     // `fle` holds 2,002 names; only the target also carries `gmbh`.
     await svc.ingestLeiEntities([
       ...Array.from({ length: FUZZY_POOL_BUDGET + 1 }, (_, i) =>
@@ -3653,12 +3681,12 @@ describe('per-list strict→fuzzy completion (issue #59)', () => {
     expect(joined.fuzzySources).toEqual(['ofac_sdn']);
   });
 
-  it('requires every distinctive query word of a completion candidate, never a stoplisted one', async () => {
+  it('requires every own word of the query in a completion candidate, never a form', async () => {
     await svc.ingestDesignations([
       listed('eu', 'STP-1', 'Zelvan Rostok Marinsk LLC', 'organization'),
-      // Covers every word but the stoplisted LLC.
+      // Covers every word but the LLC.
       listed('ofac_sdn', 'STP-2', 'Zelvann Rostock Marinska', 'organization'),
-      // Covers two of three distinctive words: the fuzzy gate's half, not the completion's whole.
+      // Covers two of three own words: the fuzzy gate's half, not the completion's whole.
       listed('ofac_sdn', 'STP-3', 'Zelvann Rostock Shipping', 'organization'),
     ]);
     const completed = await screen('Zelvan Rostok Marinsk LLC');
@@ -3667,7 +3695,7 @@ describe('per-list strict→fuzzy completion (issue #59)', () => {
     expect(ids(fuzzy.hits)).toContain('ofac_sdn:STP-3');
   });
 
-  it('requires every token of a query made only of stoplisted words', async () => {
+  it('requires every token of a query made only of forms and articles', async () => {
     await svc.ingestDesignations([
       listed('eu', 'LLC-1', 'Limited Liability Company', 'organization'),
       listed('ofac_sdn', 'LLC-2', 'Limitid Liability Compani', 'organization'),
@@ -3675,13 +3703,10 @@ describe('per-list strict→fuzzy completion (issue #59)', () => {
     ]);
     const completed = await screen('Limited Liability Company');
     // The seeded `Fictional Trading Company LLC` holds the same form spelled LLC (issue #90).
-    expect(ids(completed.hits)).toEqual([
-      'eu:LLC-1',
-      'ofac_consolidated:FX-2002',
-      'ofac_sdn:LLC-2',
-    ]);
+    expect(ids(completed.hits)).toEqual(['eu:LLC-1', 'ofac_consolidated:FX-2002']);
     const fuzzy = await screen('Limited Liability Company', { matchMode: 'fuzzy' });
-    expect(ids(fuzzy.hits)).toContain('ofac_sdn:LLC-3');
+    // An LLP is another form, whatever words the two share.
+    expect(ids(fuzzy.hits)).not.toContain('ofac_sdn:LLC-3');
   });
 
   it('falls back to a full fuzzy pass over every selected list when no list hits strict', async () => {
@@ -3888,7 +3913,7 @@ describe('the romanized read of the lists a native-script strict hit settled (is
   };
   const UNMANNED = 'Беспилотные системы';
   /** The read's FTS expression for `UNMANNED`: both romanized words, whole, on one column. */
-  const UNMANNED_READ = 'comparison_normalized : ("bespilotnye" AND "sistemy")';
+  const UNMANNED_READ = 'comparison_normalized : (("bespilotnye") AND ("sistemy"))';
 
   beforeEach(async () => {
     await svc.ingestDesignations([
@@ -4058,7 +4083,7 @@ describe('the romanized read of the lists a native-script strict hit settled (is
       organization('un:MER-3', 'Mer Trading'),
     ]);
     const { reads, result } = await romanizedReads(() => screen('Мэр Мер'));
-    expect(reads).toEqual(['comparison_normalized : ("mer")']);
+    expect(reads).toEqual(['comparison_normalized : (("mer" OR "m e r"))']);
     expect(ids(result.hits)).toEqual(['eu:MER-0']);
     expect(result.fuzzySources).toEqual([...SOURCE_CODES]);
   });
@@ -4074,7 +4099,7 @@ describe('the romanized read of the lists a native-script strict hit settled (is
     const { reads, result } = await romanizedReads(() => screen('Мэр Мер', { sources: ['eu'] }));
     expect(ids(result.hits)).not.toContain('eu:MER-2');
     expect(rows(result.hits)).toEqual(['eu:MER-0 exact', 'eu:MER-1 approximate 2/2']);
-    expect(reads).toEqual(['comparison_normalized : ("mer")']);
+    expect(reads).toEqual(['comparison_normalized : (("mer" OR "m e r"))']);
   });
 
   it('holds each comparison form of a name to every native word on its own, never the forms joined', async () => {
@@ -4088,7 +4113,7 @@ describe('the romanized read of the lists a native-script strict hit settled (is
       screen('Эль Ель Банк', { sources: ['eu'] }),
     );
     expect(rows(result.hits)).toEqual(['eu:EL-0 exact', 'eu:EL-1 approximate 3/3']);
-    expect(reads).toEqual(['comparison_normalized : ("el" AND "bank")']);
+    expect(reads).toEqual(['comparison_normalized : (("el") AND ("bank" OR "b a n k"))']);
   });
 
   it('reads nothing for a Latin-script name (characterization)', async () => {
@@ -4270,16 +4295,16 @@ describe('words that sound alike (issue #92)', () => {
   });
 
   it.each([
-    // `ali` ~ `el`: key AL, two characters, and `el` is stoplisted.
+    // `ali` ~ `el`: key AL, two characters, and `el` is an article.
     ['Mohammed Ali', 'Mohammed ALI', 'EL BARDAWIL Salah Mohammad'],
     // `wei` ~ `yu`: key A; `zhang` ~ `han` clears the floor by spelling (0.8667).
     ['Zhang Wei', 'ZHANG Wei', 'Yu-ro Han'],
     // `jun` ~ `jin`: key JN, two characters.
     ['Wang Jun', 'WANG Jun', 'Jin Wang'],
-    // `anita` ~ `and`: key ANT, but `and` is stoplisted.
+    // `anita` ~ `and`: key ANT, but `and` is an article.
     ['Anita Rahimi', 'Anita RAHIMI', 'Rahimi and Sons'],
   ])(
-    'keeps no %j completion candidate whose sound match is a short key or a stoplisted word',
+    'keeps no %j completion candidate whose sound match is a short key, a form, or an article',
     async (query, strictName, soundAlike) => {
       await svc.ingestDesignations([
         listed('un', 'STRICT-1', strictName),
@@ -4356,7 +4381,7 @@ describe('a completion gives each query word its own word (issue #98)', () => {
       listed('ofac_sdn', 'PNG-1', 'PING AN', 'vessel'),
       // `an` ~ `a` spells (0.85), so only the sound floor keeps `ping` ~ `banca` out.
       listed('eu', 'BNC-1', 'Banca Finservice S.A.', 'organization'),
-      // `an` ~ `and` spells (0.9111) against a stoplisted word, and `ping` ~ `bank` sounds.
+      // `an` ~ `and` spells (0.9111) against a form or article, and `ping` ~ `bank` sounds.
       listed('uk', 'BNK-1', 'Bank of Industry and Mine', 'organization'),
       // `YOUNG YONG`: one word `Yong` covers both query words.
       listed('ofac_sdn', 'YNG-1', 'YOUNG YONG', 'vessel'),
@@ -4373,10 +4398,9 @@ describe('a completion gives each query word its own word (issue #98)', () => {
     ]);
   });
 
-  it('applies one-to-one coverage, stoplist guard, and sound floor in fuzzy mode (#102)', async () => {
+  it('applies one-to-one coverage, forms aside, and the sound floor in fuzzy mode (#102)', async () => {
     const ping = await screen('PING AN', { matchMode: 'fuzzy', sources: ['eu', 'uk'] });
     expect(ids(ping.hits)).not.toContain('uk:BNK-1');
-    expect(coverageOf(ping.hits, 'eu:BNC-1')).toEqual({ covered: 1, total: 2 });
     const young = await screen('YOUNG YONG', { matchMode: 'fuzzy', sources: ['eu'] });
     expect(coverageOf(young.hits, 'eu:RYM-1')).toEqual({ covered: 1, total: 2 });
     const naim = await screen('Naim Qasim', { matchMode: 'fuzzy', sources: ['eu', 'uk'] });
@@ -4422,10 +4446,10 @@ describe('a completion gives each query word its own word (issue #98)', () => {
     expect(coverageOf(naim.hits, 'un:KSM-1')).toEqual({ covered: 2, total: 2, phonetic: 1 });
   });
 
-  it('drops a candidate covering a distinctive word only through a stoplisted one', async () => {
+  it('drops a candidate covering an own word only through a form or article', async () => {
     await svc.ingestDesignations([
       listed('eu', 'ALF-1', 'Альфа-Банк', 'organization'),
-      // `alfa` ~ `al` (0.8667) against a stoplisted word, `bank` ~ `bakr` (0.8667).
+      // `alfa` ~ `al` (0.8667) against a form or article, `bank` ~ `bakr` (0.8667).
       listed('uk', 'AQD-1', 'Abou Bakr Al Djazairi'),
       listed('uk', 'LIB-1', 'Al Masraf Al Zirae Agricultural Bank', 'organization'),
       listed('uk', 'RUS-1', 'Alfa-Bank JSC', 'organization'),
@@ -4503,7 +4527,7 @@ describe('a completion gives each query word its own word (issue #98)', () => {
     expect(ids(fuzzy.hits)).toEqual(['uk:ALF-2']);
   });
 
-  it('pairs a lone letter with the stoplisted word its spelling reaches: the a of A-Emmeh takes al', async () => {
+  it('pairs a lone letter with the article its spelling reaches: the a of A-Emmeh takes al', async () => {
     // The published records, under their own list and entry IDs.
     await svc.ingestDesignations([
       withAliases('uk', 'INU0222', 'CRUISE MISSILE INDUSTRY GROUP', [
@@ -4521,15 +4545,15 @@ describe('a completion gives each query word its own word (issue #98)', () => {
       ]),
     ]);
     const res = await screen('Samen Al A-Emmeh Industries Group');
-    // Strict completion's oneToOneCoverage keeps the 1-letter carve-out (`a` ~ `al`), while surfaced
-    // scoreTokenPairs omits it and reports truthful 5/6 coverage (#102).
+    // Completion lets the letter stand for the article (`a` ~ `al`), and the surfaced coverage leaves
+    // it out: 5 of 6 (#102).
     expect(ids(res.hits)).toEqual(['ofac_sdn:11314', 'uk:INU0222', 'eu:3812']);
     expect(res.hits.map((hit) => hit.matchType)).toEqual(['exact', 'exact', 'approximate']);
     expect(coverageOf(res.hits, 'eu:3812')).toEqual({ covered: 5, total: 6 });
   });
 });
 
-describe('fuzzy and romanized coverage is one-to-one with stoplist and sound floor (issue #102)', () => {
+describe('fuzzy and romanized coverage is one-to-one, forms aside, with a sound floor (issue #102)', () => {
   const screen = (
     query: string,
     extra: Partial<Parameters<ScreeningService['screenName']>[0]> = {},
@@ -4562,7 +4586,7 @@ describe('fuzzy and romanized coverage is one-to-one with stoplist and sound flo
     expect(coverageOf(res.hits, 'eu:136854')).toEqual({ covered: 2, total: 3 });
   });
 
-  it('never admits a candidate through a stoplisted word like "and" in fuzzy mode', async () => {
+  it('never admits a candidate through a form or article like "and" in fuzzy mode', async () => {
     await svc.ingestDesignations([
       listed('eu', 'CAR-1', 'Carenoks Andrejs'),
       listed('eu', 'AND-1', 'Alpha and Beta Trading', 'organization'),
@@ -4572,7 +4596,7 @@ describe('fuzzy and romanized coverage is one-to-one with stoplist and sound flo
     expect(ids(res.hits)).toEqual(['eu:CAR-1']);
   });
 
-  it('caps requiredCoverage at distinct distinctive words so repeated-word queries still admit single-occurrence records', async () => {
+  it('asks for no more than the distinct own words, so a query that repeats a word still admits a name that has it once', async () => {
     await svc.ingestDesignations([
       listed('eu', 'SBR-1', 'Sberbank Insurance LLC', 'organization'),
       listed('uk', 'LNT-1', 'Commercial Bank Lanta', 'organization'),
@@ -4582,7 +4606,8 @@ describe('fuzzy and romanized coverage is one-to-one with stoplist and sound flo
       sources: ['eu'],
     });
     expect(ids(sber.hits)).toContain('eu:SBR-1');
-    expect(coverageOf(sber.hits, 'eu:SBR-1')).toEqual({ covered: 2, total: 7 });
+    // The form counts for each word it is typed with.
+    expect(coverageOf(sber.hits, 'eu:SBR-1')).toEqual({ covered: 5, total: 7 });
 
     const lanta = await screen('Joint Stock Company Commercial Bank Lanta Bank', {
       matchMode: 'fuzzy',

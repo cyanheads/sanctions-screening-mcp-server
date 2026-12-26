@@ -73,7 +73,7 @@ describe('resolveEntity — result shape', () => {
       matchedNameType: 'LEGAL_NAME',
       matchType: 'approximate',
       score: 1,
-      // `compny` (distinctive typo) does not cover stoplisted `company` (#102).
+      // `compny` (a typo) does not cover the form `company` (#102).
       queryTokenCoverage: { covered: 2, total: 3 },
       jurisdiction: 'US',
       status: 'ISSUED',
@@ -242,7 +242,7 @@ describe('alternate names in retrieval (#24)', () => {
       matchedName: 'Zorvelt Oil Company',
       matchedNameType: 'PREVIOUS_LEGAL_NAME',
       matchType: 'approximate',
-      // `compny` (distinctive typo) does not cover stoplisted `company`, so `Okomu Oil Palm Company PLC` is excluded (#102).
+      // `compny` (a typo) does not cover the form `company`, so `Okomu Oil Palm Company PLC` is excluded (#102).
       queryTokenCoverage: { covered: 2, total: 3 },
     });
     expect(fuzzy.matches.map((m) => m.lei)).not.toContain(lei('OKOMUOILPALM'));
@@ -309,7 +309,8 @@ describe('alternate names in retrieval (#24)', () => {
     expect(matches).toHaveLength(1);
     const [match] = matches;
     expect(match?.legalName).toBe('Harbor Light Shipping Ltd');
-    expect(match?.matchedNameType).toBe('PREVIOUS_LEGAL_NAME');
+    // Its previous name measures the same, and a tie goes to the legal name.
+    expect(match?.matchedNameType).toBe('LEGAL_NAME');
     const folded = fold(match?.matchedName ?? '');
     const queryTokens = tokenize(fold(query));
     const nameTokens = tokenize(folded);
@@ -319,7 +320,7 @@ describe('alternate names in retrieval (#24)', () => {
     expect(match?.score).toBe(
       Number(Math.max(tokenBest, jaroWinkler(fold(query), folded)).toFixed(4)),
     );
-    // `harbor`, `shipping`, and `limited` match 1-to-1; `lite` (~ `light` 0.8267) no longer double-counts stoplisted `limited` (#102).
+    // `harbor`, `shipping`, and `limited` match 1-to-1; `lite` (~ `light` 0.8267) no longer double-counts the form `limited` (#102).
     expect(match?.queryTokenCoverage).toEqual({ covered: 3, total: 4 });
   });
 
@@ -579,6 +580,36 @@ describe.each(['indexed', 'legacy'] as const)(
         countBasis: 'exact',
         statuses: [{ status: 'LAPSED', count: 2 }, { count: 1 }],
       });
+    });
+
+    it('reports a hidden exact match beside other strict matches, and none once an exact one is left', async () => {
+      const bank = (id: string, legalName: string, status: string) => ({
+        lei: lei(id),
+        legalName,
+        otherNames: [],
+        jurisdiction: 'CH',
+        status,
+      });
+      await svc.ingestLeiEntities([
+        bank('BANK1', 'Halvard Suisse AG', 'RETIRED'),
+        bank('BANK2', 'Halvard Suisse (Schweiz) AG', 'ISSUED'),
+        bank('BANK3', 'Halvard Suisse Hypotheken AG', 'LAPSED'),
+      ]);
+      const query = { query: 'Halvard Suisse AG', status: 'issued' } as const;
+      const hidden = await resolve(query);
+      expect(hidden.matches.map((match) => match.lei)).toEqual([lei('BANK2')]);
+      expect(hidden.excludedStrict).toEqual({
+        count: 2,
+        countBasis: 'exact',
+        statuses: [
+          { status: 'LAPSED', count: 1 },
+          { status: 'RETIRED', count: 1 },
+        ],
+      });
+      // Nothing of that exact name is hidden: the other strict matches are the answer.
+      expect((await resolve({ ...query, query: 'Halvard Suisse' })).excludedStrict).toBeUndefined();
+      await svc.ingestLeiEntities([bank('BANK4', 'Halvard Suisse AG', 'ISSUED')]);
+      expect((await resolve(query)).excludedStrict).toBeUndefined();
     });
 
     it('reports issued candidates excluded by lapsed', async () => {
@@ -888,7 +919,8 @@ describe('index-only LEI lookups (#33, #23, #36)', () => {
         resolve({ query: 'Landovr Holdngs', jurisdiction: 'LI', matchMode: 'fuzzy' }),
       ),
     );
-    const blocking = captured.filter((c) => /\bMATCH\b/.test(c.sql));
+    // Whether a word is common is asked of every name, wherever the entity is.
+    const blocking = captured.filter((c) => /\bMATCH\b/.test(c.sql) && !/ OFFSET /.test(c.sql));
     expect(blocking.length).toBeGreaterThan(0);
     for (const statement of blocking) {
       expect(statement.sql).not.toMatch(/\bjurisdiction\s*(=|GLOB|LIKE|>=)/i);
@@ -1118,7 +1150,7 @@ describe('pre-index fuzzy pass — a bounded number of LIKE scans (#71)', () => 
     return { res, scans: captured.filter((c) => /\bLIKE\b/.test(c.sql)).map((c) => c.params[0]) };
   }
 
-  it('scans every distinctive prefix of a query within the cap and pools as before', async () => {
+  it('scans every own-word prefix of a query within the cap and pools as before', async () => {
     const { res, scans } = await fuzzyScans('Vexmira Quindel Jarnwik');
     expect(scans).toEqual(['%vex%', '%qui%', '%jar%']);
     expect(res.poolBounded).toBe(false);
@@ -1150,7 +1182,7 @@ describe('pre-index fuzzy pass — a bounded number of LIKE scans (#71)', () => 
     expect(res.poolBounded).toBe(true);
   });
 
-  it('scans only its first distinctive prefixes, in query order, past the cap, and reports the bound', async () => {
+  it('scans only its first own-word prefixes, in query order, past the cap, and reports the bound', async () => {
     const over = await fuzzyScans('Vexmira Quindel Jarnwik Oswynd Pyxtal');
     expect(over.scans).toEqual(['%vex%', '%qui%', '%jar%']);
     expect(over.scans).toHaveLength(LEGACY_LEI_FUZZY_PREFIX_SCANS);
@@ -1179,7 +1211,7 @@ describe('pre-index fuzzy pass — a bounded number of LIKE scans (#71)', () => 
   });
 });
 
-describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word floor (issue #102)', () => {
+describe('fuzzy LEI coverage is one-to-one, forms aside, with a distinct-word floor (issue #102)', () => {
   beforeEach(async () => {
     await svc.ingestLeiEntities([
       {
@@ -1198,7 +1230,7 @@ describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word
       },
       {
         // Shares blocking prefix `cap` (`capital` ~ `capella` < 0.85), so it enters rankFuzzy's pool;
-        // only `alfa` ~ `al` (0.8667, stoplisted) could falsely admit it.
+        // only `alfa` ~ `al` (0.8667, a form or article) could falsely admit it.
         lei: lei('ALFUTTAIM'),
         legalName: 'Al Futtaim Capella',
         otherNames: [],
@@ -1207,7 +1239,7 @@ describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word
       },
       {
         // Shares blocking prefix `tra` (`trading` ~ `travelex` < 0.85), so it enters rankFuzzy's pool;
-        // only `s` ~ `sa` (0.85) + `a` ~ `al` (0.85, both stoplisted) could falsely admit it.
+        // only `s` ~ `sa` (0.85) + `a` ~ `al` (0.85, a form and an article) could falsely admit it.
         lei: lei('BANCODELSUR'),
         legalName: 'Banco del Sur SA Al-Baraka Travelex',
         otherNames: [],
@@ -1267,8 +1299,8 @@ describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word
     ).toEqual([
       // An exact match, unscored.
       ['LOGARCHEO S.A.', undefined, undefined],
-      // The whole names' similarity, above the 0.854 of `logarcheo` ~ `logaica`.
-      ['LOGAICA,S.A', 0.9021, { covered: 3, total: 3 }],
+      // `logarcheo` ~ `logaica`; the form they share adds nothing.
+      ['LOGAICA,S.A', 0.854, { covered: 3, total: 3 }],
     ]);
   });
 
@@ -1340,9 +1372,10 @@ describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word
     ]) {
       expect(await names(query), query).toEqual(['Kvant', 'Kvant Marine Holding']);
     }
-    // Letters that may be the name let in only a name with no other word.
-    expect(await names('X.Y.Q. Kvant')).toEqual(['Kvant']);
-    expect(await names('M.S.D. Group')).not.toContain('Qorvath Group');
+    // Letters that spell no form are a word, `xyq`, as if typed so.
+    expect(await names('X.Y.Q. Kvant')).toEqual(await names('XYQ Kvant'));
+    // As `MSD Group` does; the name that holds more of what was typed comes first.
+    expect(await names('M.S.D. Group')).toEqual(['M.S.D. Atlas', 'Qorvath Group']);
     // The alternate name that holds three of the query's words, above two and both letters.
     expect(await names('Norrland Ore Terminal A.S.')).toEqual([
       'Norrland Ore Terminal',
@@ -1350,13 +1383,14 @@ describe('fuzzy LEI coverage is one-to-one with stoplist guard and distinct-word
     ]);
   });
 
-  it('admits a single-occurrence LEI on a repeated-word query via distinct-word requiredCoverage', async () => {
+  it('admits a name that has a word once for a query that repeats it', async () => {
     const res = await resolve({
       query: 'Insurance Company Sberbank Insurance Limited Liability Company',
       matchMode: 'fuzzy',
     });
     const hit = res.matches.find((m) => m.lei === lei('SBERINSURANCE'));
     expect(hit).toBeDefined();
-    expect(hit?.queryTokenCoverage).toEqual({ covered: 2, total: 7 });
+    // The form counts for each word it is typed with.
+    expect(hit?.queryTokenCoverage).toEqual({ covered: 5, total: 7 });
   });
 });

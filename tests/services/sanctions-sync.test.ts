@@ -1,6 +1,6 @@
 /**
  * @fileoverview The sanctions harvest loop and the name-index rebuild — the two
- * unbounded buffers of `mirror:init` (issue #13).
+ * unbounded buffers of `mirror init` (issue #13).
  *
  * Two kinds of test live here. The **characterization** blocks pin the contract
  * `createSanctionsSync` has always had — every source harvested in registry
@@ -1880,7 +1880,7 @@ describe('the index rebuild a run ends with', () => {
       await held;
       const startedAt = await runStartedAt(harness.service);
 
-      // A process starting on the mirror now (a server, `mirror:verify`).
+      // A process starting on the mirror now (a server, `mirror verify`).
       const reader = buildScreeningService();
       try {
         for (const view of [reader, harness.service]) {

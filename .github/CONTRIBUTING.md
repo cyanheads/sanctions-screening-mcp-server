@@ -25,7 +25,7 @@ Every tool here returns *potential matches* with source provenance (and a transp
 A few things that save a round-trip:
 
 1. **Check you're on the latest release.** Fixes land on the current version.
-2. **Check your mirror is current.** `bun run mirror:verify` reports readiness and per-source record counts — a stale mirror explains most missing-hit reports.
+2. **Check your mirror is current.** `sanctions-screening-mcp-server mirror verify` (or `bun run mirror:verify` in a clone or container) reports readiness and per-source record counts — a stale mirror explains most missing-hit reports.
 3. **Search existing issues** before opening a new one. Add to the matching thread instead of filing a duplicate.
 4. **Redact anything sensitive.** Issues are public and permanent — no API keys, tokens, auth headers, internal URLs, or PII in code, logs, or stack traces.
 

@@ -1,6 +1,6 @@
 /**
  * @fileoverview The GLEIF mirror's two lifecycles: the golden-copy load behind
- * `mirror:init`, and the checkpointed delta refresh behind `mirror:refresh` and
+ * `mirror init`, and the checkpointed delta refresh behind `mirror refresh` and
  * the HTTP server's scheduled refresh.
  *
  * The mirror records, per dataset, the header `ContentDate` of the last file it
@@ -12,7 +12,7 @@
  * where they were, and re-running it re-applies an overlapping window, which
  * converges on the same rows. A checkpoint no window reaches — or none at all, as
  * on every mirror written before checkpoints existed — cannot be caught up from
- * deltas: nothing is applied, and the caller is told `mirror:init` is required.
+ * deltas: nothing is applied, and the caller is told `mirror init` is required.
  * @module services/screening/gleif-sync
  */
 
@@ -46,11 +46,11 @@ export interface AppliedDataset {
 
 /** The outcome of {@link refreshGleif}. */
 export interface GleifRefreshOutcome {
-  /** Per dataset, what was applied. Empty when anything needs `mirror:init`. */
+  /** Per dataset, what was applied. Empty when anything needs `mirror init`. */
   applied: Partial<Record<GleifDataset, AppliedDataset>>;
   /**
    * Datasets whose stored checkpoint no delta window covers, or that have none —
-   * `mirror:init` is required, and nothing was applied to any dataset.
+   * `mirror init` is required, and nothing was applied to any dataset.
    */
   needsInit: GleifDataset[];
   /** Datasets left as they were because their data was never loaded and loading was not asked for. */
@@ -158,7 +158,7 @@ async function planDelta(
  * loaded or whose Level 1 or Level 2 checkpoint is missing; those, and any dataset
  * whose checkpoint predates every delta window, are returned in `needsInit` with
  * no dataset applied. Reporting exceptions with no recorded load get their golden
- * copy when `loadMissingExceptions` is set (`mirror:refresh`) and are otherwise
+ * copy when `loadMissingExceptions` is set (`mirror refresh`) and are otherwise
  * left unloaded (the HTTP schedule, which never loads a golden copy).
  *
  * @throws Whatever a download or file fails with. The checkpoint and `leiAsOf`
@@ -175,7 +175,7 @@ export async function refreshGleif(
   const outcome: GleifRefreshOutcome = { applied: {}, needsInit: [], skipped: [] };
   const needsInit = (datasets: GleifDataset[]): GleifRefreshOutcome => {
     logger.error(
-      `GLEIF refresh — ${datasets.map((d) => DATASET_LABELS[d]).join(', ')}: no delta window reaches the last load this mirror recorded, so nothing was applied and leiAsOf was left as it was. Run mirror:init to reload the GLEIF golden copies.`,
+      `GLEIF refresh — ${datasets.map((d) => DATASET_LABELS[d]).join(', ')}: no delta window reaches the last load this mirror recorded, so nothing was applied and leiAsOf was left as it was. Run mirror init to reload the GLEIF golden copies.`,
       withExtra(ctx, { needsInit: datasets, checkpoint }),
     );
     return { ...outcome, needsInit: datasets };
@@ -191,7 +191,7 @@ export async function refreshGleif(
     if (!at && !options.loadMissingExceptions) {
       outcome.skipped.push(dataset);
       logger.warning(
-        'GLEIF refresh — reporting exceptions were never loaded, so they are left unloaded here; mirror:refresh loads their golden copy.',
+        'GLEIF refresh — reporting exceptions were never loaded, so they are left unloaded here; mirror refresh loads their golden copy.',
         ctx,
       );
       continue;

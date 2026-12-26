@@ -14,7 +14,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getScreeningService } from '@/services/screening/screening-service.js';
 import { SOURCE_CODES } from '@/services/screening/types.js';
-import { buildSourcesPayload } from './_shared.js';
+import { buildSourcesPayload, EXCEPTIONS_LOAD_TEXT, GLEIF_RELOAD_TEXT } from './_shared.js';
 
 /** A refresh as `lastRefresh` carries it: running, or failed. */
 const LastRefreshSchema = z
@@ -88,7 +88,7 @@ export const SourcesPayloadSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Unloaded CSL list codes and refresh guidance. Present when any CSL list has zero mirrored records; prior sanctions readiness does not establish coverage of newly added lists.',
+      'Lists that hold no records, so nothing is searched on them, and lists that kept entries their latest document leaves out, so a match may be a party no longer listed. Absent when there are neither.',
     ),
   sanctionsReady: z
     .boolean()
@@ -115,12 +115,12 @@ export const SourcesPayloadSchema = z.object({
   alternateNamesIndexed: z
     .boolean()
     .describe(
-      'Whether the GLEIF alternate-name index — trading, previous, alternative-language, and transliterated names — is built. When false, sanctions_resolve_entity searches legal names only until mirror:init reloads the GLEIF golden copy. True on a GLEIF mirror that has never loaded (leiReady false): its empty index is complete, and the first load builds it with the entities.',
+      'Whether sanctions_resolve_entity can search previous, trading, alternative-language, and transliterated names. When false it searches legal names only. Says nothing while leiReady is false.',
     ),
   entityStatusLoaded: z
     .boolean()
     .describe(
-      "Whether a completed mirror:init golden-copy load has written entity status and successors for every GLEIF entity in that copy. A sanctions_get_entity record's own entityStatusLoaded is the per-record answer in either state.",
+      'Whether entity status and successors are loaded for every GLEIF company. When false, some records lack them: each says so in its own entityStatusLoaded.',
     ),
   sources: z
     .array(
@@ -163,18 +163,18 @@ export const SourcesPayloadSchema = z.object({
           license: z.string().describe('Redistribution license / terms for this source.'),
         })
         .describe(
-          "One supported source with current mirrored count, provenance, and license, and for a sanctions list its last harvest and that document's date; zero-record CSL lists are not loaded.",
+          "One supported source with current mirrored count, provenance, and license, and for a sanctions list its last harvest and that document's date. A list with no records is not loaded.",
         ),
     )
     .describe(
-      'All supported sources, sanctions lists then the GLEIF dataset. Check coverageNotice for unloaded CSL lists.',
+      'All supported sources, sanctions lists then the GLEIF dataset. coverageNotice names those with nothing loaded or with withheld removals.',
     ),
 });
 
 export const listSourcesTool = tool('sanctions_list_sources', {
   title: 'sanctions-screening-mcp-server: list sources',
   description:
-    "List supported watchlists (OFAC SDN + Consolidated, EU, UK, UN, BIS Entity/Denied Persons/Unverified/Military End User, State ITAR Debarred/Nonproliferation) and GLEIF datasets with current mirrored counts, source URLs, licenses, readiness, and as-of timestamps. Each sanctions list carries lastHarvestedAt, its last successful harvest, and publishedAt, the date its publisher put on that document (not when the list's content last changed); both are absent until this server records a harvest of the list. lastRefresh reports a sanctions refresh that is running or failed and names the lists that failed; sanctionsAsOf is the last refresh in which every list harvested. coverageNotice names unloaded CSL lists and how to refresh them; prior mirror readiness does not establish coverage of newly added lists. For GLEIF, reports Level 2 ownership relationships, reporting-exception coverage, alternate-name index readiness, and whether entity status and successors are loaded. Use this for provenance, freshness, and coverage on any result. Attribution: UK data is under the Open Government Licence v3.0; BIS and State CSL data is supplied by the International Trade Administration under its published terms. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.",
+    "Report which sanctions and export-control lists (OFAC SDN and Consolidated, EU, UK, UN, BIS Entity, Denied Persons, Unverified, and Military End User, State ITAR Debarred and Nonproliferation) and which GLEIF company data are loaded, how many records each holds, and how current it is. Call it before treating an empty result as meaningful, and for the dates to cite with any result. lastHarvestedAt is when this server last read a list; publishedAt is the date the publisher put on that document, which does not show when the list last changed. coverageNotice names lists with nothing loaded or with withheld removals, and lastRefresh a refresh that is running or failed, with the lists that failed. Also gives each source's URL and license. Attribution: UK data is under the Open Government Licence v3.0; BIS and State CSL data is supplied by the International Trade Administration under its published terms. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({}),
   output: SourcesPayloadSchema,
@@ -211,21 +211,21 @@ export const listSourcesTool = tool('sanctions_list_sources', {
     );
     if (!r.reportingExceptionsLoaded) {
       lines.push(
-        '**GLEIF reporting exceptions:** not loaded — ownership traces read an unpublished parent as unknown. mirror:refresh loads them, or mirror:init on a mirror loaded before they existed.',
+        `**GLEIF reporting exceptions:** not loaded — ownership traces read an unpublished parent as unknown.${r.leiReady ? ` ${EXCEPTIONS_LOAD_TEXT}` : ''}`,
       );
     }
     lines.push(
       !r.leiReady
-        ? '**GLEIF alternate-name index:** none yet — the GLEIF mirror has never completed a load. mirror:init loads the golden copy and builds the index with it.'
+        ? `**GLEIF alternate-name index:** none yet — the GLEIF mirror has never completed a load. It needs ${GLEIF_RELOAD_TEXT}.`
         : r.alternateNamesIndexed
           ? '**GLEIF alternate-name index:** built'
-          : '**GLEIF alternate-name index:** not built — sanctions_resolve_entity searches legal names only, so an entity published only under a trading, previous, alternative-language, or transliterated name cannot be found. mirror:init reloads the GLEIF golden copy and builds it.',
+          : `**GLEIF alternate-name index:** not built — sanctions_resolve_entity searches legal names only, so a company cannot be found by a trading, previous, alternative-language, or transliterated name. It needs ${GLEIF_RELOAD_TEXT}.`,
     );
     if (r.leiReady) {
       lines.push(
         r.entityStatusLoaded
           ? '**GLEIF entity status and successors:** loaded for every entity in the last full GLEIF load'
-          : '**GLEIF entity status and successors:** not loaded for every entity — a record stored before they were read says so in its own entityStatusLoaded. mirror:init reloads the GLEIF golden copy and loads them.',
+          : `**GLEIF entity status and successors:** not loaded for every entity — a record without them says so in its own entityStatusLoaded. Loading them all needs ${GLEIF_RELOAD_TEXT}.`,
       );
     }
     lines.push('');

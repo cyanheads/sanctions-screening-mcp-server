@@ -1,4 +1,4 @@
-# Runtime mirror state — local SQLite + FTS5 databases (populated via mirror:init).
+# Runtime mirror state — local SQLite + FTS5 databases (populated via `mirror init`).
 # Never ship in the bundle; end-users build their own mirror.
 /data/
 *.db

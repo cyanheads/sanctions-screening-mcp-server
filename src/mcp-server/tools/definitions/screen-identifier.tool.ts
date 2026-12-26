@@ -26,6 +26,7 @@ import {
   HARVEST_AND_PARSER_NOTICE_TEXT,
   HitSourcesSchema,
   identifierValueText,
+  LISTS_NOT_LOADED_RECOVERY,
   renderNotice,
   SCREENING_CAVEAT,
   ValiditySchema,
@@ -49,7 +50,7 @@ const MatchedIdentifierSchema = z
 const HitSchema = z
   .object({
     source: SOURCE_ENUM.describe(
-      "The watchlist whose record this hit's fields come from — its provenance. For an OFAC party both OFAC lists publish, ofac_sdn unless the Consolidated record matched alone; sources names every list.",
+      "The list whose record this hit's fields come from. For a party on both OFAC lists, ofac_sdn unless the Consolidated record matched alone; sources names both.",
     ),
     sourceLabel: z.string().describe('Human-readable name of the source list.'),
     sourceEntryId: z
@@ -95,7 +96,7 @@ function labelHint(value: string, type: IdentifierCategory | 'any'): string {
 export const screenIdentifierTool = tool('sanctions_screen_identifier', {
   title: 'sanctions-screening-mcp-server: screen identifier',
   description:
-    'Look up an identifier — a vessel or company IMO number, a SWIFT/BIC code, a digital-currency wallet address, a passport or national ID number, or any other identifier a list publishes — against loaded sanctions and export-control watchlists — OFAC SDN + Consolidated, EU, UK, UN, and the six BIS/State CSL lists. Check sanctions_list_sources for coverage. Exact match after normalization, with no fuzzy or partial matching and no score: spacing, letter case, dashes, and the characters . / , : # ( ) + are ignored, one label or remark beside a number is set aside whether you or the list wrote it (INN: 7831000122, Passport No. 96/184442, 7706061801 (INN)), an IMO number matches with or without its IMO prefix, a SWIFT/BIC code compares on its first eight characters so a branch code matches its institution, and a wallet address folds case only where its encoding is case-insensitive (hex, bech32, cashaddr — never base58). Returns every designation that publishes a matching identifier, one per designation — an OFAC party both OFAC lists publish under one entry ID is one hit, its sources naming both lists — with the identifiers that matched as published; sanctions_get_designation pulls the full record. This is a screening AID for a human/compliance review, NOT a compliance determination: a hit means "review this candidate against the official source," and an empty result never means "cleared" — an identifier a list prints only in free-text remarks, or bundled with other numbers in one field, does not match.',
+    'Look up a number or code (an IMO number, SWIFT/BIC code, wallet address, passport, national ID, tax or registration number, or any other identifier a list publishes) against the loaded sanctions and export-control lists: OFAC SDN and Consolidated, EU, UK, UN, and six BIS and State Department lists. The match is exact, with no partial matches and no score. Spaces, dashes, letter case, and . / , : # ( ) + are ignored, except that a wallet address keeps its case where its format is case-sensitive. A label beside the number is set aside, whether you or the list wrote it (INN: 7831000122), an IMO number matches with or without its prefix, and a SWIFT/BIC branch code matches its bank. Returns every designation that publishes the identifier; open one with sanctions_get_designation. A number is unique only within its own registry, so compare the label and country before treating a hit as the same party. An identifier that a list prints only in remarks, or in one field with other numbers, is not found, so screen the name too. Check sanctions_list_sources for coverage. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { identifier: 'value', query: 'value', source: 'sources' },
   input: z.object({
@@ -109,7 +110,7 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
       .enum(['any', 'imo', 'swift_bic', 'digital_currency_address', 'passport', 'national_id'])
       .default('any')
       .describe(
-        'Restrict to one identifier category, or "any" (default) to search all published identifiers, including MMSI, call signs, tax and registration numbers. national_id covers personal identity numbers under their local names (Cedula No., C.U.R.P., D.N.I., SSN); a number the list labels as a tax, electoral, residence, or refugee number is searched by "any" alone. Published label categories take precedence. An otherwise unclassified label with an IMO prefix and exactly seven digits is indexed as imo, including company numbers.',
+        'Restrict to one identifier category, or "any" (default) to search all published identifiers, including MMSI, call signs, tax and registration numbers. national_id covers personal identity numbers under their local names (Cedula No., C.U.R.P., D.N.I., SSN); a number the list labels as a tax, electoral, residence, or refugee number is searched by "any" alone. imo also covers a value published as IMO and seven digits under a label of no other category, so it can be an IMO company number.',
       ),
     sources: z
       .array(SOURCE_ENUM)
@@ -120,7 +121,7 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Designations that publish a matching identifier, one per designation (an OFAC party on both OFAC lists once), ordered by source list then entry ID. Not paged — the most widely shared published identifiers map to about a dozen designations.',
+        'Designations that publish a matching identifier, one per designation (an OFAC party on both OFAC lists counts once), ordered by source list then entry ID. All of them come at once: even the most widely shared identifiers belong to about a dozen designations.',
       ),
     caveat: z
       .string()
@@ -151,8 +152,7 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The sanctions mirror has never completed an initial sync.',
       retryable: true,
-      recovery:
-        'Run the mirror:init lifecycle script to load the sanctions lists, then retry; check sanctions_list_sources for readiness.',
+      recovery: LISTS_NOT_LOADED_RECOVERY,
     },
   ],
 

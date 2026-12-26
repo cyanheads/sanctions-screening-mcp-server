@@ -9,8 +9,8 @@
  * auxiliary tables below are created idempotently on the raw handle.
  *
  * Why not the store's `migrations` for the aux tables: they are standing
- * schema, not a one-time transformation of older data, and the mirror lifecycle
- * scripts reach the raw handle on paths the store's sync never runs. Owning the
+ * schema, not a one-time transformation of older data, and the `mirror`
+ * commands reach the raw handle on paths the store's sync never runs. Owning the
  * DDL here gives both paths one definition — every statement is `CREATE … IF NOT
  * EXISTS`, so `ensureDesignationAuxSchema` and `ensureLeiAuxSchema` are safe to
  * run on every open. A new column on a
@@ -64,7 +64,7 @@ export const LEI_NAME_FTS_TABLE = 'lei_name_fts';
 export const LEI_NAME_STAMP_TABLE = 'lei_name_stamp';
 /** One row: the GLEIF sync-state `completedAt` of the golden-copy load that wrote entity status and successors for every entity in that copy. */
 export const LEI_ENTITY_STATUS_STAMP_TABLE = 'lei_entity_status_stamp';
-/** B-tree on `lei_name(normalized)` that strict resolution reads exact names through; built by the mirror scripts. */
+/** B-tree on `lei_name(normalized)` that strict resolution reads exact names through; built by `mirror init` and `mirror refresh`. */
 export const LEI_NAME_NORMALIZED_INDEX = 'lei_name_normalized_idx';
 /** Out-of-band-built GLEIF deletion-signature projection and its completion stamp. */
 export const LEI_SIGNATURE_TABLE = 'lei_name_signature';
@@ -209,8 +209,10 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * `harvested` or `failed`) and the sync-state `startedAt` of the run that made it
  * (`attempt_started_at`), and the parser version that read the harvest, tied to
  * the row it was written with (`parser_stamp`, see `source-harvest`; null when a
- * release through 0.8.0 wrote the row). A failed attempt leaves the two harvest
- * columns as the last success wrote them. Idempotent.
+ * release through 0.8.0 wrote the row), and, tied the same way, how many entries
+ * that harvest kept although its document dropped them (`withheld_stamp`; null for
+ * none, and when a release through 0.8.2 wrote the row). A failed attempt leaves
+ * the two harvest columns as the last success wrote them. Idempotent.
  *
  * `name_fts` indexes `normalized` (the name's fold tokens) alone, in the shape
  * and under the trigger names every earlier release created: an earlier
@@ -314,7 +316,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       published_at       TEXT,
       attempt_started_at TEXT,
       attempt_status     TEXT NOT NULL CHECK (attempt_status IN ('harvested', 'failed')),
-      parser_stamp       TEXT
+      parser_stamp       TEXT,
+      withheld_stamp     TEXT
     );
 
     CREATE TABLE IF NOT EXISTS ${DESIGNATION_RELATIONSHIP_TABLE} (
@@ -332,12 +335,33 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       ON ${DESIGNATION_RELATIONSHIP_TABLE}(source, to_entry_id);
   `);
   // Added in place, not by a rebuild: the harvest dates in this table are recorded nowhere else.
-  const stamped = handle
-    .prepare(
-      `SELECT 1 FROM pragma_table_info('${SOURCE_HARVEST_TABLE}') WHERE name = 'parser_stamp'`,
-    )
-    .get();
-  if (!stamped) handle.exec(`ALTER TABLE ${SOURCE_HARVEST_TABLE} ADD COLUMN parser_stamp TEXT`);
+  for (const column of missingHarvestColumns(handle)) {
+    handle.exec(`ALTER TABLE ${SOURCE_HARVEST_TABLE} ADD COLUMN ${column} TEXT`);
+  }
+}
+
+/** The columns releases after 0.8.0 added to `source_harvest` that this file's table lacks: all of them when it has no such table. */
+function missingHarvestColumns(handle: SqliteHandle): string[] {
+  const columns = new Set(
+    handle
+      .prepare<{ name: string }>(`SELECT name FROM pragma_table_info('${SOURCE_HARVEST_TABLE}')`)
+      .all()
+      .map((column) => column.name),
+  );
+  return ['parser_stamp', 'withheld_stamp'].filter((column) => !columns.has(column));
+}
+
+/**
+ * Whether {@link ensureDesignationAuxSchema} has something to write on a mirror
+ * whose name and identifier indexes are current, as on the first open after an
+ * upgrade. Two processes that open one file then both write, so the caller has to
+ * hold the write lock before it reads.
+ */
+export function designationAuxSchemaIncomplete(handle: SqliteHandle): boolean {
+  const relationships = handle
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+    .get(DESIGNATION_RELATIONSHIP_TABLE);
+  return !relationships || missingHarvestColumns(handle).length > 0;
 }
 
 /**
@@ -386,7 +410,7 @@ export function dropIdentifierIndex(handle: SqliteHandle): void {
  * - `lei_entity_status_stamp`, the record of a completed golden-copy load that
  *   stored the status and successors of every entity in that copy. Never
  *   written on first open: an empty mirror's first load writes it, and a mirror
- *   an earlier release wrote stays unstamped until `mirror:init`.
+ *   an earlier release wrote stays unstamped until `mirror init`.
  */
 export function ensureLeiAuxSchema(handle: SqliteHandle): void {
   handle.exec(`
@@ -471,7 +495,7 @@ export function ensureLeiAuxSchema(handle: SqliteHandle): void {
  * Build the B-tree strict resolution reads exact names through, in one pass over
  * `lei_name`. Idempotent. Never part of {@link ensureLeiAuxSchema}: that runs on
  * the first open, which can be a request, and on full GLEIF this is a
- * 4,000,000-row build. The mirror scripts run it; once built, SQLite keeps it
+ * 4,000,000-row build. The `mirror` commands run it; once built, SQLite keeps it
  * current on every write, whichever release makes the write.
  */
 export function createLeiNameNormalizedIndex(handle: SqliteHandle): void {
@@ -482,10 +506,9 @@ export function createLeiNameNormalizedIndex(handle: SqliteHandle): void {
 
 /** True when {@link LEI_NAME_NORMALIZED_INDEX} exists. */
 export function hasLeiNameNormalizedIndex(handle: SqliteHandle): boolean {
-  // bun:sqlite answers no row with `null`, better-sqlite3 with `undefined`.
-  return Boolean(
+  return (
     handle
       .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`)
-      .get(LEI_NAME_NORMALIZED_INDEX),
+      .get(LEI_NAME_NORMALIZED_INDEX) !== undefined
   );
 }

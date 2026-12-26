@@ -4,7 +4,7 @@
  * GLEIF entities, an ownership relationship, and an entity that files reporting
  * exceptions instead of naming its parents. Lets `bun run test` exercise the
  * matching engine, the tools, and ownership tracing WITHOUT downloading the real
- * multi-source corpus (which loads out-of-band via `mirror:init`). The names
+ * multi-source corpus (which loads out-of-band via `mirror init`). The names
  * here are invented for testing — they are NOT real sanctions designations.
  * @module services/screening/fixtures
  */

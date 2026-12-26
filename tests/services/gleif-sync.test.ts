@@ -245,7 +245,7 @@ describe('refreshGleif — window selection from the stored checkpoint', () => {
   });
 });
 
-describe('refreshGleif — a gap that needs mirror:init', () => {
+describe('refreshGleif — a gap that needs mirror init', () => {
   it('applies nothing and moves nothing when no window covers the checkpoint', async () => {
     const old = '2026-08-01T00:00:00Z';
     await seed(svc, { lei2: old, rr: old, repex: old });
@@ -280,7 +280,7 @@ describe('refreshGleif — a gap that needs mirror:init', () => {
 });
 
 describe('refreshGleif — the exceptions dataset with no recorded load', () => {
-  it('loads the golden copy in place of stale rows when asked (mirror:refresh)', async () => {
+  it('loads the golden copy in place of stale rows when asked (mirror refresh)', async () => {
     standIn.serve(
       publication({
         repex: [{ lei: E, category: DIRECT_EXC, reasons: ['NATURAL_PERSONS'] }],
@@ -475,7 +475,7 @@ describe('refreshGleif — the name index follows every Level 1 write (#24)', ()
   });
 });
 
-describe('loadGleifGoldenCopies — mirror:init', () => {
+describe('loadGleifGoldenCopies — mirror init', () => {
   it("loads all three golden copies and records each one's ContentDate as the checkpoint", async () => {
     standIn.serve(
       publication({

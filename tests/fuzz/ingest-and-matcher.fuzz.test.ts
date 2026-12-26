@@ -1,8 +1,8 @@
 /**
  * @fileoverview Deterministic fuzz coverage for XML ingest and fuzzy matching.
  * Exercises hostile text, malformed/truncated records, invalid UTF-8, one-edit
- * variants of public designation names, and distinctive words wrapped in
- * fuzzy-stoplist tokens, without network access.
+ * variants of public designation names, and a name's own word wrapped in
+ * legal forms, without network access.
  * @module tests/fuzz/ingest-and-matcher.fuzz.test
  */
 
@@ -14,6 +14,9 @@ import {
   streamLeiLevel1FromText,
 } from '@/services/screening/gleif-ingest.js';
 import { createRejections } from '@/services/screening/ingest-validation.js';
+import { PLAIN_FORMS } from '@/services/screening/legal-forms.js';
+import { readName } from '@/services/screening/name-reading.js';
+import { matchName, prepareName, soundKeys } from '@/services/screening/name-scoring.js';
 import {
   createHarvestState,
   parseEu,
@@ -26,15 +29,10 @@ import {
   buildFtsMatch,
   comparisonForms,
   doubleMetaphone,
-  FUZZY_STOPLIST,
   fold,
+  foldedTokens,
   jaro,
   jaroWinkler,
-  nativeWords,
-  oneToOneCoverage,
-  scoringQuery,
-  soundKeys,
-  splitOnStoplist,
   tokenize,
 } from '@/services/screening/text-matching.js';
 import type {
@@ -91,7 +89,7 @@ describe('text matcher fuzz invariants', () => {
     }
   });
 
-  it('bounds the one-to-one coverage by the distinct query words, whatever order either side is in', () => {
+  it('never counts more of a query than it holds, and accounts for all of it in the same name', () => {
     const random = mulberry32(0x0098_c0de);
     // One-letter edits of sound-alike words, so query and name words compete for pairs.
     const words = ['Qasim', 'Kassem', 'Naim', 'Nasim', 'Young', 'Yong', 'Wong'].flatMap((word) => [
@@ -109,19 +107,27 @@ describe('text matcher fuzz invariants', () => {
       ),
     ];
     const soundKey = soundKeys();
-    const count = (query: string[], candidate: string[]) =>
-      oneToOneCoverage(scoringQuery(query), candidate, 0.85, soundKey);
-    for (const [i, value] of names.entries()) {
-      const query = tokenize(fold(value));
-      const candidate = tokenize(fold(names[(i * 7 + 3) % names.length] ?? ''));
-      const distinct = new Set(splitOnStoplist(query).distinctive).size;
-      const covered = count(query, candidate);
-      expect(Number.isInteger(covered), value).toBe(true);
-      expect(covered, value).toBeGreaterThanOrEqual(0);
-      expect(covered, value).toBeLessThanOrEqual(Math.min(distinct, candidate.length));
-      expect(count([...query].reverse(), [...candidate].reverse()), value).toBe(covered);
-      // Every word pairs with itself, so a name of the query's own words covers all of them.
-      expect(count(query, query), value).toBe(distinct);
+    for (const owner of ['entity', 'person'] as const) {
+      for (const [i, value] of names.entries()) {
+        const query = prepareName(readName(value, owner));
+        const other = prepareName(readName(names[(i * 7 + 3) % names.length] ?? '', owner));
+        const typed = tokenize(fold(value)).length;
+        const match = matchName(query, other, 0.85, soundKey);
+        if (match) {
+          expect(match.score, value).toBeLessThanOrEqual(1);
+          expect(match.covered, value).toBeLessThanOrEqual(typed);
+          expect(match.phonetic, value).toBeLessThanOrEqual(match.covered);
+        }
+        const itself = matchName(query, query, 0.85, soundKey);
+        if (typed > 0) {
+          expect(itself, value).toMatchObject({
+            complete: true,
+            covered: typed,
+            phonetic: 0,
+            score: 1,
+          });
+        } else expect(itself, value).toBeUndefined();
+      }
     }
   });
 
@@ -147,15 +153,22 @@ describe('text matcher fuzz invariants', () => {
           k === 0 ? word : `${SEPARATORS[Math.floor(random() * SEPARATORS.length)]}${word}`,
         )
         .join('');
-      const forms = comparisonForms(raw).map(tokenize);
-      const native = forms[0] ?? [];
-      expect(nativeWords(native, native), raw).toEqual(native);
-      const romanized = forms[1];
-      if (!romanized) continue;
-      const words = nativeWords(native, romanized);
-      expect(words, raw).toHaveLength(romanized.length);
+      const tokens = foldedTokens(raw);
+      expect(
+        tokens.map(({ text }) => text),
+        raw,
+      ).toEqual(tokenize(fold(raw)));
       if (/[ꚜꚝ\u{1E065}]/u.test(raw)) continue;
-      expect(words, raw).toEqual(rawWords.filter(romanizes).map(fold));
+      expect(
+        tokens.filter(({ latin }) => latin !== '').map(({ text }) => text),
+        raw,
+      ).toEqual(rawWords.filter(romanizes).map(fold));
+      expect(
+        tokens.flatMap(({ latin }) => (latin === '' ? [] : [latin])),
+        raw,
+      ).toEqual(
+        tokenize(comparisonForms(raw).at(-1) ?? '').filter((word) => !/^[ъь]+$/.test(word)),
+      );
     }
   });
 });
@@ -488,16 +501,16 @@ describe('near-miss designation fuzzing', () => {
   });
 });
 
-describe('stoplist admission fuzzing', () => {
+describe('admission beside legal forms', () => {
   let standalone: SeededService | undefined;
 
   afterEach(async () => {
     await standalone?.cleanup();
   });
 
-  it('admits a one-edit variant of the distinctive word, never a lookalike sharing only stoplist tokens (sanctions names)', async () => {
+  it('admits a one-edit variant of a name’s own word, never a lookalike sharing only its forms (sanctions names)', async () => {
     standalone = await freshService();
-    const cases = stoplistCases(mulberry32(0x55_5704), 40);
+    const cases = formCases(mulberry32(0x55_5704), 40);
     const designations = cases.flatMap((c, round) =>
       [c.target, ...c.lookalikes].map((name, i) =>
         designation('ofac_sdn', `SL${round}-${i}`, name),
@@ -513,7 +526,7 @@ describe('stoplist admission fuzzing', () => {
           entityType: 'any',
           matchMode: 'fuzzy',
           sources: [...SOURCE_CODES],
-          minScore: STOPLIST_FUZZ_FLOOR,
+          minScore: FORM_FUZZ_FLOOR,
           limit: 100,
         },
         createMockContext(),
@@ -526,9 +539,9 @@ describe('stoplist admission fuzzing', () => {
     }
   });
 
-  it('admits a one-edit variant of the distinctive word, never a lookalike sharing only stoplist tokens (GLEIF names)', async () => {
+  it('admits a one-edit variant of a name’s own word, never a lookalike sharing only its forms (GLEIF names)', async () => {
     standalone = await freshService();
-    const cases = stoplistCases(mulberry32(0x55_1e15), 40);
+    const cases = formCases(mulberry32(0x55_1e15), 40);
     const lei = (round: number, i: number) => `${`SL${round}L${i}`.padEnd(18, '0')}42`;
     const entities = cases.flatMap((c, round) =>
       [c.target, ...c.lookalikes].map((legalName, i) => ({
@@ -547,7 +560,7 @@ describe('stoplist admission fuzzing', () => {
           query: c.query,
           matchMode: 'fuzzy',
           status: 'any',
-          minScore: STOPLIST_FUZZ_FLOOR,
+          minScore: FORM_FUZZ_FLOOR,
           limit: 100,
         },
         createMockContext(),
@@ -594,33 +607,33 @@ function oneEditVariants(value: string): string[] {
   return variants;
 }
 
-/** The Jaro-Winkler floor the stoplist property screens at — the configured default, pinned. */
-const STOPLIST_FUZZ_FLOOR = 0.85;
+/** The Jaro-Winkler floor the form property screens at — the configured default, pinned. */
+const FORM_FUZZ_FLOOR = 0.85;
 
-interface StoplistCase {
-  /** Names that share every stoplist token of the query and its blocking prefix, and nothing else. */
+interface FormCase {
+  /** Names that share every form of the query and its blocking prefix, and nothing else. */
   lookalikes: string[];
-  /** A one-edit variant of the target's distinctive word among one to three stoplist tokens. */
+  /** A one-edit variant of the target's own word among one to three forms. */
   query: string;
-  /** The distinctive word, with up to two stoplist tokens of its own. */
+  /** That word, with up to two forms of its own. */
   target: string;
 }
 
 /**
- * Cases for the fuzzy gate's stoplist rule (#55). Each round draws a distinctive
+ * Cases for how a form counts toward admission (#55). Each round draws a name's own
  * word — 7–11 letters under a three-letter prefix no other round uses, below the
- * floor against every stoplist token — and queries a one-edit variant of it among one
- * to three random stoplist tokens. Its lookalikes carry every one of those tokens
+ * floor against every form — and queries a one-edit variant of it among one
+ * to three random forms. Its lookalikes carry every one of those tokens
  * beside a different word under the same prefix, so the prefix block pools them
  * and the admission gate alone decides. The edit falls past the prefix to keep the
  * target in that block: this property is about admission, not blocking. A
  * lookalike whose word is near the variant, or whose whole name is near the whole
  * query (the whole-string arm, which counts every token by design), shares more
- * than stoplist tokens and is redrawn.
+ * than the forms and is redrawn.
  */
-function stoplistCases(random: () => number, rounds: number): StoplistCase[] {
+function formCases(random: () => number, rounds: number): FormCase[] {
   const letters = [...'abcdefghijklmnopqrstuvwxyz'];
-  const stoplist = [...FUZZY_STOPLIST];
+  const forms = PLAIN_FORMS.filter((form) => fold(form) === form);
   const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)] as T;
   const capitalize = (value: string) => `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
   const shuffle = (items: string[]): string[] => {
@@ -636,9 +649,9 @@ function stoplistCases(random: () => number, rounds: number): StoplistCase[] {
     while (value.length < length) value += pick(letters);
     return value;
   };
-  const stoplisted = (count: number): string[] => {
+  const someForms = (count: number): string[] => {
     const tokens = new Set<string>();
-    while (tokens.size < count) tokens.add(pick(stoplist));
+    while (tokens.size < count) tokens.add(pick(forms));
     return [...tokens].map((token) => token.toUpperCase());
   };
   const oneEdit = (value: string): string => {
@@ -662,38 +675,38 @@ function stoplistCases(random: () => number, rounds: number): StoplistCase[] {
   };
 
   const prefixes = new Set<string>();
-  const cases: StoplistCase[] = [];
+  const cases: FormCase[] = [];
   while (cases.length < rounds) {
     const prefix = Array.from({ length: 3 }, () => pick(letters)).join('');
     if (prefixes.has(prefix)) continue;
-    const distinctive = word(prefix);
-    const variant = oneEdit(distinctive);
+    const own = word(prefix);
+    const variant = oneEdit(own);
     if (
-      stoplist.some(
+      forms.some(
         (token) =>
-          jaroWinkler(distinctive, token) >= STOPLIST_FUZZ_FLOOR ||
-          jaroWinkler(variant, token) >= STOPLIST_FUZZ_FLOOR,
+          jaroWinkler(own, token) >= FORM_FUZZ_FLOOR ||
+          jaroWinkler(variant, token) >= FORM_FUZZ_FLOOR,
       )
     ) {
       continue;
     }
     prefixes.add(prefix);
     // A one-edit variant past the prefix stays well inside the floor of its word.
-    expect(jaroWinkler(variant, distinctive), variant).toBeGreaterThanOrEqual(STOPLIST_FUZZ_FLOOR);
+    expect(jaroWinkler(variant, own), variant).toBeGreaterThanOrEqual(FORM_FUZZ_FLOOR);
 
-    const queryStoplisted = stoplisted(1 + Math.floor(random() * 3));
-    const query = shuffle([capitalize(variant), ...queryStoplisted]).join(' ');
-    const targetStoplisted = stoplisted(Math.floor(random() * 3));
-    const target = shuffle([capitalize(distinctive), ...targetStoplisted]).join(' ');
+    const queryForms = someForms(1 + Math.floor(random() * 3));
+    const query = shuffle([capitalize(variant), ...queryForms]).join(' ');
+    const targetForms = someForms(Math.floor(random() * 3));
+    const target = shuffle([capitalize(own), ...targetForms]).join(' ');
     const lookalikes: string[] = [];
     while (lookalikes.length < 4) {
       const other = word(prefix);
-      const name = shuffle([capitalize(other), ...queryStoplisted]).join(' ');
+      const name = shuffle([capitalize(other), ...queryForms]).join(' ');
       if (
-        jaroWinkler(variant, other) >= STOPLIST_FUZZ_FLOOR ||
+        jaroWinkler(variant, other) >= FORM_FUZZ_FLOOR ||
         comparisonForms(query).some((queryForm) =>
           comparisonForms(name).some(
-            (nameForm) => jaroWinkler(queryForm, nameForm) >= STOPLIST_FUZZ_FLOOR,
+            (nameForm) => jaroWinkler(queryForm, nameForm) >= FORM_FUZZ_FLOOR,
           ),
         )
       ) {

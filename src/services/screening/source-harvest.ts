@@ -63,6 +63,11 @@ export interface SourceFreshness {
    * reads.
    */
   publishedAt?: string;
+  /**
+   * Stored entries that harvest's document no longer published and the run kept,
+   * since they were more than half of the list. Absent when there are none.
+   */
+  withheld?: number;
 }
 
 /**
@@ -114,6 +119,8 @@ export interface SourceHarvestState {
    */
   parserVersion: number;
   standing: HarvestStanding;
+  /** {@link SourceFreshness.withheld}. */
+  withheld?: number;
 }
 
 /** A `source_harvest` row as stored. */
@@ -124,13 +131,14 @@ interface HarvestRow {
   parser_stamp: string | null;
   published_at: string | null;
   source: string;
+  withheld_stamp: string | null;
 }
 
 /** Every recorded row by list. A list no run has recorded has none. */
 function readRows(handle: SqliteHandle): Map<string, HarvestRow> {
   const rows = handle
     .prepare<HarvestRow>(
-      `SELECT source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp FROM ${SOURCE_HARVEST_TABLE}`,
+      `SELECT source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp FROM ${SOURCE_HARVEST_TABLE}`,
     )
     .all();
   return new Map(rows.map((row) => [row.source, row]));
@@ -155,31 +163,36 @@ const attemptOf = (row: HarvestRow | undefined): string | undefined =>
   row?.attempt_started_at ?? undefined;
 
 /**
- * The stamp that ties a parser version to the row it was written with. A release
- * that writes no stamp (0.7.0 through 0.8.0) keeps an existing one when it
- * updates a row after a rollback, but changes the attempt beside it, whether its
- * harvest succeeded or failed after committing pages. The stamp then no longer
- * matches its row and stops counting.
+ * The stamp that ties a number to the row it was written with: the parser version
+ * that read a harvest, or the entries that harvest withheld. A release that does
+ * not know the column keeps an existing stamp when it updates a row after a
+ * rollback, but changes the attempt beside it, whether its harvest succeeded or
+ * failed after committing pages. The stamp then no longer matches its row and
+ * stops counting.
  */
-function parserStamp(
-  version: number,
+function rowStamp(
+  value: number,
   row: Pick<HarvestRow, 'attempt_started_at' | 'harvested_at'>,
 ): string {
-  return `${version}:${row.harvested_at ?? ''}|${row.attempt_started_at ?? ''}`;
+  return `${value}:${row.harvested_at ?? ''}|${row.attempt_started_at ?? ''}`;
 }
 
-/** The parser version a row's harvest was read by, or 0 when no stamp vouches for one. */
-function parserVersionOf(row: HarvestRow | undefined): number {
-  if (!row?.harvested_at || !row.parser_stamp) return 0;
-  const version = Number.parseInt(row.parser_stamp, 10);
-  return row.parser_stamp === parserStamp(version, row) ? version : 0;
+/** The number a row's `column` holds, or 0 when it holds none written with that row. */
+function stampedValue(
+  row: HarvestRow | undefined,
+  column: 'parser_stamp' | 'withheld_stamp',
+): number {
+  const stamp = row?.[column];
+  if (!row?.harvested_at || !stamp) return 0;
+  const value = Number.parseInt(stamp, 10);
+  return stamp === rowStamp(value, row) ? value : 0;
 }
 
 /**
  * Record each list's result in a run under that run's `startedAt`. A harvested
- * list replaces its harvest time, publisher date, and parser version; a failed
- * one records only the attempt, so all three keep what its last success wrote.
- * The caller owns the transaction.
+ * list replaces its harvest time, publisher date, parser version, and withheld
+ * count; a failed one records only the attempt, so all four keep what its last
+ * success wrote. The caller owns the transaction.
  */
 export function writeHarvestOutcomes(
   handle: SqliteHandle,
@@ -189,12 +202,13 @@ export function writeHarvestOutcomes(
   if (outcomes.length === 0) return;
   const held = readRows(handle);
   const write = handle.prepare(
-    `INSERT INTO ${SOURCE_HARVEST_TABLE} (source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status, parser_stamp = excluded.parser_stamp`,
+    `INSERT INTO ${SOURCE_HARVEST_TABLE} (source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status, parser_stamp = excluded.parser_stamp, withheld_stamp = excluded.withheld_stamp`,
   );
   for (const outcome of outcomes) {
     const before = held.get(outcome.source);
     const harvested = outcome.status === 'harvested';
-    const version = harvested ? LIST_PARSER_VERSION : parserVersionOf(before);
+    const version = harvested ? LIST_PARSER_VERSION : stampedValue(before, 'parser_stamp');
+    const withheld = harvested ? (outcome.withheld ?? 0) : stampedValue(before, 'withheld_stamp');
     const row = {
       harvested_at: harvested ? outcome.harvestedAt : (before?.harvested_at ?? null),
       published_at: harvested ? (outcome.publishedAt ?? null) : (before?.published_at ?? null),
@@ -206,7 +220,8 @@ export function writeHarvestOutcomes(
       row.published_at,
       row.attempt_started_at,
       outcome.status,
-      version > 0 ? parserStamp(version, row) : null,
+      version > 0 ? rowStamp(version, row) : null,
+      withheld > 0 ? rowStamp(withheld, row) : null,
     );
   }
 }
@@ -227,10 +242,12 @@ export function readSanctionsFreshness(
     sources: SOURCE_CODES.map((code) => {
       const row = rows.get(code);
       if (!row?.harvested_at) return { code };
+      const withheld = stampedValue(row, 'withheld_stamp');
       return {
         code,
         lastHarvestedAt: row.harvested_at,
         ...(row.published_at ? { publishedAt: row.published_at } : {}),
+        ...(withheld > 0 ? { withheld } : {}),
       };
     }),
   };
@@ -326,11 +343,16 @@ export function readHarvestStates(
       : { status: 'current' };
   };
 
-  return SOURCE_CODES.filter((code) => sources.includes(code)).map((code) => ({
-    code,
-    standing: standingOf(code),
-    parserVersion: stored.has(code) ? parserVersionOf(rows.get(code)) : LIST_PARSER_VERSION,
-  }));
+  return SOURCE_CODES.filter((code) => sources.includes(code)).map((code) => {
+    const row = rows.get(code);
+    const withheld = stampedValue(row, 'withheld_stamp');
+    return {
+      code,
+      standing: standingOf(code),
+      parserVersion: stored.has(code) ? stampedValue(row, 'parser_stamp') : LIST_PARSER_VERSION,
+      ...(withheld > 0 ? { withheld } : {}),
+    };
+  });
 }
 
 const inWords = new Intl.ListFormat('en', { type: 'conjunction' });
@@ -363,11 +385,36 @@ function groupBySentence(
 }
 
 /**
+ * What every result over the lists says of them: the lists that are not current
+ * ({@link standingNotices}), then those that kept entries their latest document
+ * dropped ({@link withheldNotices}). Empty when there is nothing to say.
+ */
+export function harvestNotices(states: readonly SourceHarvestState[]): string[] {
+  return [...standingNotices(states), ...withheldNotices(states)];
+}
+
+/**
+ * One sentence per list that kept entries its latest document no longer publishes,
+ * so a match on one is not read as a current listing.
+ */
+export function withheldNotices(
+  lists: readonly Pick<SourceHarvestState, 'code' | 'withheld'>[],
+): string[] {
+  return lists.flatMap(({ code, withheld }) =>
+    withheld
+      ? [
+          `${code} still holds ${withheld.toLocaleString('en-US')} entries that its latest document leaves out, kept because they were more than half of the list, so a match on ${code} may be a party it no longer lists.`,
+        ]
+      : [],
+  );
+}
+
+/**
  * One sentence per group of lists that are not current: behind, then unrecorded,
  * then not stored. Lists in one state with one date share a sentence. Empty when
  * every list is current.
  */
-export function harvestNotices(states: readonly SourceHarvestState[]): string[] {
+export function standingNotices(states: readonly SourceHarvestState[]): string[] {
   return (['behind', 'unrecorded', 'not_stored'] as const).flatMap((status) =>
     groupBySentence(
       states.filter(({ standing }) => standing.status === status),

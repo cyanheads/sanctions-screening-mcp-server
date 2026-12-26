@@ -122,7 +122,7 @@ ENV NODE_ENV=production
 # OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
 ARG APP_VERSION
 LABEL org.opencontainers.image.title="sanctions-screening-mcp-server"
-LABEL org.opencontainers.image.description="Screen names against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and resolve legal entities against GLEIF, matched offline over a local SQLite + FTS5 mirror. A screening aid, not a compliance determination."
+LABEL org.opencontainers.image.description="Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/sanctions-screening-mcp-server"
@@ -137,33 +137,18 @@ COPY --from=deps /usr/src/app/node_modules ./node_modules
 COPY --from=build /usr/src/app/dist ./dist
 COPY --from=build /usr/src/app/skills ./skills
 
-# Mirror lifecycle CLI. The image runs under Bun, so the mirror uses bun:sqlite
-# (no native better-sqlite3 build); the .ts scripts run via `bun run mirror:*`.
-# The shared context shim (_mirror-context.ts) is imported by the named scripts,
-# so it must travel with them. See the api-mirror skill for the full recipe.
-COPY --from=build /usr/src/app/scripts/mirror-init.ts \
-                  /usr/src/app/scripts/mirror-refresh.ts \
-                  /usr/src/app/scripts/mirror-verify.ts \
-                  /usr/src/app/scripts/mirror-seed.ts \
-                  /usr/src/app/scripts/_mirror-context.ts \
-                  ./scripts/
-
-# Bun honors tsconfig `paths` at runtime — map `@/` to the compiled `./dist/`
-# so the .ts mirror scripts resolve their alias imports against the build output
-# (the source tsconfig maps @/* → ./src/*, which never reaches the image).
-RUN echo '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./dist/*"]}}}' > tsconfig.json
-
 # The 'oven/bun' image already provides a non-root user named 'bun'.
 # We will use this existing user for enhanced security.
 
 # Create and set permissions for the log directory, assigning ownership to the 'bun' user.
 RUN mkdir -p /var/log/sanctions-screening-mcp-server && chown -R bun:bun /var/log/sanctions-screening-mcp-server
 
-# Writable data dir for the on-disk SQLite mirror (SANCTIONS_MIRROR_PATH defaults
-# to ./data/sanctions.db), owned by the runtime user. Mount a volume over it in
-# production so the populated mirror survives restarts; run `bun run mirror:init`
-# (docker exec) to populate it.
+# Writable data dir for the on-disk SQLite mirror, owned by the runtime user.
+# Mount a volume over it in production so the populated mirror survives restarts;
+# `docker exec … bun run mirror:init` populates it. The server's own default is a
+# per-user directory, which would sit off that volume, so the path is pinned here.
 RUN mkdir -p /usr/src/app/data && chown -R bun:bun /usr/src/app/data
+ENV SANCTIONS_MIRROR_PATH=/usr/src/app/data/sanctions.db
 
 # Switch to the non-root user
 USER bun

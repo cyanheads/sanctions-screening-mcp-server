@@ -9,6 +9,9 @@
 import { timeout } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout, type RequestContext } from '@cyanheads/mcp-ts-core/utils';
 
+/** The `User-Agent` the sanctions and CSL downloads send: this server's own name. */
+export const SOURCE_USER_AGENT = 'sanctions-screening-mcp-server';
+
 /** How long a source download may wait for its response headers. */
 export const SOURCE_HEADERS_TIMEOUT_MS = 120_000;
 

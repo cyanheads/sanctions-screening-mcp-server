@@ -1,72 +1,141 @@
-# Mirror lifecycle
+# Loading and refreshing the mirror
 
-The server answers every screen from a local SQLite + FTS5 mirror of eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and the GLEIF LEI data. The mirror loads out-of-band, never on the request path. Point `SANCTIONS_MIRROR_PATH` at it (default `./data/sanctions.db`).
+The server answers every request from two local SQLite files: `sanctions.db` holds the eleven sanctions and export-control lists, and `sanctions.gleif.db` beside it holds the GLEIF company data. Neither ships with the package, so load them once before the first request. No source needs an API key.
 
-## Scripts
+## Load the data
 
-| Script | Purpose |
-|:---|:---|
-| `bun run mirror:init` | Full load: all eleven watchlists, the name and identifier indexes, then the GLEIF golden copies (Level 1 with its name index, Level 2, and reporting exceptions), recording each file's `ContentDate` as the GLEIF checkpoint, and last the GLEIF exact-name index that ranks exact names first when strict resolution reaches its bound. Safe to re-run; an interrupted run starts over. Set `SANCTIONS_INIT_SKIP_GLEIF=1` to load the sanctions lists only. |
-| `bun run mirror:refresh` | Re-harvest the sanctions lists, removing designations a list's complete document no longer publishes (at most half of a list per run). Then bring GLEIF current from its checkpoint: per dataset, the smallest delta window (`IntraDay` to `LastMonth`) that reaches back to the last file applied, deletions included. Reporting exceptions with no recorded load get their golden copy, and the script (never the cron) builds the GLEIF exact-name index if it is missing. Bounded at 4 hours. Set `SANCTIONS_REFRESH_SKIP_GLEIF=1` to populate `sanctions.db` (including OFAC `ProfileRelationship` links and UK entity detail fields) without touching `sanctions.gleif.db`. |
-| `bun run mirror:verify` | Report mirror readiness, per-source record counts, each sanctions list's last harvest and document date (`not recorded` for a list with no recorded harvest), the lists that failed in the last refresh, the GLEIF Level 1 / Level 2 / reporting-exception counts, whether GLEIF alternate names are indexed, whether entity status and successors are loaded, whether the exact-name index is built, and the GLEIF checkpoint. |
-| `bun run mirror:seed` | Load a small synthetic fixture for local smoke tests, with no downloads. |
+| Install | Command |
+|:--|:--|
+| npm, with Node or Bun | `npx -y @cyanheads/sanctions-screening-mcp-server mirror init` |
+| Docker | `docker exec <container> bun run mirror:init` |
+| Clone | `bun run rebuild`, then `bun run mirror:init` |
+
+`init` loads the lists first, then GLEIF, which takes hours and several GB of disk. To load the lists alone, set `SANCTIONS_INIT_SKIP_GLEIF=1`. That is enough to screen names and identifiers; the tools that resolve companies and trace ownership need GLEIF.
+
+The command and the server look for the files in the same place, whatever directory they start in:
+
+| Setting | Path of `sanctions.db` |
+|:--|:--|
+| `SANCTIONS_MIRROR_PATH` set | That path |
+| Unset | `$XDG_DATA_HOME/sanctions-screening-mcp-server/sanctions.db`, or `~/.local/share/sanctions-screening-mcp-server/sanctions.db` when `XDG_DATA_HOME` is unset |
+| Docker image | `/usr/src/app/data/sanctions.db`. Mount a volume at `/usr/src/app/data` so the data survives a new container |
+
+Each command prints the path it uses.
+
+## Commands
+
+Run each as `mirror <command>` from npm, or `bun run mirror:<command>` in the image or a clone.
+
+| Command | What it does |
+|:--|:--|
+| `init` | Loads everything in full. Safe to run again; an interrupted run starts over. Stops after 8 hours |
+| `refresh` | Reloads the lists, then applies the GLEIF changes published since the last load. Builds the two GLEIF name indexes, for exact names and for typos, if they are missing. Stops after 4 hours |
+| `verify` | Reports what is loaded, how current each list is, and which lists failed last time. Loads nothing, but upgrades a mirror from an earlier release when it opens it |
+| `seed` | Loads a few invented records for a smoke test. Refuses a mirror that holds real data |
+
+`SANCTIONS_REFRESH_SKIP_GLEIF=1` limits a refresh to the lists, including the scheduled one. Keep it set if you never loaded GLEIF, since a refresh otherwise fails and asks for `init`.
+
+A command exits with 0 when it worked, 1 when it failed, and 2 when it was mistyped. `verify` also exits with 1 when no lists have finished loading. Ctrl-C stops a load cleanly; pressing it twice ends it at once.
 
 ## Scheduled refresh
 
-On HTTP deployments the same refresh runs on `SANCTIONS_REFRESH_CRON` (deltas only, bounded at 4 hours), in a separate process using the serving runtime and its runtime arguments. SQLite WAL keeps committed indexes readable while that child writes, so health and screening requests continue during a rebuild. The serving process reads updated freshness and reporting-exception counts without a restart.
+Over HTTP, the server refreshes itself on `SANCTIONS_REFRESH_CRON`, daily by default (`0 4 * * *`). The refresh runs in a separate process, and the server keeps answering while it does. No restart is needed afterwards.
 
-Timeout or shutdown requests cancellation, allows up to 5 seconds for cleanup, then kills and awaits a child that has not exited. Every terminal outcome releases the slot for the next tick. A killed run can leave committed harvest pages behind; the next successful refresh rebuilds their derived indexes before completing.
+The schedule never downloads GLEIF in full. When GLEIF needs `init`, or its reporting exceptions were never loaded, it logs that and leaves the data as it was.
+
+Over stdio nothing is scheduled. Run `mirror refresh` yourself, for example from cron.
+
+If another process is already refreshing the lists, `mirror refresh` fails without changing anything, and a scheduled refresh skips its turn.
 
 ## When a source fails
 
-The six BIS/State adapters share one keyless CSL bulk download per run, validate the full envelope, and replay temporary per-list spools in bounded pages. `CSL_URL` overrides this mirror download, not a live search API. Other CSL feeds, including Treasury duplicates, are ignored. Temporary files close and are removed on success, failure, and cancellation.
+`mirror verify` and the `sanctions_list_sources` tool show which lists failed. Until a failed list is harvested again, results that cover it say so.
 
-A shared CSL download/parse failure fails all six adapters without pruning their rows; other sources still refresh. Missing expected list metadata fails that list; empty lists cannot authorize removals. Provider `id` values remain verbatim and missing types remain `unknown`. Sync and harvest timestamps report successful local sync, never export time or each agency's publication freshness; each list's `publishedAt` is the date its publisher put on the document, not proof of when the list changed.
+| What happened | State of the data | What to do |
+|:--|:--|:--|
+| One list failed during `refresh` | It keeps its old entries. The other lists and GLEIF are refreshed. The command exits with 1 | Run `refresh` again, or wait for the schedule |
+| A BIS or State list failed | The six share one download, so a failed download fails all six. Their old entries stay | The same |
+| A list failed during the first `init` | GLEIF still loads, but no list can be searched until every list has loaded. The command exits with 1 | Run `refresh`, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF |
+| The log warns that a removal was withheld | The new document dropped more than half of a list, so nothing was removed from it. It still counts as refreshed, and every result over it says that a match may be a party no longer listed | Check the source URL and the document. If the delisting is real, [reload the lists](#reload-the-lists-from-nothing) |
+| GLEIF failed part way | `leiAsOf` has not moved | Run `refresh` again; it starts from the same point |
+| `refresh` says GLEIF cannot be caught up from delta files | GLEIF is unchanged. The last load is more than a month old, or was never recorded | Run `init` |
+| The last refresh stays `in_progress` | One is running, or was killed | Run `refresh`; the next run that finishes clears it |
 
-**Sanctions lists.** A list that fails to download or arrives truncated keeps its stored rows and removes nothing, while every other list still refreshes and the name and identifier indexes are rebuilt. GLEIF still refreshes after it, and the run then exits non-zero naming each failed list (`ofac_sdn`, `eu`, …). `sanctionsAsOf` advances only on a run in which every list refreshed, and a first `mirror:init` with a failed list leaves the mirror not ready.
+### Reload the lists from nothing
 
-Each run ends by rebuilding the name and identifier indexes and writing its per-list outcomes in one transaction, under its sync lease, and only then commits `complete` or `error`. Until that transaction commits the run reads `in_progress` in every process, `sanctionsAsOf` and readiness stay where they were, and each list shows the last run that finished it, so a finished status is never read beside the previous run's rows and a first `mirror:init` never reads ready over an index that does not serve it yet. A failed list keeps its earlier `lastHarvestedAt` and `publishedAt`, and `sanctions_list_sources` reports `lastRefresh` with `status: "error"` and `failedSources` naming it. `failedSources` is empty when the run recorded its outcomes and none failed (it was cancelled or ran out of time), and absent when no outcome is recorded for the run (an earlier release made it, it stopped before any list finished, or its index rebuild failed), so which lists failed is unknown. A refresh that was killed, including one killed during its rebuild, reads `in_progress` until the next run, since elapsed time would only be a guess; a run stopped because another process took its lease over records nothing. Results over the lists say so too: a `notice` names each list they cover that is behind, has no recorded harvest, or has no stored entries.
-
-**GLEIF** advances all at once or not at all. `leiAsOf` and the checkpoint move only after every dataset's covering delta has applied, so an interrupted refresh leaves both where they were, and the next run re-applies from the same point. Two cases apply nothing to GLEIF, leave `leiAsOf` unchanged, and exit non-zero naming `mirror:init`: a checkpoint older than the one-month window, and a mirror with no checkpoint.
+1. Stop the server.
+2. Delete `sanctions.db` and the `-wal` and `-shm` files with the same name. Leave `sanctions.gleif.db`.
+3. Run `init` with `SANCTIONS_INIT_SKIP_GLEIF=1`.
 
 ## Upgrading
 
-**From 0.5.1 or earlier**, run `bun run mirror:refresh` to load the six newly supported BIS/State CSL lists. Existing source rows and readiness do not mean those new lists have been loaded; inspect their stored counts with `sanctions_list_sources`. Set `SANCTIONS_REFRESH_SKIP_GLEIF=1` to refresh watchlists without the GLEIF leg. No re-init is needed solely for CSL support.
+After any upgrade, run `mirror refresh` once. The first start upgrades the files in place, which takes seconds. Fields that a new version reads from the lists arrive only with a refresh. A refresh without a failure covers every version below except where `init` is named.
 
-**From 0.3.0 or earlier**, run `mirror:init` once. Those mirrors have no GLEIF checkpoint, and 0.3.0 stored other names without their types and no transliterated names at all, so the GLEIF name index is built from the golden copy `mirror:init` loads, never from the stored rows. Until then:
+**From 0.8.2 or earlier**
 
-- traces read unpublished parents as `unknown`
-- `sanctions_resolve_entity` searches legal names only, with a notice saying alternate names are not yet indexed; its fuzzy pass blocks on the first three distinctive words of a longer name and says its candidate bound was reached
+- The default location has changed. It was `./data/sanctions.db`, relative to the directory the server started in. In a clone, set `SANCTIONS_MIRROR_PATH` to the old file, or stop the server and move `sanctions.db` and `sanctions.gleif.db`, with their `-wal` and `-shm` files, to the new location. Until then the tools fail as `mirror_not_ready`. The Docker image keeps its path.
 
-Every GLEIF write after that keeps the index current.
+**From 0.8.0 or earlier**, until the refresh:
 
-**From any earlier release**, the mirror upgrades in place on first open:
+- Records may lack marks on invalid documents (OFAC, EU), contact details, remarks, and functions (EU), low-quality alias marks (UK), and former-name marks, roles, and update dates (UN). Results name the lists concerned.
 
-- the `designation` table gains its `reference_number` and `un_reference_number` columns, each with its index (the first open of a 39,995-designation mirror took 0.3 to 0.4 s for the `un_reference_number` column and index, and 4 to 6 ms thereafter)
-- the `designation_relationship`, `source_harvest`, and `lei_entity_status_stamp` tables are created empty, and `idx_identifier_category` is created on `designation_identifier(category, designation_id)`
-- the sanctions name index is rebuilt from the stored designations before the first screen (about 4 s on the 2026-10-03 lists); a mirror 0.7.0 or 0.8.0 last refreshed keeps the one built for that run
-- the identifier index is dropped and rebuilt from the stored records before the first lookup, with its `number_key` and `validity` columns (about 1 to 2 s on a 41,882-designation mirror, once), so `sanctions_screen_identifier` answers from a populated mirror without a re-init; labelled numbers and the wider `national_id` apply from then
-- `source_harvest` gains its `parser_stamp` column, its recorded dates kept
-- the GLEIF mirror drops the `lei_entity` status index, which no resolution query reads: about 2 s on the full corpus, freeing ~54 MiB that later writes reuse (the file shrinks only after a manual `VACUUM`)
+**From 0.7.1 or earlier**, until the refresh:
 
-Then run `mirror:refresh` rather than waiting for the cron (or `SANCTIONS_REFRESH_SKIP_GLEIF=1 bun run mirror:refresh` to populate `sanctions.db` without touching `sanctions.gleif.db`; there is no legacy schema migration or fallback). What the earlier release did not read, or read wrongly — reference numbers, the OFAC and UK identifiers beyond identity documents, dates at published precision, OFAC designation dates taken from each file's own lists, `legalBasis`, `features`, UN reference numbers, the UK `DesignationSource` and `SanctionsImposed` features, UK `lastUpdated`, `statementOfReasons`, `parentCompanies`, and `subsidiaries`, OFAC `ProfileRelationship` links (`designation_relationship`), the UK and UN native-script names, the EU primary name, identifier `validity` on OFAC and EU, EU contact details, remarks, and functions, UN roles, former-name marks, and last-updated dates, UK low-quality alias marks, and each list's harvest time and document date — arrives with the next sanctions refresh, which re-harvests and rewrites every stored designation in full (no list is skipped as unchanged). Until then `sanctions_get_designation` returns `features: []` for every stored record, empty `relationships: []` on OFAC designations, and omits UK `lastUpdated`, `statementOfReasons`, `parentCompanies`, and `subsidiaries`; every `un_reference_number` is NULL so a UN reference number looked up on `uk` or `eu` is `designation_not_found`, UK payloads lack the two feature types, names and EU primary names are those the earlier release stored, `sanctions_list_sources` carries no `lastHarvestedAt` or `publishedAt` and no `lastRefresh` unless the earlier release's last refresh failed or is still running (an `error` then carries no `failedSources`), and a placeholder an earlier release stored as an identifier (the UK's `N/A` passport) still matches in `sanctions_screen_identifier`. Each list fills at its own next successful harvest, and a `uk` record without a `DesignationSource` feature was stored before its list's first harvest by this release (`eu` has no such marker). For validity, contact details, remarks, functions, roles, name marks, and UN last-updated dates, a result over an `ofac_sdn`, `ofac_consolidated`, `eu`, `uk`, or `un` list not yet re-harvested names that list in its `notice`, with what may be missing, where the result shows it; the notice clears list by list as each one refreshes. The same refresh builds the GLEIF exact-name index when its GLEIF leg runs; until then a strict resolution that reaches its 2,000-name bound runs without it and misses an exact name the scan did not reach.
+- OFAC records show no relationships.
+- UK records have no update date, statement of reasons, parent companies, or subsidiaries.
 
-**GLEIF entity status and successors** are not read by an earlier release. A mirror one wrote opens with every record reading `entityStatusLoaded: false` and carrying no `entityStatus` or `successors`, and `sanctions_list_sources` reports `entityStatusLoaded: false`. A GLEIF delta fills the fields on the records it carries, so a record a delta carries reads `entityStatusLoaded: true` while the mirror-wide flag stays false. That flag turns true only after a completed golden-copy load, so `mirror:init` is what loads them for every entity. A record that reads `entityStatusLoaded: false` says nothing about whether the entity has a successor.
+**From 0.6.1 or earlier**, until the refresh:
 
-## Rollbacks
+- UK and UN names in their own script are not found.
+- A UN reference number does not find the UK or EU entry that implements it.
+- Harvest and document dates are missing.
+- **Run `init` to load GLEIF entity status and successors for every company.** A refresh loads them only for companies that changed. Until then a record that reads `entityStatusLoaded: false` may have a successor that is not shown.
 
-The identifier index is rebuilt on open whenever a sync it did not follow has changed the stored records, such as one an earlier release ran after a rollback. 0.7.0 names a run by its start and completion times and this release by its start alone, so 0.7.0 opening a mirror this release refreshed rebuilds both sanctions indexes on its first open (10 to 20 s on the 40,103-designation corpus) and then reads the run as this release left it. 0.8.0 rebuilds only the identifier index, under its own key rules, and this release rebuilds it again on its next open. A list 0.7.0 or 0.8.0 refreshes after a rollback is stored without identifier validity, contact details, remarks, roles, name marks, or UN last-updated dates, and this release names it in notices until it re-harvests the list. A GLEIF write by an earlier release leaves the GLEIF name index behind, and resolution returns to legal names and the notice until the next `mirror:init`. The same write turns the mirror-wide `entityStatusLoaded` false until the next `mirror:init`, and each record it rewrites reads `entityStatusLoaded: false` until a load by this release carries it again.
+**From 0.5.1 or earlier**, until the refresh:
 
-0.6.1 (framework 0.13.22, which skips migrations when the stored version is at or above its target) opens a mirror this release has written, with its version-3 `designation` store, without error and reads designations. It returns each stored payload as it is, so until 0.6.1 itself refreshes, its designation outputs carry what this release stored (the two UK feature types, native-script aliases, the EU primary names) and `sanctions://entity/{lei}` carries `entityStatus` and `successors`; it emits no `unReferenceNumber` and no `entityStatusLoaded`, and the shape of its outputs is unchanged. Its upsert lists only the columns it declares, so a sanctions refresh under 0.6.1 rewrites `payload` as 0.6.1 parses the lists, dropping the two UK feature types, and leaves `un_reference_number` as it found it: stale until this release refreshes again. A row 0.6.1 inserts has it NULL. 0.6.1 never reads or writes `source_harvest` or `lei_entity_status_stamp`. After a refresh of its that completes, this release counts none of the older harvest rows: `sanctions_list_sources` shows no `lastHarvestedAt` or `publishedAt`, results say each list has no recorded harvest, and a `uk` record without a `DesignationSource` feature no longer marks a list this release has yet to harvest. The next refresh by this release rewrites every record and date.
+- The six BIS and State lists are empty, although the server reports that it is ready. Results say they were not searched.
+
+**From 0.5.0 or earlier**, until a refresh that includes GLEIF:
+
+- Company search misses some misspelled names. A mirror from 0.4.0 can also miss an exact match on a very common name.
+
+**From 0.4.0 or earlier**, until the refresh:
+
+- Records have no features or legal basis, some OFAC designation dates are wrong, and looking up `N/A` as an identifier can return a match.
+
+**From 0.3.0 or earlier**, run `init` instead of `refresh`. Until then:
+
+- GLEIF is never refreshed.
+- Company search covers legal names only, and says so.
+- Traces read a parent that is not published as `unknown`.
+
+## Rolling back
+
+An earlier release opens a mirror this one wrote. Three things need attention:
+
+- **Location.** 0.8.2 and earlier look in `./data/sanctions.db`, so set `SANCTIONS_MIRROR_PATH` before you go back.
+- **Two releases on one file.** Each can rebuild the indexes the other built, which is slow. A server on 0.8.1 or earlier does not notice, and can miss identifier matches until it restarts. Run one release at a time.
+- **Data the earlier release refreshes.** It stores only the fields it knows.
+
+When you return to this release:
+
+| The earlier release refreshed | Run | Until then |
+|:--|:--|:--|
+| Lists | `refresh` | Results name the lists that may lack fields. After 0.6.1 or earlier, harvest dates are missing and a UN reference number can miss its UK or EU entry |
+| GLEIF, from 0.4.0 to 0.6.1 | `init` | Entity status and successors may be missing |
+| GLEIF, with 0.3.0 or earlier | `init` | Company search covers legal names only |
 
 ## Resource use
 
-Every leg of `mirror:init` and `mirror:refresh` streams in bounded batches, so peak memory tracks the batch size, not the source size.
+Every source is read as a stream, so memory use does not grow with file size.
 
 | Source | Size |
-|:---|:---|
-| Existing sanctions XML (OFAC SDN/Consolidated, EU, UK, UN) | ~172 MB |
-| CSL bulk JSON | Downloaded once per run and spooled by selected list; size varies |
-| GLEIF Level 1 golden copy | ~3.4M records (~890 MB compressed); dominates disk use |
-| GLEIF name index (~4M names) | ~0.8 GB, part of the Level 1 footprint |
-| GLEIF reporting exceptions | ~6.4M rows (~525 MiB on disk) |
+|:--|:--|
+| OFAC, EU, UK, and UN lists | About 170 MB of XML |
+| BIS and State lists | One JSON file per run. Its records are written to a temporary directory and removed afterwards |
+| `sanctions.db` | About 70 MB |
+| GLEIF companies | About 3.5 million; 1.1 GB compressed |
+| GLEIF company names | About 4 million; the index takes about 0.8 GB |
+| GLEIF reporting exceptions | About 6.6 million; about 525 MiB on disk |
+
+The company and exception counts and the download size are from 2026-12-25. The two GLEIF disk sizes were measured in September 2026.

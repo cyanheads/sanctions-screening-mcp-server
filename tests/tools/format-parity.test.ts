@@ -797,7 +797,7 @@ describe('sanctions_get_entity format()', () => {
     const text = render(getEntityTool, { ...stored, status: 'RETIRED', entityStatusLoaded: false });
 
     expect(text).toContain(
-      '**Entity status and successors:** not loaded for this record — it was stored before they were read, so this does not mean no successor. A GLEIF refresh that updates the record, or mirror:init, loads them.',
+      '**Entity status and successors:** not loaded for this record, so whether it has a successor is unknown. Check the LEI at https://search.gleif.org.',
     );
     expect(text).not.toContain('**Entity status:**');
     expect(text).not.toContain('Successor entities');
@@ -1179,7 +1179,7 @@ describe('sanctions_trace_ownership format()', () => {
     ]);
     // The flag, and a published parent this graph does not carry, each stated on the line.
     expect(nodeLines(text, '5493009GROUPMEMBER34')).toEqual([
-      '- **Group Member GmbH** `5493009GROUPMEMBER34` — child, depth 1 (DE, ISSUED), reached only via an ultimate-parent edge (leaf, not walked) · parents — direct: relationship (parent not in this graph); ultimate: relationship · screen: no potential matches (not a clearance), 0 of 0 (count basis: exact)',
+      '- **Group Member GmbH** `5493009GROUPMEMBER34` — child, depth 1 (DE, ISSUED), reached only through an ultimate-parent link (not followed further) · parents — direct: relationship (parent not in this graph); ultimate: relationship · screen: no potential matches (not a clearance), 0 of 0 (count basis: exact)',
     ]);
     // A node with matches keeps its expanded block: each hit, its coverage, the capped pointer.
     const cappedBlock = nodeLines(text, '5493009CAPPEDNODE056');
@@ -1243,7 +1243,7 @@ describe('sanctions_trace_ownership format()', () => {
       '- **Fictional Trading Company LLC** `5493001KJTIIGC8Y1R12` — root, depth 0 (US-DE, ISSUED) · parents — direct: none published; ultimate: none published',
     ]);
     expect(nodeLines(text, '5493009BRIT0PARENT12')).toEqual([
-      '- **Parent Holdings PLC** `5493009BRIT0PARENT12` — parent, depth 1, reached only via an ultimate-parent edge (leaf, not walked)',
+      '- **Parent Holdings PLC** `5493009BRIT0PARENT12` — parent, depth 1, reached only through an ultimate-parent link (not followed further)',
     ]);
     expect(text).not.toContain('not a clearance)');
   });
@@ -1266,7 +1266,7 @@ describe('sanctions_trace_ownership format()', () => {
       caveat: SCREENING_CAVEAT,
     });
 
-    expect(text).toMatch(/incomplete — the relationship graph below is a partial view/i);
+    expect(text).toMatch(/incomplete — the graph below is a partial view/i);
     expect(text).toMatch(/truncated at the requested depth/i);
     expect(text).toMatch(/reporting exceptions:\*\* not loaded/i);
     expect(text).toContain('33333333333333333333');
@@ -1326,7 +1326,7 @@ describe('sanctions_trace_ownership format()', () => {
     });
 
     expect(text).toContain(
-      `- Absent from the GLEIF Level 1 entity mirror (2): \`${capped}\`, \`${quiet}\`. Those nodes show their LEI where a legal name would be; a per-node screen of one is its LEI lookup alone, since with no record there is no name to screen.`,
+      `- No GLEIF record loaded here (2): \`${capped}\`, \`${quiet}\`. Each shows its LEI in place of a legal name, and only that LEI can be screened.`,
     );
     const block = nodeLines(text, capped);
     expect(block[1]).toBe(
@@ -1334,10 +1334,10 @@ describe('sanctions_trace_ownership format()', () => {
     );
     expect(block.slice(-2)).toEqual([
       `  - Screen coverage: showing 10 of 11 potential match(es) (count basis: exact); more available: true — look up ${capped} with sanctions_screen_identifier to see the rest.`,
-      '  - Screened: the LEI lookup only (no Level 1 record, so no name was screened)',
+      '  - Screened: the LEI lookup only (no GLEIF record, so no name was screened)',
     ]);
     expect(nodeLines(text, quiet)).toEqual([
-      `- **${quiet}** \`${quiet}\` — child, depth 1 · screen: no potential matches (not a clearance), 0 of 0 (count basis: exact) · screened: the LEI lookup only (no Level 1 record, so no name was screened)`,
+      `- **${quiet}** \`${quiet}\` — child, depth 1 · screen: no potential matches (not a clearance), 0 of 0 (count basis: exact) · screened: the LEI lookup only (no GLEIF record, so no name was screened)`,
     ]);
     // A node with a record screened its legal name: no LEI-only note.
     expect(nodeLines(text, root.lei)).toEqual([
@@ -1402,7 +1402,7 @@ describe('sanctions_trace_ownership format()', () => {
         reportingExceptionsLoaded: false,
       }),
     );
-    const absent = withBranches.find((block) => block.text.startsWith('Absent from'));
+    const absent = withBranches.find((block) => block.text.startsWith('No GLEIF record'));
     expect(absent?.containers).toEqual(['bullet_list']);
     expect(absent?.text).not.toContain('Reporting exceptions');
     const statuses = withBranches.find((block) => block.text.startsWith('Reporting exceptions:'));
@@ -1503,7 +1503,7 @@ describe('sanctions_list_sources format()', () => {
     // A mirror that never loaded has no index to report, built or not, and no
     // resolution to describe; what loads it is named.
     expect(text).toContain(
-      '**GLEIF alternate-name index:** none yet — the GLEIF mirror has never completed a load. mirror:init loads the golden copy and builds the index with it.',
+      '**GLEIF alternate-name index:** none yet — the GLEIF mirror has never completed a load. It needs a full GLEIF load, which takes hours and which whoever runs this server starts with npx -y @cyanheads/sanctions-screening-mcp-server mirror init (in the Docker image or a clone: bun run mirror:init).',
     );
     expect(text).not.toContain('not built');
     // The "NOT ready" line already says no entity is loaded; no status line repeats it.
@@ -1522,10 +1522,10 @@ describe('sanctions_list_sources format()', () => {
     expect(text).toContain(
       '**GLEIF alternate-name index:** not built — sanctions_resolve_entity searches legal names only',
     );
-    expect(text).toContain('mirror:init');
+    expect(text).toContain('mirror init');
   });
 
-  it('states entity status not loaded on a ready mirror, pointing at each record and at mirror:init (#94)', () => {
+  it('states entity status not loaded on a ready mirror, pointing at each record and at mirror init (#94)', () => {
     const text = render(listSourcesTool, {
       sanctionsReady: true,
       leiReady: true,
@@ -1535,7 +1535,7 @@ describe('sanctions_list_sources format()', () => {
       sources: [source],
     });
     expect(text).toContain(
-      '**GLEIF entity status and successors:** not loaded for every entity — a record stored before they were read says so in its own entityStatusLoaded. mirror:init reloads the GLEIF golden copy and loads them.',
+      '**GLEIF entity status and successors:** not loaded for every entity — a record without them says so in its own entityStatusLoaded. Loading them all needs a full GLEIF load, which takes hours and which whoever runs this server starts with npx -y @cyanheads/sanctions-screening-mcp-server mirror init (in the Docker image or a clone: bun run mirror:init).',
     );
     expect(text).not.toContain('loaded for every entity in the last full GLEIF load');
   });

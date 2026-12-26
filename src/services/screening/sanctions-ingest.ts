@@ -13,7 +13,7 @@
  * **Why streaming.** `SDN_ADVANCED.XML` is ~120 MiB of the ~172 MiB sanctions
  * corpus. Buffering a document and DOM-parsing it held the XML string, the
  * parsed tree, the normalized array, and the row array at once, peaking past
- * 2 GiB and OOM-killing `mirror:init` before GLEIF started (#13). Each source is
+ * 2 GiB and OOM-killing `mirror init` before GLEIF started (#13). Each source is
  * now scanned for complete record fragments (`xml-stream`) and each fragment
  * parsed on its own, so peak memory tracks the largest single record and one
  * page, not the document.
@@ -49,7 +49,7 @@ import {
   isoDocumentDate,
   isUsableName,
 } from '@/services/screening/ingest-validation.js';
-import { fetchSourceDownload } from '@/services/screening/source-fetch.js';
+import { fetchSourceDownload, SOURCE_USER_AGENT } from '@/services/screening/source-fetch.js';
 import { fold, hasOtherScriptLetter } from '@/services/screening/text-matching.js';
 import type {
   AddressRecord,
@@ -127,10 +127,6 @@ export interface SanctionsIngester {
   /** Source file URL (for provenance). */
   url(): string;
 }
-
-/** Browser-style UA — the UN SC domain returns 404 to bare requests. */
-const BROWSER_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
 /** Designations accumulated per yielded sync page — bounds one page's memory. */
 const SYNC_PAGE_SIZE = 2500;
@@ -299,7 +295,7 @@ function birthRecords(dates: readonly BirthDate[], places: readonly string[]): D
 }
 
 /**
- * Open a source document as a stream of decoded text chunks: browser UA, retry
+ * Open a source document as a stream of decoded text chunks: retry
  * around the request, and the HTML-error-page guard applied to the head of the
  * body rather than the whole document. The retry covers establishing the
  * response; a mid-transfer failure surfaces on the consuming iteration, as it
@@ -321,7 +317,7 @@ function openSourceTextStream(
         signal,
         context: reqCtx,
         init: {
-          headers: { 'User-Agent': BROWSER_UA, Accept: 'application/xml, text/xml, */*' },
+          headers: { 'User-Agent': SOURCE_USER_AGENT, Accept: 'application/xml, text/xml, */*' },
           redirect: 'follow',
         },
       });
@@ -2379,7 +2375,14 @@ export interface SourceSyncFailure {
 
 /** How one list's harvest ended in a run: what that run's index rebuild records for it. */
 export type HarvestOutcome =
-  | { harvestedAt: string; publishedAt?: string; source: SourceCode; status: 'harvested' }
+  | {
+      harvestedAt: string;
+      publishedAt?: string;
+      source: SourceCode;
+      status: 'harvested';
+      /** {@link SourceSyncReport.withheld}, when the run kept any. */
+      withheld?: number;
+    }
   | { source: SourceCode; status: 'failed' };
 
 /**
@@ -2390,8 +2393,8 @@ export type HarvestOutcome =
  * schema change that makes the ingest reject most records would otherwise empty
  * the source. Real delistings move a few percent of a list at a time. A run over
  * the bound removes nothing for that source, keeps its upserted records, and
- * reports the ids it withheld; a genuine mass delisting is then applied by
- * rebuilding the sanctions mirror from scratch.
+ * records how many it withheld, which every result over the list then says; a
+ * genuine mass delisting is applied by rebuilding the sanctions mirror from scratch.
  */
 export const MAX_PRUNE_SHARE = 0.5;
 
@@ -2562,17 +2565,15 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
             yield { records: [], tombstones: pruned.slice(at, at + pageSize), checkpoint: stamp };
           }
           const report = ingester.report();
+          const withheld = stale.length - pruned.length;
           outcomes.push({
             source: ingester.source,
             status: 'harvested',
             harvestedAt: new Date().toISOString(),
             ...(report.publishedAt ? { publishedAt: report.publishedAt } : {}),
+            ...(withheld > 0 ? { withheld } : {}),
           });
-          options.onSourceReport?.({
-            ...report,
-            pruned: pruned.length,
-            withheld: stale.length - pruned.length,
-          });
+          options.onSourceReport?.({ ...report, pruned: pruned.length, withheld });
         } catch (err) {
           if (ctx.signal.aborted) throw abortedHarvest(ctx.signal, ingester.source, err);
           const failure: SourceSyncFailure = {

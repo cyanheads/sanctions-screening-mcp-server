@@ -34,9 +34,12 @@ import {
 } from '@/services/screening/types.js';
 import {
   alsoListedText,
+  CrossReferenceScoreSchema,
   CSL_ENTRY_ID_TEXT,
   crossReferencePointer,
+  EXCEPTIONS_LOAD_TEXT,
   entryRefText,
+  GLEIF_NOT_LOADED_RECOVERY,
   HARVEST_AND_PARSER_NOTICE_TEXT,
   HitSourcesSchema,
   MatchedIdentifierSchema,
@@ -51,19 +54,21 @@ const PAGE_LIMIT = 100;
 
 const BoundarySchema = z
   .object({
-    lei: z.string().describe('Re-root this LEI to retrieve the omitted branch.'),
-    direction: z.enum(['parents', 'children']).describe('Walk only this side in the new segment.'),
+    lei: z.string().describe('Start a new trace from this LEI to follow the branch.'),
+    direction: z.enum(['parents', 'children']).describe('The direction to pass to that trace.'),
     reason: z
       .enum(['depth_limit', 'ultimate_leaf'])
-      .describe('Why the original segment stopped this branch.'),
+      .describe(
+        'Why this trace stopped here: depth_limit, the branch goes past depth; ultimate_leaf, only an ultimate-parent link leads to this company, and a trace does not follow it further.',
+      ),
     depth: z
       .number()
       .int()
       .min(1)
       .max(5)
-      .describe('Depth to pass to the new trace; its root restarts at depth zero.'),
+      .describe('The depth to pass to that trace, which counts from its own root.'),
   })
-  .describe('One omitted same-side branch, with executable inputs for a new trace segment.');
+  .describe('One branch this trace did not follow, with the inputs of the trace that does.');
 type Boundary = z.infer<typeof BoundarySchema>;
 
 const CursorSchema = z.strictObject({
@@ -100,7 +105,7 @@ const ParentLevelSchema = z.object({
   status: z
     .enum(['relationship', 'exception', 'none', 'unknown'])
     .describe(
-      "relationship = a Level 2 relationship at this level is published — it is in edges when that parent is also a node of this graph (a flagged leaf's parents and a children-side node's other parents are read for this status, never walked); exception = the entity filed a GLEIF reporting exception instead of naming this parent; none = GLEIF publishes neither; unknown = no relationship is published and reporting exceptions are not loaded in the mirror, so whether one was filed is unknown.",
+      "relationship = GLEIF publishes a link to a parent at this level, which is in edges when that parent is also in this graph (a subsidiary's other parents, and the parents of a node with reachedVia, are read for this status but not followed); exception = the company gave GLEIF a reason for naming no parent, in exceptionReasons; none = GLEIF publishes neither; unknown = GLEIF publishes no link, and reporting exceptions are not loaded here, so whether one was filed is not known.",
     ),
   exceptionReasons: z
     .array(z.string())
@@ -388,7 +393,7 @@ function parentLevelText(
   level: ParentLevelStatus,
   form: 'block' | 'line',
   edgeShown: boolean,
-  pagedSegment = false,
+  paged = false,
 ): string {
   const reasons = level.exceptionReasons?.length
     ? ` (${escapeMarkdownInline(level.exceptionReasons.join(', '))})`
@@ -396,8 +401,8 @@ function parentLevelText(
   const where =
     level.status !== 'relationship'
       ? ''
-      : pagedSegment && !edgeShown
-        ? ' (edge may be elsewhere in the assembled graph; if absent after all pages, parent outside segment)'
+      : paged && !edgeShown
+        ? ' (edge not on this page; if no page has it, the parent is not in this graph)'
         : !edgeShown
           ? ' (parent not in this graph)'
           : form === 'block'
@@ -409,7 +414,7 @@ function parentLevelText(
 export const traceOwnershipTool = tool('sanctions_trace_ownership', {
   title: 'sanctions-screening-mcp-server: trace ownership',
   description:
-    'Trace a paged GLEIF Level 2 ownership segment from a 20-character LEI (use sanctions_resolve_entity to obtain one). Direction both walks parents and children separately from the root, never sideways into siblings or co-parents; parents-side placement wins cycles. Ultimate-parent edges are shortcuts, never walked hops; ultimate-only nodes are flagged reachedVia: ultimate. Drain nextCursor with the same query, then re-root each boundary with its LEI, same-side direction and depth, including at depth five; deduplicate branch roots and edges across segments. Pages emit nodes, then edges, then boundaries: limit records each (50 default, 100 maximum), the last page the remainder. Edges reference nodes across assembled pages. Cursors bind query and topology; changed topology requires restarting without a cursor. Entity and screening values read current mirrors, not an immutable snapshot. Set screenNodes to cross-reference only this page of nodes as sanctions_get_entity does: legal, other and transliterated names strict (exact then all tokens present, a legal form matching any spelling of the same form, never fuzzy), LEI and country-matched registration number as exact non-document identifiers, with merged designation hits and matchedOn inputs. A node missing Level 1 is screened by LEI alone. Every hit is a candidate to verify; no hit is a clearance. Each eligible node retains direct and ultimate parentStatus: relationship, reporting exception and its reasons, none, or unknown when exceptions are not loaded. Read hasMore and truncationReasons separately from segment-wide missingEntityCount and page-local missingEntityLeis, screening counts and per-node ten-hit cap disclosures. A screening aid, not a compliance determination; a finished segment never proves full beneficial ownership.',
+    "Trace a company's parents and subsidiaries from its LEI (sanctions_resolve_entity finds one), and with screenNodes screen each of them against the loaded sanctions and export-control lists. The links come from GLEIF and say which company consolidates another's accounts, with no percentages: they do not show who owns it, and siblings are not returned. Results come in pages of nodes, then edges, then boundaries: pass nextCursor as cursor, with the other inputs unchanged, while hasMore is true. Then start a new trace from each entry in boundaries, with its lei, direction, and depth; each names a branch this trace did not follow, because it is past depth or was reached only through an ultimate-parent link. Branches can overlap, so skip a lei and direction already traced. Read parentStatus before saying that a company has no parent: it can hold the reason the company gave GLEIF for naming none, or unknown. screenNodes screens the nodes of each page as sanctions_get_entity does: legal, other and transliterated names strict, never fuzzy, plus LEI and registration number, with up to ten hits a node. A hit is a candidate to verify, and no hit is not a clearance. This is a screening aid, not a compliance determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { maxDepth: 'depth', max_depth: 'depth' },
   input: z.object({
@@ -418,7 +423,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       .enum(['parents', 'children', 'both'])
       .default('both')
       .describe(
-        'Walk parents (who owns it), children (what it owns), or both (default): a parents walk plus a children walk from the root, each to depth, never into siblings or co-parents.',
+        "parents follows the companies that consolidate this one, children the companies it consolidates, and both (default) each side from the root. Siblings and a subsidiary's other parents are never followed.",
       ),
     depth: z
       .number()
@@ -427,13 +432,13 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       .max(5)
       .default(3)
       .describe(
-        'Maximum traversal depth from the root entity (1–5), on each side of a both walk. Ultimate-parent edges do not count as hops.',
+        'How many levels to follow from the root (1–5), on each side when direction is both. An ultimate-parent link does not count as a level.',
       ),
     screenNodes: z
       .boolean()
       .default(false)
       .describe(
-        'When true, cross-reference every returned node on this page against all watchlists: legal, other and transliterated names strict, LEI and country-matched registration number as identifiers. A node missing Level 1 has only its LEI lookup. Edge/boundary-only pages screen zero nodes.',
+        'Set true to screen every node on the page against all loaded lists: its legal, other, and transliterated names, strict, and its LEI and registration number as identifiers, the number only where the countries match. A node with no GLEIF record has only its LEI looked up. A page that holds only edges or boundaries screens nothing.',
       ),
     limit: z
       .number()
@@ -441,17 +446,17 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       .min(1)
       .default(50)
       .describe(
-        'Records per page across nodes, edges and boundaries; every page but the last holds exactly this many (default 50, requests above 100 clamp with notice). Lower it for smaller pages: a screened node at its ten-hit cap is the largest record.',
+        'Records per page, counting nodes, edges, and boundaries together; every page but the last holds exactly this many. Default 50; a value above 100 is lowered to 100, and notice says so. Lower it for smaller pages: a screened node can carry ten hits.',
       ),
     cursor: z
       .string()
       .optional()
       .describe(
-        'nextCursor from the preceding page, with the same query parameters. Omit to start a new segment.',
+        'nextCursor from the page before, with every other input unchanged. Omit it to start a trace.',
       ),
   }),
   output: z.object({
-    rootLei: z.string().describe('The LEI the traversal started from.'),
+    rootLei: z.string().describe('The LEI this trace started from.'),
     nodes: z
       .array(
         z
@@ -459,24 +464,26 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
             lei: z.string().describe("The node's LEI."),
             legalName: z
               .string()
-              .describe("The node's legal name (the LEI itself if not hydrated)."),
+              .describe(
+                "The node's legal name, or its LEI when no GLEIF record of it is loaded here.",
+              ),
             jurisdiction: z.string().optional().describe('Jurisdiction (ISO code), when known.'),
             status: z.string().optional().describe('GLEIF registration status, when known.'),
             depth: z
               .number()
               .describe(
-                'Breadth-first hops from root (0), excluding ultimate edges. An ultimate-only node counts its shortcut as one hop, possibly shorter than the direct chain.',
+                'Levels from the root (0). An ultimate-parent link does not count as a level, except for a node with reachedVia, where it counts as one and the direct chain can be longer.',
               ),
             role: z
               .enum(['root', 'parent', 'child'])
               .describe(
-                'root = the traced entity; parent = an ancestor, reached by walking parents; child = a descendant, reached by walking children. On a both walk, the side that reached the node — siblings and co-parents are never walked.',
+                'root, the company traced; parent, reached by following parents; or child, reached by following children. A node reached both ways is a parent.',
               ),
             reachedVia: z
               .enum(['ultimate'])
               .optional()
               .describe(
-                'Present for a node reached only by an ultimate shortcut. Its side stops here; omitted links set truncated. Increasing depth helps only if a direct chain from the root exists.',
+                'Present when only an ultimate-parent link leads to this node. The trace does not follow it further; if that leaves links out, the node is in boundaries. A greater depth helps only if a direct chain leads here from the root.',
               ),
             parentStatus: z
               .object({
@@ -487,7 +494,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
               })
               .optional()
               .describe(
-                'Direct and ultimate accounting-consolidation parent disclosures. Present only where the parents or both walk read parents before the depth limit.',
+                'What GLEIF publishes about the companies that consolidate this one. Present when direction is parents or both, on nodes short of depth.',
               ),
             sanctionsScreen: z
               .object({
@@ -495,24 +502,26 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
                   .number()
                   .int()
                   .describe(
-                    'Distinct designations before this node’s cap, grouping duplicate OFAC parties.',
+                    'How many designations matched this node, before the ten-hit cap. An OFAC party on both OFAC lists counts once.',
                   ),
                 totalAvailableBasis: z
                   .enum(['exact', 'lower_bound'])
-                  .describe('Always exact: all strict name and exact identifier hits are counted.'),
+                  .describe('Always exact: every name and identifier match is counted.'),
                 hasMore: z
                   .boolean()
                   .describe(
-                    'True if capped. Recover via sanctions_screen_name for names and sanctions_screen_identifier for LEI and registration number. For a missing Level 1 node, look up only its LEI.',
+                    "True when more matched than the ten returned. To see them all, screen the node's names with sanctions_screen_name and look up its LEI and registration number with sanctions_screen_identifier; a node with no GLEIF record has only its LEI to look up.",
                   ),
                 screenedInputs: z
                   .array(ScreenedInputSchema)
                   .describe(
-                    'Inputs beyond legal name and LEI: other and transliterated names, then a published registration number with jurisdiction, excluding placeholders such as N/A. Empty with no extras or no Level 1 record.',
+                    'What was screened beside the legal name and LEI: other and transliterated names, then the registration number when GLEIF publishes one with a jurisdiction (a placeholder such as N/A is skipped). Empty when there was nothing more, or no GLEIF record.',
                   ),
               })
               .optional()
-              .describe('Per-node coverage and cap disclosure, present only when screened.'),
+              .describe(
+                'What was screened for this node and how much matched. Present only when the node was screened.',
+              ),
             sanctionsHits: z
               .array(
                 z
@@ -520,7 +529,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
                     source: z
                       .enum(SOURCE_CODES)
                       .describe(
-                        'Source of primaryName. Grouped OFAC hits use SDN unless Consolidated matched alone or better. Evidence and sources cover both records.',
+                        "The list whose record this hit's fields come from. For a party on both OFAC lists, ofac_sdn unless the Consolidated record matched alone or better; the match fields and sources cover both.",
                       ),
                     sourceLabel: z.string().describe('Human-readable source list name.'),
                     sourceEntryId: z
@@ -534,48 +543,45 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
                       .string()
                       .optional()
                       .describe(
-                        'Strongest matching designation name or alias. Absent for identifier-only hits.',
+                        "The designation's name or alias that matched best. Absent when only an identifier matched.",
                       ),
                     matchType: z
                       .enum(['exact', 'strong', 'approximate'])
                       .optional()
                       .describe(
-                        'Exact or strong, never approximate. Absent for identifier-only hits.',
+                        'Exact or strong, never approximate. Absent when only an identifier matched.',
                       ),
-                    score: z
-                      .number()
-                      .optional()
-                      .describe('Never set here: the cross-reference uses strict matching.'),
+                    score: CrossReferenceScoreSchema,
                     matchedIdentifiers: z
                       .array(MatchedIdentifierSchema)
                       .optional()
                       .describe(
-                        'Published identifiers matching the LEI or country-matched registration number. Absent for name-only hits.',
+                        "Published identifiers equal to the node's LEI, or to its registration number in the same country. Absent when only a name matched.",
                       ),
                     matchedOn: z
                       .array(ScreenedInputSchema)
                       .describe(
-                        'All matching name and identifier inputs, in screening order. Missing Level 1 nodes match only by LEI.',
+                        'Every name and identifier of the node that matched, in the order screened.',
                       ),
                   })
                   .describe('A potential watchlist match on this node — verify, do not assume.'),
               )
               .optional()
               .describe(
-                'Per-node cross-reference results, one hit per designation (an OFAC party both OFAC lists publish once) — exact name and identifier matches first, then strong name matches. Present only when screenNodes is true.',
+                'Potential matches on this node, up to ten, one per designation (an OFAC party on both OFAC lists counts once): exact name and identifier matches first, then strong name matches. Present only when the node was screened.',
               ),
           })
           .describe('One entity in the ownership graph.'),
       )
       .describe(
-        'This page of entities, ordered by depth then LEI. The root appears once, on the initial page.',
+        'The companies on this page, by depth and then LEI. The root is on the first page only.',
       ),
     edges: z
       .array(
         z
           .object({
-            childLei: z.string().describe('LEI of the owned (child) entity.'),
-            parentLei: z.string().describe('LEI of the owning (parent) entity.'),
+            childLei: z.string().describe('LEI of the company whose accounts are consolidated.'),
+            parentLei: z.string().describe('LEI of the company that consolidates it.'),
             relationshipType: z
               .string()
               .describe('GLEIF relationship type (e.g. IS_DIRECTLY_CONSOLIDATED_BY).'),
@@ -584,76 +590,70 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
               .optional()
               .describe('Relationship status, when published.'),
           })
-          .describe('One directed ownership edge (child is consolidated by parent).'),
+          .describe('One link: the child is consolidated by the parent.'),
       )
-      .describe(
-        'This page of directed edges. Endpoints refer to nodes in the assembled segment across pages, not necessarily this page.',
-      ),
+      .describe('The links on this page. A link can name a node from another page.'),
     boundaries: z
       .array(BoundarySchema)
       .describe(
-        'This page of omitted branch roots; trace each LEI with its direction and depth after draining this segment.',
+        'The branches on this page that this trace did not follow. After its last page, start a new trace from each.',
       ),
     totalAvailable: z
       .number()
       .int()
       .describe(
-        'Exact number of stream records in this segment: nodes plus edges plus boundaries.',
+        'How many records this trace has across all its pages: nodes plus edges plus boundaries.',
       ),
     totalAvailableBasis: z
       .literal('exact')
-      .describe('The entire segment topology was enumerated to count its records.'),
+      .describe('Always exact: the whole trace is worked out before it is split into pages.'),
     hasMore: z
       .boolean()
-      .describe('More records remain in this segment; false does not imply complete ownership.'),
+      .describe(
+        'True when this trace has more pages. False does not mean that all ownership was found.',
+      ),
     nextCursor: z
       .string()
       .optional()
       .describe(
-        'Continue this segment with the same query and this cursor; absent on its last page.',
+        'Pass as cursor, with every other input unchanged, for the next page. Absent on the last page.',
       ),
     truncationReasons: z
       .array(z.enum(['page_limit', 'depth_limit', 'ultimate_leaf']))
       .describe(
-        'Independent reasons the current response is partial: remaining pages or omitted branches.',
+        'Why this response is not the whole graph: page_limit, more pages remain; depth_limit, links go past depth; ultimate_leaf, a node with reachedVia has links that were not followed. Empty when none applies.',
       ),
     missingEntityCount: z
       .number()
       .int()
       .describe(
-        'Number of nodes absent from Level 1 across the entire segment, including earlier and later pages.',
+        'How many nodes of the whole trace, on every page, have no GLEIF record loaded here.',
       ),
     complete: z
       .boolean()
       .describe(
-        'Last page, no omitted branches, and missingEntityCount is zero. Check parentStatus for unknown parents. A finished segment does not establish full beneficial ownership.',
+        'True on the last page when no branch was left out and every node has a GLEIF record. Check parentStatus for unknown parents. A complete trace does not establish full beneficial ownership.',
       ),
-    truncated: z
-      .boolean()
-      .describe(
-        'More pages or omitted branches. Drain nextCursor, then re-root each boundary with its LEI, side and depth, including depth five. An ultimate shortcut counts only if its far node is absent; siblings and co-parents are excluded.',
-      ),
+    truncated: z.boolean().describe('True while pages remain or this trace left a branch out.'),
     reportingExceptionsLoaded: z
       .boolean()
       .describe(
-        "Whether GLEIF reporting exceptions are loaded in the mirror. When false, a node's parent level with no published relationship reads unknown rather than exception or none.",
+        'Whether GLEIF reporting exceptions are loaded here. When false, a parent level with no published link reads unknown, not exception or none.',
       ),
     missingEntityLeis: z
       .array(z.string())
       .describe(
-        'Page-local missing Level 1 nodes. They show their LEI as a name placeholder and omit jurisdiction/status. The LEI is looked up as an identifier, nothing else, so screenedInputs is empty. missingEntityCount spans the segment.',
+        'Nodes on this page with no GLEIF record loaded here. Each shows its LEI as legalName, has no jurisdiction or status, and is screened by its LEI alone. missingEntityCount covers the whole trace.',
       ),
     screeningStatus: z
       .enum(['screened', 'not_requested', 'not_ready'])
       .describe(
-        'screened = all page nodes screened (zero on edge-only pages); not_requested = screenNodes false; not_ready = mirror never synced and absence of hits is inconclusive.',
+        'screened = every node on this page was screened (none on a page with only edges or boundaries); not_requested = screenNodes was false; not_ready = the lists have never finished loading here, so nothing was screened and an absence of hits means nothing.',
       ),
-    screenedNodeCount: z
-      .number()
-      .describe('How many nodes on this page were screened (zero on edge/boundary-only pages).'),
+    screenedNodeCount: z.number().describe('How many nodes on this page were screened.'),
     flaggedNodeCount: z
       .number()
-      .describe('How many screened nodes on this page had at least one potential watchlist match.'),
+      .describe('How many nodes on this page have at least one potential match.'),
     caveat: z
       .string()
       .describe('Decision-support caveat — node screening is an aid, not a determination.'),
@@ -671,16 +671,16 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
     {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The cursor is corrupt, outside the stream, or belongs to different query parameters.',
+      when: 'The cursor is damaged, points past the end, or was issued for other inputs.',
       recovery:
-        'Restart sanctions_trace_ownership with the original query and no cursor, then drain its new pages.',
+        'Start sanctions_trace_ownership again with the same inputs and no cursor, then read its new pages.',
     },
     {
       reason: 'stale_cursor',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The recomputed segment topology differs from the cursor topology.',
+      when: 'The ownership links changed after the cursor was issued.',
       recovery:
-        'Restart sanctions_trace_ownership with the original query and no cursor, then drain its new pages.',
+        'Start sanctions_trace_ownership again with the same inputs and no cursor, then read its new pages.',
     },
     {
       reason: 'lei_not_found',
@@ -701,8 +701,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The GLEIF (LEI) mirror has never completed an initial sync.',
       retryable: true,
-      recovery:
-        'Run the mirror:init lifecycle script to load the GLEIF golden copy + relationships, then retry.',
+      recovery: GLEIF_NOT_LOADED_RECOVERY,
     },
   ],
 
@@ -754,12 +753,12 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       // Decode is deliberately separate from validation: malformed JSON is caller input.
       const decoded = decodeCursor(input.cursor);
       if (!decoded || JSON.stringify(decoded.query) !== JSON.stringify(query)) {
-        throw ctx.fail('invalid_cursor', 'The ownership cursor is invalid for this query.');
+        throw ctx.fail('invalid_cursor', 'The ownership cursor is invalid for these inputs.');
       }
       if (decoded.topology !== topology)
-        throw ctx.fail('stale_cursor', 'The ownership topology changed between pages.');
+        throw ctx.fail('stale_cursor', 'The ownership links changed between pages.');
       if (decoded.offset > totalAvailable)
-        throw ctx.fail('invalid_cursor', 'The ownership cursor lies outside this segment.');
+        throw ctx.fail('invalid_cursor', 'The ownership cursor points past the end of this trace.');
       offset = decoded.offset;
     }
     const existing = await svc.existingLeiEntities(orderedNodes.map((node) => node.lei));
@@ -920,10 +919,10 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
     const lines = [`# Ownership graph for \`${r.rootLei}\``, ''];
     lines.push(`**${r.nodes.length} node(s), ${r.edges.length} edge(s).**`);
     lines.push(
-      `**Segment page:** totalAvailable: ${r.totalAvailable} records (nodes + edges + boundaries); totalAvailableBasis: ${r.totalAvailableBasis}; hasMore: ${r.hasMore}; missingEntityCount: ${r.missingEntityCount}; truncationReasons: ${JSON.stringify(r.truncationReasons)}.`,
+      `**Page:** totalAvailable: ${r.totalAvailable} records (nodes + edges + boundaries); totalAvailableBasis: ${r.totalAvailableBasis}; hasMore: ${r.hasMore}; missingEntityCount: ${r.missingEntityCount}; truncationReasons: ${JSON.stringify(r.truncationReasons)}.`,
     );
     lines.push(
-      'Pages read current mirrors, not an immutable snapshot. Assemble nodes and edges across pages; a finished segment is not proof of full beneficial ownership.',
+      'Each page reads the data loaded at that moment. Put the nodes and edges of all pages together; a finished trace is not proof of full beneficial ownership.',
     );
     if (r.nextCursor)
       lines.push(
@@ -932,45 +931,48 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
 
     lines.push(
       r.complete
-        ? "**Graph coverage:** complete within the loaded relationship data — nothing was truncated at the requested depth, and every node resolved to a GLEIF Level 1 record. Each walked node's parent status says what GLEIF publishes about its direct and ultimate parents."
-        : '**Graph coverage:** incomplete — the relationship graph below is a partial view of what the mirror holds.',
+        ? "**Graph coverage:** complete within the loaded relationship data: no link was left out, and every node has a GLEIF record. Each followed node's parent status says what GLEIF publishes about its direct and ultimate parents."
+        : '**Graph coverage:** incomplete — the graph below is a partial view of what is loaded here.',
     );
     if (r.truncationReasons.some((reason) => reason !== 'page_limit')) {
       lines.push(
         r.truncationReasons.includes('ultimate_leaf')
-          ? '- Truncated: the loaded relationships hold ownership links on the walked side that this graph does not show — past the requested depth, or of a node reached only via an ultimate-parent edge, which is never walked. Drain all pages, then use the boundary trace calls to retrieve omitted branches with depth reset.'
-          : '- Truncated at the requested depth: further ownership relationships exist beyond it. Drain all pages, then use the boundary trace calls to retrieve omitted branches with depth reset, including at depth five.',
+          ? '- Truncated: more ownership links are loaded than this graph shows, past the requested depth or beyond a node reached only through an ultimate-parent link, which is not followed. Read every page, then start a new trace from each omitted branch.'
+          : '- Truncated at the requested depth: further ownership links are loaded beyond it. Read every page, then start a new trace from each omitted branch, which counts depth from its own root, so this works at depth 5 too.',
       );
-    }
-    if (r.boundaries.length) {
-      lines.push('\n## Omitted branches');
-      for (const boundary of r.boundaries) {
-        lines.push(
-          `- ${boundary.reason}: sanctions_trace_ownership ${JSON.stringify({ lei: boundary.lei, direction: boundary.direction, depth: boundary.depth })}. Preserve screenNodes to screen this branch. The new segment resets depth and role; deduplicate queued (lei, direction) roots and edge identities across segments.`,
-        );
-      }
     }
     if (r.missingEntityLeis.length > 0) {
       lines.push(
-        `- Absent from the GLEIF Level 1 entity mirror (${r.missingEntityLeis.length}): ${r.missingEntityLeis
+        `- No GLEIF record loaded here (${r.missingEntityLeis.length}): ${r.missingEntityLeis
           .map((lei) => `\`${lei}\``)
           .join(
             ', ',
-          )}. Those nodes show their LEI where a legal name would be; a per-node screen of one is its LEI lookup alone, since with no record there is no name to screen.`,
+          )}. Each shows its LEI in place of a legal name, and only that LEI can be screened.`,
       );
+    }
+    if (r.boundaries.length) {
+      lines.push(
+        '\n## Omitted branches',
+        'Each line is a new trace to start, with screenNodes set to screen that branch too. It counts depth and role from its own root. Branches can overlap: skip a lei and direction already traced.\n',
+      );
+      for (const boundary of r.boundaries) {
+        lines.push(
+          `- ${boundary.reason}: sanctions_trace_ownership ${JSON.stringify({ lei: boundary.lei, direction: boundary.direction, depth: boundary.depth })}`,
+        );
+      }
     }
 
     // A blank line ends any truncation or branch list above, which these lines would otherwise continue.
     lines.push('');
     if (!r.reportingExceptionsLoaded) {
       lines.push(
-        '**Reporting exceptions:** not loaded — a parent level with no published relationship reads unknown, never "no parent". mirror:refresh loads them, or mirror:init on a mirror loaded before they existed.',
+        `**Reporting exceptions:** not loaded — a parent level with no published relationship reads unknown, never "no parent". ${EXCEPTIONS_LOAD_TEXT}`,
       );
     }
 
     lines.push(
       r.screeningStatus === 'not_ready'
-        ? '**Node screening:** requested but NOT run — the sanctions mirror has never synced, so no node was screened. That is not a clearance for any node.'
+        ? '**Node screening:** requested but NOT run — the lists have never finished loading here, so no node was screened. That is not a clearance for any node.'
         : r.screeningStatus === 'not_requested'
           ? '**Node screening:** not requested — no node was cross-referenced against the watchlists (set screenNodes: true).'
           : `**Node screening:** screened ${r.screenedNodeCount} node(s); ${r.flaggedNodeCount} had potential matches; ${r.nodes.filter((node) => node.sanctionsScreen?.hasMore).length} capped.`,
@@ -985,7 +987,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
         [node.jurisdiction, node.status].filter(Boolean).join(', '),
       );
       const via = node.reachedVia
-        ? ', reached only via an ultimate-parent edge (leaf, not walked)'
+        ? ', reached only through an ultimate-parent link (not followed further)'
         : '';
       const entity = `- **${escapeMarkdownInline(node.legalName)}** \`${node.lei}\` — ${node.role}, depth ${node.depth}${meta ? ` (${meta})` : ''}${via}`;
       const levelText = (name: ParentLevel, form: 'block' | 'line'): string =>
@@ -1003,7 +1005,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       // record had no name screened, only its LEI looked up.
       const screenedInputs = node.sanctionsScreen?.screenedInputs ?? [];
       const screenedNote = !hasRecord
-        ? ': the LEI lookup only (no Level 1 record, so no name was screened)'
+        ? ': the LEI lookup only (no GLEIF record, so no name was screened)'
         : screenedInputs.length > 0
           ? ` beyond the legal name and LEI: ${escapeMarkdownInline(screenedInputs.map(screenedInputText).join('; '))}`
           : undefined;

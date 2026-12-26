@@ -7,6 +7,8 @@
  * @module config/server-config
  */
 
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
@@ -33,23 +35,44 @@ export const DEFAULT_SOURCE_URLS = {
   gleifGoldenCopyBase: 'https://goldencopy.gleif.org',
 } as const;
 
+/**
+ * Per-user mirror location, `$XDG_DATA_HOME/sanctions-screening-mcp-server/sanctions.db`.
+ * Absolute, so every launch directory (a desktop bundle, a plugin's `npx`, a terminal
+ * running `mirror init`) reads the same file. Per the XDG Base Directory spec an unset or
+ * empty `XDG_DATA_HOME` means `~/.local/share`, and a relative one is ignored.
+ */
+function defaultMirrorPath(): string {
+  const xdgDataHome = process.env.XDG_DATA_HOME;
+  const dataHome =
+    xdgDataHome !== undefined && isAbsolute(xdgDataHome)
+      ? xdgDataHome
+      : join(homedir(), '.local', 'share');
+  return join(dataHome, 'sanctions-screening-mcp-server', 'sanctions.db');
+}
+
 const ServerConfigSchema = z.object({
+  /**
+   * A function default runs at parse time, after `parseEnvConfig` has read a blank or
+   * unsubstituted `SANCTIONS_MIRROR_PATH` as unset and `.env` has loaded.
+   */
   mirrorPath: z
     .string()
-    .default('./data/sanctions.db')
-    .describe('Filesystem path for the SQLite mirror; a persistent volume on a hosted deployment.'),
+    .default(defaultMirrorPath)
+    .describe(
+      'Filesystem path for the SQLite mirror, created by the first load; GLEIF data goes in a second file beside it. Defaults to $XDG_DATA_HOME/sanctions-screening-mcp-server/sanctions.db (~/.local/share when XDG_DATA_HOME is unset, empty, or relative). Use a persistent volume in a container.',
+    ),
   refreshCron: z
     .string()
     .default('0 4 * * *')
     .describe(
-      'Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests the sanctions lists and rebuilds their indexes, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror:init is logged; the schedule never loads golden copies.',
+      'Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests the sanctions lists and rebuilds their indexes, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror init is logged; the schedule never loads golden copies.',
     ),
   fuzzyMinScore: z.coerce
     .number()
     .min(0)
     .max(1)
     .default(0.85)
-    .describe('Default Jaro-Winkler similarity floor for fuzzy matches when min_score is omitted.'),
+    .describe('Default Jaro-Winkler similarity floor for fuzzy matches when minScore is omitted.'),
   ofacSdnUrl: z
     .string()
     .default(DEFAULT_SOURCE_URLS.ofacSdn)

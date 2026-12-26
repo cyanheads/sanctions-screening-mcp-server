@@ -20,7 +20,7 @@ import {
   isUsableName,
 } from '@/services/screening/ingest-validation.js';
 import type { SanctionsIngester } from '@/services/screening/sanctions-ingest.js';
-import { fetchSourceDownload } from '@/services/screening/source-fetch.js';
+import { fetchSourceDownload, SOURCE_USER_AGENT } from '@/services/screening/source-fetch.js';
 import {
   type DobRecord,
   type EntityType,
@@ -318,7 +318,7 @@ export function createCslPreparation() {
         signal,
         context: requestContextService.createRequestContext({ operation: 'harvest:csl' }),
         init: {
-          headers: { 'User-Agent': 'sanctions-screening-mcp-server', Accept: 'application/json' },
+          headers: { 'User-Agent': SOURCE_USER_AGENT, Accept: 'application/json' },
         },
       });
       if (!response.body) throw new Error('CSL returned an empty body.');

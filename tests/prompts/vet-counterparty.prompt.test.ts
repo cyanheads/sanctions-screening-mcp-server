@@ -82,19 +82,22 @@ describe('vetCounterpartyPrompt', () => {
     expect(text).toContain('US');
   });
 
-  it('drains segment pages before side-specific boundary recovery and preserves uncertainty', async () => {
+  it('reads every page of a trace, then traces each branch it left out, and keeps the uncertainty', async () => {
     const messages = await vetCounterpartyPrompt.generate({ name: 'Acme Corp' });
     const text = messages[0]!.content.type === 'text' ? messages[0]!.content.text : '';
-    expect(text).toContain('Drain nextCursor while hasMore is true');
-    expect(text).toContain('Then re-root every boundary');
-    expect(text).toContain('Deduplicate queued (lei, direction) roots and edge identities');
+    expect(text).toContain('While hasMore is true, call it again with nextCursor as cursor');
+    expect(text).toContain('Next, start a new trace from each entry in boundaries');
+    expect(text).toContain(
+      'skip a lei and direction already traced, and count a repeated edge once',
+    );
     expect(text).toContain('invalid_cursor or stale_cursor');
-    expect(text).toContain('not an immutable snapshot');
+    expect(text).toContain('can change between pages');
+    expect(text).toContain('never proves that you have the whole ownership picture');
     // sanctions_trace_ownership no longer returns this field.
     expect(text).not.toContain('byteTargetExceeded');
     expect(text).toContain('sanctionsScreen.hasMore');
-    expect(text).toContain('not necessarily omitted strict cross-reference hits');
-    expect(text).toContain('all eleven loaded sanctions and export-control lists');
+    expect(text).toContain('so a hit it adds was not necessarily cut off');
+    expect(text).toContain('across every loaded sanctions and export-control list');
     expect(text).toContain('official agency lists and Federal Register publications');
     expect(text).toContain('not proof of when the list last changed');
     expect(text).toContain('not endorsed or certified by the International Trade Administration');

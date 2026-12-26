@@ -145,7 +145,7 @@ export class ScheduledRefreshProcess {
         else {
           if (result?.needsInit?.length) {
             logger.warning(
-              'Scheduled GLEIF refresh requires mirror:init; no golden copy was loaded.',
+              'Scheduled GLEIF refresh requires mirror init; no golden copy was loaded.',
               context,
             );
           }

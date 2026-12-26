@@ -10,7 +10,7 @@
  * built, and the names it writes reach fuzzy blocking once the current service
  * opens the file again. The GLEIF mirror 0.3.0 wrote records no checkpoint and
  * no reporting exceptions: the current service must degrade on it — parent
- * status `unknown`, a refresh that asks for `mirror:init` — never break. A GLEIF
+ * status `unknown`, a refresh that asks for `mirror init` — never break. A GLEIF
  * mirror 0.3.0 or 0.4.0 wrote loses the status index no query reads on first
  * open, a fresh one never builds it, and the release that wrote it still opens it.
  * @module tests/integration/mirror-upgrade.test
@@ -1092,6 +1092,33 @@ describe('a 0.8.0 mirror opened by the current service', () => {
       expect(await markedHit()).toEqual(MARKED_HIT);
     });
 
+    it('adds a column an earlier release did not write while another process adds it too', async () => {
+      other.exec('PRAGMA busy_timeout = 0');
+      other.exec('ALTER TABLE source_harvest DROP COLUMN withheld_stamp');
+      const raw = await getScreeningService().designations.raw();
+      const transaction = raw.transaction.bind(raw);
+      vi.spyOn(raw, 'transaction').mockImplementationOnce((run, mode) =>
+        transaction(() => {
+          // The first read fixes what this transaction sees. Then the other process gets its turn.
+          raw.prepare('SELECT 1 FROM source_harvest').get();
+          try {
+            other.exec('ALTER TABLE source_harvest ADD COLUMN withheld_stamp TEXT');
+          } catch {
+            // It found the file locked, and in its own process would wait here.
+          }
+          return run();
+        }, mode),
+      );
+      expect(await markedHit()).toEqual(MARKED_HIT);
+      expect(
+        other
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('source_harvest') WHERE name = 'withheld_stamp'",
+          )
+          .all(),
+      ).toHaveLength(1);
+    });
+
     it('checks nothing again until another process commits', async () => {
       const service = getScreeningService();
       const look = () =>
@@ -1336,7 +1363,7 @@ describe('a 0.3.0 GLEIF mirror opened by the current service', () => {
     );
   });
 
-  it('refreshes nothing and asks for mirror:init, leaving leiAsOf where it was', async () => {
+  it('refreshes nothing and asks for mirror init, leaving leiAsOf where it was', async () => {
     const fetch = vi.fn(async () => new Response('unreachable', { status: 500 }));
     vi.stubGlobal('fetch', fetch);
 
@@ -1487,7 +1514,7 @@ describe('a 0.3.0 GLEIF mirror opened by the current service', () => {
     expect(sources.structuredContent).toMatchObject({ leiReady: true, entityStatusLoaded: false });
   });
 
-  describe('once mirror:init loads the golden copies', () => {
+  describe('once mirror init loads the golden copies', () => {
     let standIn: GleifStandIn;
     const golden = (contentDate: string) => ({
       lei2: {

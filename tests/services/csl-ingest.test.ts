@@ -267,15 +267,13 @@ describe('CSL preparation and normalization', () => {
         sanctionsReady: true,
         coverageNotice: expect.stringContaining('bis_el'),
       });
-      expect(JSON.stringify(sources.content)).toContain(
-        'SANCTIONS_REFRESH_SKIP_GLEIF=1 bun run mirror:refresh',
-      );
+      expect(JSON.stringify(sources.content)).toContain('mirror refresh');
       const uri = await sourcesResource.handler({}, createMockContext());
       expect(uri).toEqual(sources.structuredContent);
       const screen = await runToolContract(screenNameTool, { name: 'Existing Counterparty' });
       expect(screenNameTool.output.parse(screen.structuredContent).hits).toHaveLength(1);
       expect(screenNameTool.output.parse(screen.structuredContent).caveat).toContain(
-        'zero-record CSL lists',
+        'a list with no records is not loaded',
       );
     } finally {
       await state.cleanup();

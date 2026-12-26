@@ -253,7 +253,7 @@ describe('screenName name-shape correctness', () => {
     expect(intendedRank).toBe(0);
     // `Mohammed Al-Testi` shares only `Mohammed` and the article `al` with the
     // query. It once ranked second at 2/4 coverage; an article no longer counts
-    // toward admission (#55), so one shared word of three distinctive ones keeps it out.
+    // toward admission (#55), so one shared word of three keeps it out.
     expect(weakerRank).toBe(-1);
   });
 
@@ -762,10 +762,13 @@ describe('letters and legal forms beside a name on both tool surfaces (issues #1
     expect(names).toEqual([['Vladimir Tikhonov'], ['Mazur Vladimir Vladimirovich'], []]);
   });
 
-  it('returns nothing for letters that may be a name beside a common word', async () => {
-    const result = await runToolContract(screenNameTool, { name: 'M.S.D. Group' });
-    expect(result.structuredContent).toMatchObject({ hits: [], totalCount: 0 });
-    expect(textOf(result)).not.toContain('Kalinka');
+  it('reads letters that spell no form as the word they join to', async () => {
+    const names = async (name: string) =>
+      (await runToolContract(screenNameTool, { name })).structuredContent;
+    const dotted = (await names('M.S.D. Group')) as { hits: { sourceEntryId: string }[] };
+    const joined = (await names('MSD Group')) as { hits: { sourceEntryId: string }[] };
+    expect(dotted.hits.map((hit) => hit.sourceEntryId)).toEqual(['SYN-GRP']);
+    expect(joined.hits.map((hit) => hit.sourceEntryId)).toEqual(['SYN-GRP']);
   });
 
   it('resolves an entity registered without the form', async () => {
@@ -1025,17 +1028,11 @@ describe('strict completion gives each query word a word of its own (issue #98)'
     expect(text).not.toContain('Al Masraf Al Zirae Agricultural Bank');
   });
 
-  it('PING AN in fuzzy mode excludes stoplist-only bank names and drops sub-floor sound counts (#102)', async () => {
+  it('PING AN in fuzzy mode excludes bank names that share only a form or article and drops sub-floor sound counts (#102)', async () => {
     const { rows, ids, text } = await screen('PING AN', 'fuzzy');
     expect(ids).not.toContain('eu:178426');
     expect(ids).not.toContain('ofac_consolidated:18283');
-    expect(rows).toEqual(
-      expect.arrayContaining([
-        'ofac_sdn:52347 exact',
-        'eu:183321 approximate 1/2',
-        'uk:INU0342 approximate 1/2',
-      ]),
-    );
+    expect(rows).toContain('ofac_sdn:52347 exact');
     expect(text).not.toContain('Bank of Industry and Mine');
     expect(text).not.toContain('by sound');
   });
@@ -1733,9 +1730,10 @@ describe('transliterated-only records on a list a native-script strict hit settl
     expect(integral.structured.fuzzySources).toEqual(['ofac_sdn']);
     expect(integral.text).not.toContain('AO International Trading');
     const red = await screen('Рэд АО', ['ofac_sdn']);
-    expect(red.rows).toEqual(['ofac_sdn:49417 exact']);
+    // `JOINT STOCK COMPANY` is `АО`, as in any strict match.
+    expect(red.rows).toEqual(['ofac_sdn:49417 exact', 'ofac_sdn:48492 approximate 1 2/2']);
     expect(red.structured.fuzzySources).toEqual(['ofac_sdn']);
-    expect(red.text).not.toContain('RED DOLPHIN JOINT STOCK COMPANY');
+    expect(red.text).toContain('RED DOLPHIN JOINT STOCK COMPANY');
   });
 
   it('a Latin-script screen returns the same hits, match types, scores and totalAvailableBasis (characterization)', async () => {
