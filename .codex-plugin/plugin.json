@@ -1,7 +1,7 @@
 {
   "name": "sanctions-screening-mcp-server",
-  "version": "0.8.2",
-  "description": "Screen names against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and resolve legal entities against GLEIF, matched offline over a local SQLite + FTS5 mirror. A screening aid, not a compliance determination.",
+  "version": "0.9.0",
+  "description": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,6 +14,7 @@
     "sanctions",
     "sanctions-screening",
     "ofac",
+    "export-controls",
     "aml",
     "kyc",
     "compliance",
@@ -27,7 +28,7 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "sanctions-screening-mcp-server",
-    "shortDescription": "Screen names against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and resolve legal entities against GLEIF, matched offline over a local SQLite + FTS5 mirror. A screening aid, not a compliance determination.",
+    "shortDescription": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
     "longDescription": "Screen names and identifiers against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists from a keyless local mirror. Resolve legal entities through GLEIF and page through their accounting-consolidation parents and subsidiaries with optional screening. Approximate name matches carry raw Jaro-Winkler similarity, never a confidence percentage. Verify candidates against official agency lists and Federal Register publications; an empty result is not a clearance.",
     "developerName": "cyanheads",
     "category": "compliance",

@@ -1,9 +1,9 @@
 {
   "manifest_version": "0.3",
   "name": "sanctions-screening-mcp-server",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "license": "Apache-2.0",
-  "description": "Screen names against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and resolve legal entities against GLEIF, matched offline over a local SQLite + FTS5 mirror. A screening aid, not a compliance determination.",
+  "description": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
   "author": { "name": "cyanheads" },
   "server": {
     "type": "node",
@@ -15,6 +15,7 @@
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
         "NODE_ENV": "production",
+        "SANCTIONS_MIRROR_PATH": "${user_config.sanctions_mirror_path}",
         "SANCTIONS_NORMALIZE_INPUTS": "${user_config.sanctions_normalize_inputs}"
       }
     }
@@ -25,6 +26,13 @@
   "tools_generated": true,
   "prompts_generated": true,
   "user_config": {
+    "sanctions_mirror_path": {
+      "type": "string",
+      "title": "Mirror database path",
+      "description": "Path to the local sanctions.db. Leave blank to use the per-user default that sanctions-screening-mcp-server mirror init builds. No mirror is bundled: until one is loaded, every tool except sanctions_list_sources fails with mirror_not_ready.",
+      "required": false,
+      "default": ""
+    },
     "sanctions_normalize_inputs": {
       "type": "boolean",
       "title": "Normalize screening inputs",

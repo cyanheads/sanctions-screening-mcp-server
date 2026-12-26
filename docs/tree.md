@@ -1,6 +1,6 @@
 # sanctions-screening-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 23:19:13
+Generated on: 2026-12-26 00:37:58
 
 ```text
 sanctions-screening-mcp-server/
@@ -32,6 +32,7 @@ sanctions-screening-mcp-server/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
 │   ├── 0.8.x/
+│   ├── 0.9.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -127,7 +128,6 @@ sanctions-screening-mcp-server/
 │   │   └── SKILL.md
 │   └── README.md
 ├── scripts/
-│   ├── _mirror-context.ts
 │   ├── build-changelog.ts
 │   ├── build.ts
 │   ├── check-dependency-specifiers.ts
@@ -142,10 +142,6 @@ sanctions-screening-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── mirror-init.ts
-│   ├── mirror-refresh.ts
-│   ├── mirror-seed.ts
-│   ├── mirror-verify.ts
 │   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
@@ -153,6 +149,8 @@ sanctions-screening-mcp-server/
 │   └── sanctions-screening-guide/
 │       └── SKILL.md
 ├── src/
+│   ├── cli/
+│   │   └── mirror.ts
 │   ├── config/
 │   │   └── server-config.ts
 │   ├── mcp-server/
@@ -197,7 +195,10 @@ sanctions-screening-mcp-server/
 │   │       ├── index-build.ts
 │   │       ├── ingest-validation.ts
 │   │       ├── labelled-number.ts
+│   │       ├── legal-forms.ts
 │   │       ├── lei-checksum.ts
+│   │       ├── name-reading.ts
+│   │       ├── name-scoring.ts
 │   │       ├── program-values.ts
 │   │       ├── sanctions-ingest.ts
 │   │       ├── sanctions-refresh.ts
@@ -222,10 +223,12 @@ sanctions-screening-mcp-server/
 │   ├── integration/
 │   │   ├── fixtures/
 │   │   │   └── refresh-child.mjs
+│   │   ├── _mirror-command.ts
 │   │   ├── framework-adoption.test.ts
-│   │   ├── gleif-refresh-script.test.ts
 │   │   ├── input-normalization.test.ts
 │   │   ├── matching-correctness.test.ts
+│   │   ├── mirror-cli.test.ts
+│   │   ├── mirror-refresh.test.ts
 │   │   ├── mirror-upgrade.test.ts
 │   │   ├── ownership-correctness.test.ts
 │   │   ├── refresh-process.test.ts
@@ -259,6 +262,8 @@ sanctions-screening-mcp-server/
 │   │   ├── labelled-number.test.ts
 │   │   ├── lei-checksum.test.ts
 │   │   ├── lei-resolution.test.ts
+│   │   ├── name-reading.test.ts
+│   │   ├── name-scoring.test.ts
 │   │   ├── program-values.test.ts
 │   │   ├── sanctions-sync.test.ts
 │   │   ├── screening-service.test.ts

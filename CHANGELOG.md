@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-25 · ⚠️ Breaking
+
+Ships the compiled mirror CLI with a breaking XDG default path, tracks withheld list removals, and moves name matching to part-based reading and form-isolated scoring.
+
 ## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-12-25
 
 The fuzzy pass no longer drops a party over a common legal form or ship's prefix typed beside its name; identifier matches survive an older release opening the mirror; six tools accept common input names.

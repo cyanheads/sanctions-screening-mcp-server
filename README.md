@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/sanctions-screening-mcp-server</h1>
-  <p><b>Screen names against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and resolve legal entities against GLEIF, matched offline over a local SQLite + FTS5 mirror. A screening aid, not a compliance determination.</b>
-  <div>8 Tools • 4 Resources • 1 Prompt</div>
+  <p><b>Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.</b>
+  <div>8 Tools • 3 Resources • 1 Prompt</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.8.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.9.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/sanctions-screening-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/sanctions-screening-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/sanctions-screening-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Sanctions and export-control screening over eleven lists plus the GLEIF LEI registry, matched offline against a local mirror. Screen a name or identifier for potential watchlist hits, resolve a company to its LEI, and trace its accounting-consolidation relationships.
+Sanctions and export-control screening over eleven lists plus the GLEIF LEI registry, matched offline against a local mirror. Screen a name or identifier for potential watchlist hits, resolve a company to its Legal Entity Identifier (LEI), and trace its accounting-consolidation relationships. Ships the `sanctions-screening-guide` agent skill (`skill://sanctions-screening-guide/SKILL.md`), which covers confirming an identity, finishing an ownership trace, and reading an uncertain result.
 
 | Source codes | Lists |
 |:---|:---|
@@ -38,7 +38,7 @@ Sanctions and export-control screening over eleven lists plus the GLEIF LEI regi
 | `bis_el`, `bis_dpl`, `bis_uvl`, `bis_meu` | BIS Entity, Denied Persons, Unverified, Military End User |
 | `state_dtc`, `state_acn` | State ITAR Debarred, Nonproliferation Sanctions |
 
-The six BIS/State lists come from trade.gov's keyless Consolidated Screening List (CSL) bulk download. Treasury CSL copies are skipped; direct OFAC provenance and grouping remain unchanged.
+The six BIS and State lists come from trade.gov's keyless Consolidated Screening List (CSL) download. That file also repeats Treasury entries, which are skipped because the OFAC lists are loaded from OFAC.
 
 > [!IMPORTANT]
 > **A screening aid, not a compliance determination.** Every result is a potential match with source provenance (and a transparent score on approximate matches), never a verdict. A hit is a candidate to verify against the official source; an empty result is never a clearance. Sanctions compliance needs human review and a qualified determination. This server feeds that process and does not perform it.
@@ -63,9 +63,8 @@ The six BIS/State lists come from trade.gov's keyless Consolidated Screening Lis
 | `sanctions://designation/{source}/{entryId}` | One sanctions designation by source and entry ID, published reference number, or (UK and EU) UN reference number |
 | `sanctions://entity/{lei}` | One GLEIF Level 1 entity by LEI |
 | `sanctions://sources` | Loaded sources with counts, plus each mirror's readiness and as-of timestamp |
-| `skill://sanctions-screening-guide/SKILL.md` | Consumer guide for identity confirmation, ownership continuation, and screening uncertainty |
 
-The three `sanctions://` data resources are also reachable through the tools, for clients that don't surface resources. The guide is also published in the plugin, npm package, and bundle under `skills/sanctions-screening-guide/`.
+All three are also reachable through the tools, for clients that don't surface resources.
 
 ### Prompts
 
@@ -77,137 +76,92 @@ The three `sanctions://` data resources are also reachable through the tools, fo
 
 ### `sanctions_screen_name` <sub>tool</sub>
 
-- `name` in any script (at most 64 words and 1,024 characters) plus optional `sources`, `entityType`, and `minScore` filters; `matchMode` is `strict` (default) or `fuzzy`. Strict runs a fuzzy pass over each selected list it finds nothing on, or matches only by reading a legal form's letters as the form (`S.A.` as `SA`), and over the UK and UN lists either way for a name holding a letter outside the Latin script: a full pass when it matches no list in any other way, otherwise one that adds, after the strict hits, only candidates giving every word of the name other than common legal forms (`Ltd`, `LLC`), articles and other function words, and the jurisdiction codes `uk`, `usa`, `uae`, and `rf`, a word of their own, by spelling, by an initial (`V.` and `Vladimir`, on a person or a record of unknown type), or by a close sound (a common legal form in letters or words, such as `B.V.` or `Public Joint Stock Company`, may also go without when the name holds every other word exactly, and so, except in a person's name, may a ship's prefix such as `M/V` or a less common form such as `S.A.L.`, beside a single word only when the name has no other). For a name in the Russian alphabet, each other list strict matched also returns records holding every word of the name's romanization as a whole word, labeled `approximate`. `fuzzySources` names the lists a fuzzy pass or that read searched; up to 100 hits per page (`limit`, default 25) with `offset`
-- Limits above 100 clamp with a notice; `SANCTIONS_NORMALIZE_INPUTS=false` restores rejection above the maximum
-- Hits carry `source`, `sourceEntryId`, the list's published `referenceNumber` where it has one, `unReferenceNumber` on a UK or EU hit whose list publishes one, `matchedName` with its `matchedNameType`, and `matchType` (`exact` / `strong` / `approximate`); `strong` is every word of the name present, a legal form counting in any spelling of the same form (`Ltd` and `Limited`, `S.A.` and `SA`, `LLC` and `OOO`, `PLC` and `Public Company Limited`; never `LLC` and `Ltd`). Letters in a person's name are initials, never a legal form. The EU list notes a weak or former name in remarks, so an EU `aka` can be either
-- Approximate hits add the raw Jaro-Winkler `score` (0–1) and `queryTokenCoverage`: `covered` counts query words matched one-to-one by distinct candidate words (each candidate word covering at most one query word; a stoplisted candidate word covers a distinctive query word only when identical) by spelling at the applied score floor, as an initial (`V.` and `Vladimir`, on a person or a record of unknown type), or by sound, and `phonetic` (absent when zero) how many of those matched by sound alone, through an equal primary Double-Metaphone key of three or more characters at Jaro-Winkler 0.65 or more (`gaddafi` and `qadhafi`), neither word a common legal form, article or other function word, or jurisdiction code. An initial is a lone Latin, Cyrillic, or Greek letter beside a longer word of the name; initials alone admit no candidate by its words, unless they are all the words it has (`M.S.D.`). A sound match on its own never admits a candidate or raises a score (beside one, a matched initial can), and of two hits with equal score and coverage the one with fewer sound matches ranks first. When the query holds a separate letter or a legal-form word such as `public` or `cv`, hits tied on score rank first by how many of its other words they cover, so `M/V Vladimir Tikhonov` ranks the vessel of that name above a Vladimir whose other names start with M and V
-- A typed screen includes records whose source omitted the entity type; those hits remain `unknown`. Published birth dates (with `circa` where supplied), nationalities, and distinct address countries appear on each hit when available, preserving date precision and ranges for comparison before designation lookup
-- Approximate screening compares native forms and deterministic Russian-alphabet romanizations in both directions, always keeping the name and alias type exactly as published. Derived equality remains approximate; it is neither an official alias nor an identity determination. Native candidates take priority within each list's independent 2,000-name fuzzy pool; romanized forms and first-four-code-point deletion signatures supplement remaining capacity, so typo recall is bounded
-- `sources` names every selected list a hit's party is on. OFAC publishes a party on the SDN List and a non-SDN list under one entry ID in both of its files; with both OFAC lists selected that party is one hit, counted once, naming both even when the screen matched one record. Its other fields, the designation date included, come from the `source` record: `ofac_sdn`, unless the Consolidated record matched alone or better
-- `totalAvailable`, `hasMore`, and `nextOffset` page the rest, and paging reaches every match counted; `totalAvailableBasis` marks the count `exact` (no fuzzy pass ran; the romanized read keeps it exact) or a `lower_bound` (a fuzzy pass ran), and a `notice` asks for a more distinctive word when a list's fuzzy candidate pool reached its budget
-- `notice` also names each selected list whose latest refresh did not complete, that has no recorded harvest, or that has no stored entries, whether or not anything matched, and `uk` or `un` when the page holds a hit from it and an earlier version of this server harvested it without its name marks
+- One `name` in any script, up to 64 words and 1,024 characters. `sources` and `entityType` narrow the search; an entry whose list gives no type is always included. Up to 100 hits per page
+- `matchMode: "strict"` (the default) finds the exact name, then names holding every word, with spellings of one legal form treated as equal (`Ltd` and `Limited`). It also returns approximate matches from lists where it finds nothing. `"fuzzy"` looks for approximate matches on every list
+- Each hit names its list, program, designation date, the listed name that matched, and a `matchType` of `exact`, `strong`, or `approximate`. Approximate hits add the raw similarity `score` (0–1) and `queryTokenCoverage`, how many words of the query the match explains. `totalAvailableBasis: "lower_bound"` means more matches may exist
 
 ---
 
 ### `sanctions_screen_identifier` <sub>tool</sub>
 
-- `value` (an identifier as you hold it) plus optional `type` (`any` default, `imo`, `swift_bic`, `digital_currency_address`, `passport`, `national_id`) and `sources`
-- Exact match after normalization, never fuzzy and never scored: spacing, letter case, dashes, and `.` `/` `,` `:` `#` `(` `)` `+` are ignored; one label or remark beside a number is set aside whether you or the list wrote it (`INN: 7831000122`, `Passport No. 96/184442`, `7706061801 (INN)`), and a label naming IMO or SWIFT/BIC limits `type` `any` to that category for the number; an IMO number matches with or without its `IMO` prefix; a SWIFT/BIC compares on its first eight characters, so a branch BIC11 matches its institution's BIC8; a wallet address folds case only for hex (`0x…`), bech32 (`bc1…`, `ltc1…`, `bnb1…`), and cashaddr encodings, while base58 addresses compare exactly
-- `type` matches on each list's published label: `imo` includes OFAC `Vessel Registration Identification`, UK `IMO Number`, and EU `IMO (vessel identification)`; an otherwise unclassified label, including `IMO Company Number`, also qualifies when its normalized value is `IMO` followed by seven digits. Established passport, national-ID, SWIFT/BIC, and wallet labels retain their categories. `swift_bic` is `SWIFT/BIC` and `SWIFT BIC`; `digital_currency_address` is OFAC `Digital Currency Address - <code>`; `passport` covers the lists' passport labels; `national_id` covers personal identity numbers under their local names (`Cedula No.`, `C.U.R.P.`, `D.N.I.`, `SSN`). `any` also reaches every label with no category (MMSI, call signs, tail numbers, tax, electoral, residence, refugee, and registration numbers, email, websites)
-- One hit per designation, ordered by list then entry ID, each with the `matchedIdentifiers` that matched as published and its `sources`, an OFAC party on both OFAC lists being one hit naming both; not paged. An identifier a list prints only in free-text remarks, or bundled with other numbers in one field, does not match
-- A number its list marks fraudulent, expired, or revoked matches like any other; read `validity` on the matched identifier
-- `notice` names each selected list that is not current (as on `sanctions_screen_name`) and any whose entries an earlier version of this server harvested without identifier fields this one reads
+- One `value` as you hold it: an IMO number, SWIFT/BIC code, wallet address, passport, national ID, or any other number a list publishes. A label beside it is fine (`INN: 7831000122`). `type` limits the search to one category; leave it at `any` for tax and registration numbers, which have none
+- Matches are exact once spacing, case, and punctuation are set aside, and never approximate. A branch's SWIFT/BIC code finds its institution. A number a list prints only in its remarks is not found
+- Returns every matching designation, unpaged, with the identifiers that matched as the list publishes them, including any mark that a document is fraudulent, expired, or revoked (`validity`)
 
 ---
 
 ### `sanctions_get_designation` <sub>tool</sub>
 
-- `source` (one of the eleven codes above) and `entryId`: the `sourceEntryId` from a screening hit, or the reference number the list publishes (UN `QDe.004`, EU `EU.27.28`, UK OFSI Group ID `14196`) or, on `uk` and `eu`, the UN reference number the entry implements (`TAe.010`). Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (`LYi.28`, `LYi.028`), each only when the earlier ones match nothing. A reference number or UN reference number two designations share fails as `reference_ambiguous`, naming both. CSL records retain the provider's opaque `id`, which can change when the record is edited, so a miss on a CSL list is not a delisting; missing entity type remains `unknown`
-- Returns `referenceNumber` beside `sourceEntryId` where the list publishes one; OFAC publishes none, its entry ID being its published number
-- Returns `unReferenceNumber` for a UK or EU designation whose list publishes one, as published and never corrected: it can differ from the UN list's own in case or padding (a lookup ignores both), name no current UN listing, or be carried by two designations. It is a link to check against the `un` record, not proof of identity
-- The EU list publishes no primary name, so `primaryName` is its first Latin-script alias carrying a `function`; with none, when the first alias is in another script, the first Latin-script `EN` alias, then the first untagged Latin-script alias, then the first Latin-script alias. Every other published name follows as an alias in document order
-- All published aliases, including the UK list's non-Latin-script names (typed `aka`) and the UN list's original-script names (typed `primary`), identifiers, addresses, dates and places of birth, nationalities, descriptive features, program, legal basis, designation date, and remarks. Nothing is filled in; not every published field is read (document issue and expiry dates, for example), so a missing field does not show that the source omitted it
-- Identifiers cover identity documents plus the SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone and fax numbers, email addresses, and websites a list publishes, values verbatim and typed with the list's own label, except contact details, typed `Website`, `Email Address`, `Phone Number`, and `Fax Number` on every list that publishes them
-- `validity` is the mark OFAC or the EU puts on an identifier (`Fraudulent`; `knownExpired`, `knownFalse`, `reportedLost`, `revokedByIssuer`). Its absence does not show a document is genuine or current: expiry dates are not read, and no other list's marks are
-- `remarks` on `eu` holds the entity's remark and the notes on its names, which do not say which alias they describe; EU remarks on documents, addresses, birth details, and citizenships are not read
-- Dates of birth are ISO 8601 at the precision the source published (`1952-10-07`, `1946-08`, `1938`, or an interval such as `1955/1957`), with `circa: true` where the source marks one approximate; `designationDate` normalizes valid complete dates to `YYYY-MM-DD`, retaining unparseable published text. CSL uses its published `start_date`, without substituting dates from remarks
-- An OFAC party is dated from its entries on the lists its file publishes: the SDN List for `ofac_sdn`, the non-SDN lists for `ofac_consolidated`, earliest first. A party on both files can carry a different date on each
-- `legalBasis` is the instrument the list cites, verbatim: OFAC's legal-basis references (`Executive Order 14024 (Russia)`), the EU regulation title (`2024/1488 (OJ L27052024)`), or the UK regime's regulations (`The Russia (Sanctions) (EU Exit) Regulations 2019`), several joined with `; `. The UN list publishes none
-- `features` carries what a list publishes to describe the party rather than identify it, each typed with the list's own label, in published order: OFAC's vessel flag, type, owner, and tonnage, aircraft model, operator, and manufacture date, title, gender, and sanctions notes (`Secondary sanctions risk:` `See Section 11 of Executive Order 14024.`), and the UK list's designation source and measures imposed (`DesignationSource`, `SanctionsImposed`, one feature per `|`-separated part), then its ship details (`CurrentBelievedFlagOfShip`, `TypeOfShip`, `YearBuilt`, …). A date is ISO 8601 at published precision, with `circa: true` where OFAC marks it approximate. The EU list gives a party's `function` in each language it writes it, and the UN list its `DESIGNATION` (roles or offices). No screening tool matches a feature value. CSL features also retain published restrictions, order flags, end dates, country, notices, and provenance URLs without legal interpretation.
-- `lastUpdated` on `uk` and `un` is when the list last updated the record, `YYYY-MM-DD` when known to the day or the published text otherwise (the latest date where `un` prints several)
-- On `uk`, returns UK-published entity detail fields when present: `statementOfReasons` (official UK statement of reasons, distinct from `remarks`), `parentCompanies`, and `subsidiaries` (from `<EntityDetails><Entity>`, raw trimmed deduplicated strings in document order without `;` splitting). Omitted when absent or empty, and on non-UK lists
-- On `ofac_sdn` and `ofac_consolidated`, returns paged bidirectional OFAC `ProfileRelationship` links in `relationships` (`direction`: `from` or `to`, `type`, `entryId`, `name`, `former`; empty array when none; omitted on non-OFAC lists). `from` means this entry is the subject of `type` (this entry, `type`, linked entry), `to` that the linked entry is. Links are ordered deterministically by direction (`from` before `to`), `former` (`false` before `true`), type, entry ID, and relationship ID. Page with `relationshipsLimit` (default 50, max 100 — clamped with a notice under `SANCTIONS_NORMALIZE_INPUTS=true`; `false` restores rejection above 100) and `relationshipsOffset` (default 0); enrichment reports `relationshipsTotal`, `hasMore`, and `nextOffset`
-- `notice` says when `relationshipsLimit` was clamped or the offset is past the end, when the list is not current, and when an earlier version of this server harvested it, naming the fields its entries may be missing
+- `source` plus `entryId`, which takes the entry ID from a hit, the list's own reference number (UN `QDe.004`, EU `EU.27.28`, UK `14196`), or, on `uk` and `eu`, the UN reference number the entry implements. An unknown ID fails as `designation_not_found`, and a reference two entries share as `reference_ambiguous`
+- Returns aliases, identifiers, addresses, birth details, nationalities, program, legal basis, dates, remarks, and what only some lists publish, such as a vessel's flag or the UK statement of reasons. The server does not read every published field, so a missing one does not show the list left it out
+- OFAC entries add `relationships`, their links to other OFAC parties, up to 100 per page
 
 ---
 
 ### `sanctions_list_designations` <sub>tool</sub>
 
-- Browse loaded watchlists without needing a name or identifier value: optional `sources` (default all loaded lists), `program`, `identifierType`, `designatedFrom`, and `designatedTo`
-- `program` is one whole published program, never part of one (`, ` separates programs on OFAC, `; ` on CSL); case and accents are ignored, and any spacing or punctuation between words reads as one space. A program no stored entry has returns a `notice` naming the published ones. Five CSL lists (`bis_el`, `bis_dpl`, `bis_uvl`, `bis_meu`, `state_dtc`) publish none. `""` is no filter; whitespace alone fails as `program_not_searchable`
-- `identifierType` (`imo`, `swift_bic`, `digital_currency_address`, `passport`, `national_id`) requires at least one published identifier in that category and reports `matchingIdentifierCount` on the kept source record
-- `designatedFrom` / `designatedTo` (`YYYY-MM-DD`, inclusive, either alone) bound the designation date, not the day a list published the entry. The `notice` counts, per list, the entries left out for want of a calendar date
-- Up to 100 designations per page (`limit`, default 50) with `offset`; limits above 100 clamp with a notice (`SANCTIONS_NORMALIZE_INPUTS=false` restores rejection above the maximum). Ordered by source list then entry ID, or newest designation first (ties by list then entry ID) when a date bound is set; paged via `totalAvailable`, `hasMore`, and `nextOffset`
-- An OFAC party published on both OFAC lists under one entry ID collapses into one row (`source` is `ofac_sdn` unless only `ofac_consolidated` matched the active filters), with `sources` naming every selected list the party is on, counted once in `totalAvailable`
-- `notice` also names each selected list that is not current
-- Returns designation summaries (`source`, `sourceEntryId`, `sources`, `referenceNumber`, `unReferenceNumber`, `entityType`, `primaryName`, `program`, `designationDate`, optional `matchingIdentifierCount`) and `caveat`; pass `source` and `sourceEntryId` to `sanctions_get_designation` for full aliases, identifiers, and details
+- Optional filters: `sources`, `program`, `identifierType`, and `designatedFrom` / `designatedTo`. Up to 100 designations per page
+- `program` takes one whole published program, such as `RUSSIA-EO14024`. Part of a name matches nothing, but the `notice` then lists the programs that contain it. Five of the six BIS and State lists publish no program
+- The date filters use the designation date, which can be earlier than the day the list published the entry. Undated entries are left out and counted in the `notice`
 
 ---
 
 ### `sanctions_resolve_entity` <sub>tool</sub>
 
-- `name` in any script (same bound as `sanctions_screen_name`) plus optional `jurisdiction`, `status`, and `minScore`; `matchMode` is `strict` (default), which falls back to a fuzzy pass only when strict finds nothing, or `fuzzy`; up to 50 candidates per page (`limit`, default 10) with `offset`
-- Limits above 50 clamp with a notice; `SANCTIONS_NORMALIZE_INPUTS=false` restores rejection above the maximum
-- `jurisdiction` is a country code, which matches the country and every subdivision under it (`US` matches `US-DE` and `US-CA`), or an ISO 3166-2 subdivision code (`US-DE`), matched exactly; case-insensitive
-- `status`: `issued` (default) matches `ISSUED`, `lapsed` matches exactly `LAPSED`, and `any` applies no filter — the only way to reach `RETIRED`, `DUPLICATE`, `ANNULLED`, `PENDING_TRANSFER`, `PENDING_ARCHIVAL`, or `MERGED` records, each candidate's `status` naming its state
-- When a status filter excludes every strict match, a notice counts distinct excluded LEIs by registration status and points to `status: "any"`. It retains the jurisdiction filter, marks capped counts as lower bounds, and leaves fuzzy fallback and ranking unchanged
-- Searches every name GLEIF publishes: the legal name, previous legal names, trading names, alternative-language legal names, and ASCII transliterations of a legal name in another script
-- Candidates carry `lei`, `legalName`, the `matchedName` and its `matchedNameType` (`LEGAL_NAME`, `PREVIOUS_LEGAL_NAME`, `TRADING_OR_OPERATING_NAME`, …, or `UNKNOWN` for a name stored without a type), and `matchType`, with `score` and one-to-one `queryTokenCoverage` (each candidate word covering at most one query word; a stoplisted candidate word covers a distinctive query word only when identical; the letters of `S.A.` never stand for words they start) on approximate matches; one candidate per LEI, paged by the same `totalAvailable` / `totalAvailableBasis` / `hasMore` / `nextOffset` fields
+- A company `name` in any script, with an optional `jurisdiction`: `US` includes every state, `US-DE` only Delaware. Up to 50 candidates per page, one per LEI. `matchMode` works as in `sanctions_screen_name`
+- Searches legal, previous, trading, other-language, and transliterated names, and reports which one matched and its type
+- `status` defaults to `issued`, which leaves out lapsed, retired, and merged registrations; `any` includes them
 
 ---
 
 ### `sanctions_get_entity` <sub>tool</sub>
 
-- One 20-character `lei`; returns the legal name, `otherNames`, legal and headquarters addresses, `status`, `jurisdiction`, registration authority, and `lastUpdate`
-- `entityStatus` is GLEIF's `EntityStatus` as published (`ACTIVE`, `INACTIVE`, `NULL`), the legal entity's own state where `status` is the LEI's. `successors` lists every successor entity GLEIF names, each by `lei`, `name`, or both: a retired, merged, or duplicate LEI can name the entities that took it over. Successors are listed, never screened or followed; pass a successor's LEI to `sanctions_get_entity` or `sanctions_trace_ownership`. `entityStatusLoaded` is false for a record stored before status and successors were read, which says nothing about whether it has either; a GLEIF refresh that updates the record, or `mirror:init`, loads them
-- Mixed-case LEIs normalize to uppercase for this tool, ownership tracing, and the entity resource, including cursor binding. `SANCTIONS_NORMALIZE_INPUTS=false` restores uppercase-only validation. Check digits are checked after a lookup miss, so held records remain accessible
-- `alternateNames` lists every other and transliterated name with its GLEIF type; a name the mirror stored before types were kept reads as `UNKNOWN`
-- `sanctionsHits` cross-references the entity against every watchlist: the legal name and every `alternateNames` entry screened strict (exact, then all tokens present with a legal form matching any spelling of the same form, never fuzzy), and the LEI and `registrationAuthorityEntityId` looked up exactly as non-document identifiers (never passports, national IDs, IMO numbers, SWIFT/BIC codes, or wallets). The registration number matches only an identifier published for the country of the entity's `jurisdiction`, and is skipped when the entity publishes no jurisdiction or a not-available placeholder (`N/A`, `n.a.`) in place of a number
-- One hit per designation, an OFAC party on both OFAC lists being one hit whose `sources` names both, exact name and identifier matches first, then strong name matches, capped at 25 after the merge. `matchedOn` lists every input that produced a hit (`legal_name`, `other_name` with its GLEIF type, `lei`, `registration_number`); an identifier match adds `matchedIdentifiers` as the list publishes them, `validity` included, and a hit no name produced carries no `matchedName` or `matchType`. No hit carries a `score`: only an approximate (fuzzy) match has one, and every screen here is strict
-- `screeningStatus` (`screened` / `not_ready`) says whether the cross-reference ran; `sanctionsScreen` counts distinct designations across every input (`totalAvailable`), flags a capped list (`hasMore`), and lists in `screenedInputs` what was screened beyond the always-screened legal name and LEI
-- When the cross-reference ran, `notice` names each list that is not current and any whose entries an earlier version of this server harvested without identifier fields this one reads
+- One 20-character `lei`. Returns names, addresses, jurisdiction, registration number, the status of both the LEI and the company, and the `successors` that took over a retired or merged one. A mistyped LEI fails as `invalid_lei_checksum`, an unknown one as `lei_not_found`
+- `sanctionsHits` checks the company's names (strict matching only), LEI, and registration number against every list, up to 25 hits, and `matchedOn` says which of them produced each hit
+- `screeningStatus: "not_ready"` means the sanctions lists are not loaded, so nothing was checked
 
 ---
 
 ### `sanctions_trace_ownership` <sub>tool</sub>
 
-- Root `lei`, `direction` (`parents` / `children` / `both`, default `both`), and `depth` 1–5 (default 3); `screenNodes: true` cross-references every node as `sanctions_get_entity` does (its names strict, its LEI and country-matched registration number as identifiers), up to 10 merged hits per node; a node with no Level 1 record has no name to screen and is looked up by its LEI alone. `both` is a parents walk plus a children walk from the root, each to `depth`; it never reaches siblings or co-parents
-- `limit` defaults to 50 and clamps above 100 records across `nodes`, then `edges`, then `boundaries`; every page but the last holds exactly `limit` records. Drain `nextCursor` while `hasMore` is true; `totalAvailable` counts those segment records exactly. Edges reference nodes in the assembled segment across pages. Only returned nodes are hydrated and screened. Page size follows the record count alone, so lower `limit` for smaller pages: a screened node at its ten-hit cap is the largest record
-- Cursors bind the effective query and topology fingerprint; invalid or stale cursors, and a cursor carrying a key the server did not write, require restarting the segment. Entity and screening values remain current between pages, without an immutable snapshot
-- `role` and `depth` retain segment placement; ultimate-parent shortcuts are unwalked leaves flagged `reachedVia: "ultimate"`. After draining a segment, re-root each boundary with its supplied direction and depth; deduplicate queued `(lei, direction)` roots and edge identities because segments overlap. Depth restarts per segment; a missing Level 1 root is accepted only if Level 2 references it
-- `truncationReasons` distinguishes remaining pages, depth limits, and ultimate leaves. `complete` requires no remaining page or omitted branch and no missing Level 1 record anywhere in the segment (`missingEntityCount`); `missingEntityLeis` is page-local. This covers loaded accounting-consolidation relationships only, never beneficial ownership
-- Each node whose parents the walk read carries `parentStatus.direct` / `.ultimate`: `relationship`, `exception` (a GLEIF reporting exception, with every reason, such as `NATURAL_PERSONS`), `none`, or `unknown`. `unknown` means exception data is not loaded, which `reportingExceptionsLoaded: false` states.
-- `screeningStatus` (`screened` / `not_requested` / `not_ready`), `screenedNodeCount`, and `flaggedNodeCount`; each screened node carries its own `sanctionsScreen` (`hasMore`, `screenedInputs`) and hits with `matchedOn` and `matchedIdentifiers`, in the `sanctions_get_entity` shape. A page that screened a node carries the same list `notice` as `sanctions_get_entity`
+- An `lei`, a `direction` (`parents`, `children`, or the default `both`), and a `depth` of 1–5 (default 3). `screenNodes: true` checks each company as `sanctions_get_entity` does, up to 10 hits each
+- Up to 100 records per page, continued with `nextCursor`. `boundaries` lists the branches the trace stopped at, each with the inputs for a new trace that picks it up
+- GLEIF records which company consolidates another's accounts. It does not name beneficial owners. When a company reports no parent, `parentStatus` gives its stated reason, such as `NATURAL_PERSONS`
 
 ---
 
 ### `sanctions_list_sources` <sub>tool</sub>
 
-- No input; one row per sanctions list plus `gleif`, each with `recordCount`, `url` (the configured source URL), and `license`; the `gleif` row's `recordCount` is Level 1 entities and its `relationshipCount` Level 2 ownership relationships
-- `sanctionsReady` / `sanctionsAsOf` and `leiReady` / `leiAsOf` report whether each mirror has synced and when; `sanctionsAsOf` is the last successful local sync in which every sanctions list refreshed, never upstream publication freshness. Not gated on readiness, so it reports an empty mirror instead of failing
-- Each sanctions row carries `lastHarvestedAt`, when this server last harvested the list successfully, and `publishedAt`, the date the publisher put on that document at the precision and offset published (OFAC `DateOfIssue`, EU `generationDate`, UK `DateGenerated`, UN `dateGenerated`, each CSL list's `source_last_updated`). `publishedAt` dates the document, not the last change to the list: the UN file is regenerated daily. Both are absent until this server records a harvest of the list, which means unknown, not stale; `publishedAt` is also absent when the document carried no date this server reads. GLEIF rows carry neither
-- `lastRefresh` appears only while a sanctions refresh is running (`in_progress`, which a killed refresh also reads as) or after one failed (`error`, with `failedSources` naming the lists that failed: empty when none failed and the run stopped for another reason, absent when which failed is unknown). A list that failed keeps its earlier `lastHarvestedAt` and `publishedAt`
-- `reportingExceptionsLoaded`, and on the `gleif` row a `reportingExceptionCount` once the reporting exceptions are loaded
-- `alternateNamesIndexed`: whether GLEIF's trading, previous, alternative-language, and transliterated names are indexed; until `mirror:init` builds the index, `sanctions_resolve_entity` searches legal names only
-- `entityStatusLoaded`: whether a completed `mirror:init` golden-copy load has written entity status and successors for every entity in that copy; a `sanctions_get_entity` record's own `entityStatusLoaded` is the per-record answer
+- No input. Returns each list's record count, source URL, license, `lastHarvestedAt` (when this server last loaded it), and `publishedAt` (the publisher's date on the file, which can move when nothing in the list changed)
+- Works before any data is loaded: `sanctionsReady` and `leiReady` say what can be searched, and `lastRefresh` appears while a refresh is running or after one failed
 
 ---
 
 ### `sanctions://designation/{source}/{entryId}` <sub>resource</sub>
 
-- `source` is one of the eleven list codes, `entryId` the list's own ID, its published reference number, or (UK and EU) the UN reference number the designation implements, resolved as `sanctions_get_designation` resolves it and decoded once when percent-encoded; returns the `sanctions_get_designation` payload as `application/json`, including `lastUpdated` (on `uk` and `un`), `statementOfReasons`, `parentCompanies`, and `subsidiaries` (on `uk`), full unpaged `relationships` (on `ofac_sdn` and `ofac_consolidated`, omitted on non-OFAC lists), and the same list `notice`
-- Cached for an hour, scoped `private`
+- The `sanctions_get_designation` record as `application/json`, with every OFAC relationship on one page. `entryId` takes the same three forms
+- Clients may cache it for an hour
 
 ---
 
 ### `sanctions://entity/{lei}` <sub>resource</sub>
 
-- The `sanctions_get_entity` Level 1 payload for one `lei`, without the sanctions cross-reference, which is tool-only
-- Cached for an hour, scoped `private`
+- The GLEIF record from `sanctions_get_entity`, without the sanctions check
+- Clients may cache it for an hour
 
 ---
 
 ### `sanctions://sources` <sub>resource</sub>
 
 - The `sanctions_list_sources` payload, unchanged
-- `ttlMs: 0`: never cached, because readiness and the as-of timestamps are the payload
+- Never cached, because freshness is what it reports
 
 ---
 
 ### `sanctions_vet_counterparty` <sub>prompt</sub>
 
-- Arguments: `name` required; `jurisdiction` optional (a country code, which includes its subdivisions, or an ISO 3166-2 subdivision code)
-- Returns one user message that screens the name (and any identifier the caller holds, with `sanctions_screen_identifier`), resolves it to an LEI (treating a retired, merged, or duplicate LEI's successor as the entity to vet), traces ownership with `screenNodes: true`, pulls each hit's designation record, and asks for a summary that treats every match as a candidate to verify and says, from `matchedOn`, which of the entity's names or identifiers produced it. It names GLEIF parents as accounting-consolidation parents, not beneficial owners, and reports a reporting exception's reasons rather than reading it as "no parent"
+- Arguments: `name` required; `jurisdiction` optional, as in `sanctions_resolve_entity`
+- Returns one user message that walks through the whole check: screen the name, find and confirm the LEI, trace and screen its parents and subsidiaries, open each candidate's record, and write a summary that reports every match as something to verify
 
 ## Features
 
@@ -215,118 +169,47 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Sanctions-screening-specific:
 
-- One screen covers the eleven sanctions and export-control lists above; the matching list shows up as per-hit provenance
-- Offline and keyless, with no per-request upstream rate limit: all lists are normalized into local SQLite + FTS5 mirrors via the framework `MirrorService`
-- Per-alias name index, so a query matches any of an entity's names in one FTS scan, and a per-identifier index for exact lookup by IMO number, SWIFT/BIC, wallet address, or document number
-- Strict-then-fuzzy matching: exact-normalized, then all tokens present (FTS5, a legal form matching any spelling of the same form), then Jaro-Winkler + Double-Metaphone over a 2,000-candidate pool per list, so adding a list never pushes another list's candidates out, with every admitted candidate reachable by paging
-- GLEIF Level 1 (who is who) and Level 2 (who owns whom) for entity resolution and ownership tracing
+- No API keys, and no request leaves the machine to answer a tool call: the lists and GLEIF sit in local SQLite databases with full-text search
+- Every published alias is searchable, including the original-script names on the UK and UN lists. Names in the Russian alphabet are also compared with their Latin spellings
+- An OFAC party on both the SDN and Consolidated lists is one hit, with both named in `sources`
+- When one list fails to download, the others still update and the failed list keeps its earlier data
 
 Agent-friendly output:
 
-- Real signal with provenance: approximate hits carry the raw Jaro-Winkler `score` and a literal `queryTokenCoverage` count, never a blended confidence; every hit names its list, program, designation date, and the name that matched, typed `primary` / `aka` / `fka` / `low-quality-aka`
-- Decision-support `caveat` in the output of `sanctions_screen_name`, `sanctions_screen_identifier`, `sanctions_list_designations`, `sanctions_get_designation`, `sanctions_get_entity`, and `sanctions_trace_ownership`
-- Disclosed gaps: a `notice` on results over the lists says which lists are not current; `totalAvailableBasis`, `screeningStatus`, `complete` / `truncated` / `missingEntityLeis`, and each node's `parentStatus` say what a response did not cover
-- Typed errors: every data tool and `sanctions://` resource except the sources listing fails as `mirror_not_ready` (retryable) until its mirror is loaded; unknown IDs fail as `designation_not_found` or `lei_not_found`, an LEI the mirror lacks whose ISO 17442 check digits fail as `invalid_lei_checksum` (a mistyped character), and a reference number or UN reference number two designations share as `reference_ambiguous`; a name with no letter or digit fails as `name_not_searchable`, one past the length bound as `name_too_long`, an identifier with nothing left once spacing and separators are removed as `identifier_not_searchable`, a whitespace-only `program` filter as `program_not_searchable`, a date bound that is not a `YYYY-MM-DD` calendar date or a `designatedFrom` after `designatedTo` as `invalid_date_filter`, and an invalid or topology-changed ownership cursor as `invalid_cursor` or `stale_cursor`
+- Measured signal only: a raw similarity score and a word count on approximate matches, never a confidence percentage
+- A `caveat` in every screening result, stating that a hit is not a finding and an empty result is not a clearance
+- Disclosed gaps: `notice` names each list that is behind or was never loaded, and `totalAvailableBasis`, `screeningStatus`, `complete`, and `parentStatus` say what a response did not cover
+- Typed errors: a search before the data is loaded fails as `mirror_not_ready` rather than returning an empty result
 
 ## Getting started
 
-### Public Hosted Instance
+The hosted instance has all the data loaded and needs no install:
 
-A public instance is available at `https://sanctions-screening.caseyjhand.com/mcp` — no installation required. Point any MCP client at it via Streamable HTTP:
-
-```json
-{
-  "mcpServers": {
-    "sanctions-screening-mcp-server": {
-      "type": "streamable-http",
-      "url": "https://sanctions-screening.caseyjhand.com/mcp"
-    }
-  }
-}
+```sh
+claude mcp add --transport http sanctions-screening-mcp-server https://sanctions-screening.caseyjhand.com/mcp
 ```
 
-### Self-Hosted / Local
+A local install starts empty. Load the lists once, then add the server:
 
-Add the following to your MCP client configuration file. The mirror is not bundled, and the npm package cannot build it: run `bun run mirror:init` from a clone ([Installation](#installation)) or inside the [Docker](#docker) image, then point `SANCTIONS_MIRROR_PATH` at the result (see [Mirror lifecycle](#mirror-lifecycle)).
-
-```json
-{
-  "mcpServers": {
-    "sanctions-screening-mcp-server": {
-      "type": "stdio",
-      "command": "bunx",
-      "args": ["@cyanheads/sanctions-screening-mcp-server@latest"],
-      "env": {
-        "MCP_TRANSPORT_TYPE": "stdio",
-        "MCP_LOG_LEVEL": "info"
-      }
-    }
-  }
-}
+```sh
+SANCTIONS_INIT_SKIP_GLEIF=1 npx -y @cyanheads/sanctions-screening-mcp-server mirror init
+claude mcp add sanctions-screening-mcp-server -- npx -y @cyanheads/sanctions-screening-mcp-server
 ```
 
-Or with npx (no Bun required):
+For other clients, add this to the MCP config file:
 
 ```json
 {
   "mcpServers": {
     "sanctions-screening-mcp-server": {
-      "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@cyanheads/sanctions-screening-mcp-server@latest"],
-      "env": {
-        "MCP_TRANSPORT_TYPE": "stdio",
-        "MCP_LOG_LEVEL": "info"
-      }
+      "args": ["-y", "@cyanheads/sanctions-screening-mcp-server"]
     }
   }
 }
 ```
 
-For Streamable HTTP, set the transport and start the server:
-
-```sh
-MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
-# Server listens at http://localhost:3010/mcp
-```
-
-### Prerequisites
-
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
-- Disk for the local mirror; GLEIF Level 1 takes most of it. No source needs an API key.
-
-### Installation
-
-1. **Clone the repository:**
-
-```sh
-git clone https://github.com/cyanheads/sanctions-screening-mcp-server.git
-```
-
-2. **Navigate into the directory:**
-
-```sh
-cd sanctions-screening-mcp-server
-```
-
-3. **Install dependencies:**
-
-```sh
-bun install
-```
-
-4. **Configure environment:**
-
-```sh
-cp .env.example .env
-# edit .env if you need to override defaults (all optional)
-```
-
-5. **Populate the mirror:**
-
-```sh
-bun run mirror:init
-```
+`SANCTIONS_INIT_SKIP_GLEIF=1` loads the eleven lists alone, which is enough to screen names and identifiers. The three company tools (`sanctions_resolve_entity`, `sanctions_get_entity`, `sanctions_trace_ownership`) also need GLEIF: run `mirror init` without the variable, and expect hours and several gigabytes of disk. For updates, Docker, or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
@@ -334,27 +217,25 @@ Every source is keyless, so nothing here is required.
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `SANCTIONS_MIRROR_PATH` | Filesystem path for the SQLite mirror; use a persistent volume when hosted. | `./data/sanctions.db` |
-| `SANCTIONS_REFRESH_CRON` | Cron for the scheduled refresh (HTTP transport only). A supervised child refreshes the sanctions lists and their indexes, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs `mirror:init` is logged; the schedule never loads golden copies. | `0 4 * * *` |
-| `SANCTIONS_REFRESH_SKIP_GLEIF` | Set to `1` to skip the GLEIF leg of the scheduled refresh and of `mirror:refresh`. | unset |
-| `SANCTIONS_FUZZY_MIN_SCORE` | Jaro-Winkler floor for fuzzy matches when `minScore` is omitted. | `0.85` |
-| `SANCTIONS_NORMALIZE_INPUTS` | Uppercase mixed-case LEIs and clamp oversized page limits (`sanctions_screen_name.limit`, `sanctions_list_designations.limit`, and `sanctions_get_designation.relationshipsLimit` to 100; `sanctions_resolve_entity.limit` to 50), with logs and counters for each operation. Set to `false` to restore uppercase-only schemas and rejection above the limit maxima. Read at startup, including from `.env`. | `true` |
-| `OFAC_SDN_URL` | OFAC SDN advanced-XML URL. | official OFAC URL |
-| `OFAC_CONSOLIDATED_URL` | OFAC Consolidated advanced-XML URL. | official OFAC URL |
-| `EU_FSF_URL` | EU consolidated XML URL. Its `token` query value is a static public path component, not a credential. | official EU URL |
-| `UK_SANCTIONS_URL` | UK Sanctions List (UKSL) XML URL. | official FCDO URL |
-| `UN_SC_URL` | UN Security Council consolidated XML URL. | official UN URL |
-| `CSL_URL` | Mirror-download override for the shared BIS/State CSL bulk JSON; no search API key. | `https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated.json` |
-| `GLEIF_GOLDEN_COPY_BASE_URL` | GLEIF golden-copy and delta download API. | `https://goldencopy.gleif.org` |
+| `SANCTIONS_MIRROR_PATH` | Path of the sanctions database. GLEIF goes beside it, as `sanctions.gleif.db`. | `$XDG_DATA_HOME/sanctions-screening-mcp-server/sanctions.db`, or under `~/.local/share` when `XDG_DATA_HOME` is unset |
+| `SANCTIONS_INIT_SKIP_GLEIF` | Set to `1` to have `mirror init` load the eleven lists without GLEIF. | unset |
+| `SANCTIONS_REFRESH_SKIP_GLEIF` | Set to `1` to have `mirror refresh` and the scheduled refresh update the lists without GLEIF. | unset |
+| `SANCTIONS_REFRESH_CRON` | Schedule for the automatic refresh, on the HTTP transport only. | `0 4 * * *` |
+| `SANCTIONS_FUZZY_MIN_SCORE` | Lowest similarity score an approximate match may have when the call sets no `minScore`. | `0.85` |
+| `SANCTIONS_NORMALIZE_INPUTS` | Accept lowercase LEIs and reduce oversized page limits to the maximum. `false` rejects both, though `sanctions_trace_ownership` always reduces its `limit`. | `true` |
+| `OFAC_SDN_URL`, `OFAC_CONSOLIDATED_URL`, `EU_FSF_URL`, `UK_SANCTIONS_URL`, `UN_SC_URL` | Download URL of one list's XML file. | the publisher's URL |
+| `CSL_URL` | Download URL of the trade.gov file that holds all six BIS and State lists. | the publisher's URL |
+| `GLEIF_GOLDEN_COPY_BASE_URL` | Base URL of the GLEIF download API. | `https://goldencopy.gleif.org` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
-| `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. `createApp()` declares `stateless`; setting the variable overrides it. | `stateless` |
+| `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. | `stateless` |
+| `MCP_AUTH_MODE` | Authentication: `none`, `jwt`, or `oauth`. | `none` |
 | `MCP_LOG_LEVEL` | Log level (`debug`, `info`, `warning`, `error`, etc.). | `info` |
-| `LOG_TOOL_FAILURE_PAYLOADS` | Log each failed tool call's arguments and result, redacted by key name and capped at `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES` (default `16384`). A secret inside a free-form value is not redacted. | `false` |
-| `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry) (spans, metrics, completion logs). | `false` |
+| `LOG_TOOL_FAILURE_PAYLOADS` | Log the arguments and result of each failed tool call. Redaction goes by key name, so a secret inside a free-form value is kept. | `false` |
+| `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
-See [`.env.example`](./.env.example) for the full list of optional overrides.
+See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
 
 ### Usage reports
 
@@ -364,69 +245,95 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ## Running the server
 
+### Loading and updating the data
+
+`sanctions-screening-mcp-server mirror <command>` manages the local copy of the lists and GLEIF:
+
+| Command | Purpose |
+|:---|:---|
+| `mirror init` | Download and index the eleven lists, then GLEIF. An interrupted run starts over |
+| `mirror refresh` | Reload the lists, then apply GLEIF's changes since the last load |
+| `mirror verify` | Report what is loaded, how many records, and how current each list is |
+| `mirror seed` | Load a few invented records for a smoke test. Refuses a database that holds real data |
+
+| Install | How to run one |
+|:---|:---|
+| npm, on Node or Bun | `npx -y @cyanheads/sanctions-screening-mcp-server mirror refresh` |
+| Docker | `docker exec <container> bun run mirror:refresh` |
+| Clone | `bun run rebuild` once, then `bun run mirror:refresh` |
+
+The commands and the server read the same `SANCTIONS_MIRROR_PATH`, so they find the same files from any directory. An HTTP server refreshes itself on `SANCTIONS_REFRESH_CRON`. A stdio server does not, so schedule `mirror refresh` yourself, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you never loaded GLEIF.
+
+If a list fails to download, the rest still load and the command exits 1. After a first load, nothing can be screened until every list has loaded: run `mirror refresh`, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF.
+
+After upgrading the server, run `mirror refresh` once so the stored records gain any fields the new version reads. [docs/mirror.md](./docs/mirror.md) covers older versions, failed sources, rollbacks, and disk use.
+
 ### Local development
 
-- **Build and run:**
+Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+
+- **Clone and install**:
+
+  ```sh
+  git clone https://github.com/cyanheads/sanctions-screening-mcp-server.git
+  cd sanctions-screening-mcp-server && bun install
+  cp .env.example .env   # every setting is optional
+  ```
+
+- **Build and run the production version**:
 
   ```sh
   # One-time build
   bun run rebuild
 
   # Run the built server
-  bun run start:stdio
-  # or
   bun run start:http
+  # or
+  bun run start:stdio
   ```
 
-- **Run checks and tests:**
+- **Run checks and tests**:
 
   ```sh
-  bun run devcheck   # Lint, format, typecheck, security, changelog sync
-  bun run test       # Vitest test suite
-  bun run lint:mcp   # Validate MCP definitions against spec
+  bun run devcheck  # Lints, formats, type-checks, and more
+  bun run test      # Runs the test suite
   ```
-
-### Mirror lifecycle
-
-Upgrading from 0.5.1 or earlier: run `bun run mirror:refresh` to load the six BIS/State CSL lists; optionally set `SANCTIONS_REFRESH_SKIP_GLEIF=1`. Existing readiness does not prove those lists are populated. `sanctions_list_sources` reports configured lists and stored counts, with refresh guidance for zero-row CSL sources.
-
-The mirror loads out-of-band, never on the request path: `bun run mirror:init` does the full load once, `bun run mirror:refresh` keeps it current (HTTP deployments also refresh on `SANCTIONS_REFRESH_CRON`), and `bun run mirror:verify` reports readiness and counts. Run `SANCTIONS_REFRESH_SKIP_GLEIF=1 bun run mirror:refresh` to repopulate `sanctions.db` (including OFAC `ProfileRelationship` links and UK entity detail fields) without touching `sanctions.gleif.db`. When upgrading from an earlier release, run `mirror:refresh` once (from 0.3.0 or earlier, `mirror:init`). Failure handling, upgrade and rollback behavior, and disk sizing are in [docs/mirror.md](./docs/mirror.md).
 
 ### Docker
 
 ```sh
-docker build -t sanctions-screening-mcp-server .
-docker run --rm -p 3010:3010 -v sanctions-data:/usr/src/app/data sanctions-screening-mcp-server
+docker run -d --name sanctions-screening -p 3010:3010 -v sanctions-data:/usr/src/app/data ghcr.io/cyanheads/sanctions-screening-mcp-server:latest
+docker exec sanctions-screening bun run mirror:init
 ```
 
-The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `/var/log/sanctions-screening-mcp-server`. Mount a volume at `/usr/src/app/data` so the mirror survives restarts, and populate it with `bun run mirror:init` via `docker exec`. OpenTelemetry peer dependencies are installed by default — build with `--build-arg OTEL_ENABLED=false` to omit them.
+The server listens at `http://localhost:3010/mcp`, and the volume keeps the data when the container is replaced. To load the lists without GLEIF, use `docker exec -e SANCTIONS_INIT_SKIP_GLEIF=1`. The image defaults to HTTP transport, stateless session mode, and logs to `/var/log/sanctions-screening-mcp-server`. To build locally, `docker build -t sanctions-screening-mcp-server .`; OpenTelemetry peer dependencies are installed by default — build with `--build-arg OTEL_ENABLED=false` to omit them.
 
 ## Project structure
 
 | Directory | Purpose |
 |:---|:---|
-| `src/index.ts` | `createApp()` entry point: registers the surface, inits the screening service, schedules the HTTP refresh. |
+| `src/index.ts` | Entry point. Starts the server, or runs a `mirror` command. |
+| `src/cli/mirror.ts` | The `mirror` commands. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and the shared screening caveat. |
 | `src/mcp-server/resources` | Resource definitions (`*.resource.ts`). |
 | `src/mcp-server/prompts` | Prompt definitions (`*.prompt.ts`). |
-| `src/services/screening` | Screening service: mirrors, normalized schema, OFAC/EU/UK/UN/CSL/GLEIF ingesters, matching engine. |
-| `skills/sanctions-screening-guide/` | Consumer workflow guide, published through MCP, plugins, npm, and the bundle. |
-| `scripts/mirror-*.ts` | Mirror lifecycle CLI: init, refresh, verify, seed. |
-| `tests/` | Tool, resource, prompt, service, integration, fuzz, and smoke tests. |
+| `src/services/screening` | Downloads and parses the lists and GLEIF, stores them, and does the matching. |
+| `tests/` | Unit, integration, fuzz, and smoke tests. |
+| `skills/` | The published `sanctions-screening-guide` agent skill, served over MCP and shipped in the package, the `.mcpb` bundle, and the Docker image. |
 
 ## Development guide
 
-See [`CLAUDE.md`/`AGENTS.md`](./CLAUDE.md) for development guidelines and architectural rules. The short version:
+See [`CLAUDE.md`](./CLAUDE.md) for development guidelines and architectural rules. The short version:
 
 - Handlers throw, framework catches — no `try/catch` in tool logic
-- Use `ctx.log` for request-scoped logging; the mirror is reached through `getScreeningService()`, not `ctx.state`
-- Register new tools and resources via the barrels in `src/mcp-server/*/definitions/index.ts`
-- Wrap external sources: validate raw → normalize to the common schema → return the output schema; never fabricate fields a source omits, and never synthesize a confidence score
+- Use `ctx.log` for logging, and reach the data through `getScreeningService()`, not `ctx.state`
+- Register new tools and resources in `src/mcp-server/*/definitions/index.ts`
+- Store what a list publishes and nothing more: never fill in a missing field or compute a confidence score
 
 ## Attribution
 
-This server redistributes open data from these sources, cited per their terms:
+The server redistributes open data from these sources:
 
 | Source | Publisher | License |
 |:---|:---|:---|
@@ -437,11 +344,9 @@ This server redistributes open data from these sources, cited per their terms:
 | UN Security Council Consolidated List | United Nations Security Council | Freely redistributable |
 | GLEIF LEI data (Level 1 + Level 2) | Global Legal Entity Identifier Foundation | [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) |
 
-UKSL has been the single authoritative UK source since the OFSI Consolidated List closed on 28 January 2026.
+The UK Sanctions List replaced the OFSI Consolidated List, which closed on 28 January 2026.
 
-This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.
-
-Verify CSL candidates and their published restrictions against the official agency lists and Federal Register publications. A published end date or order flag is retained as source data, never interpreted as clearance or a legal-status determination. Mirror timestamps report successful local synchronization. A list's `publishedAt` is the publisher's date on the document harvested, not proof of when the list's content last changed.
+This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration. Verify BIS and State candidates against the agencies' own lists and Federal Register publications.
 
 ## Contributing
 
@@ -454,4 +359,4 @@ bun run test
 
 ## License
 
-Apache-2.0 — see [LICENSE](./LICENSE) for details.
+This project is licensed under the Apache 2.0 License. See the [LICENSE](./LICENSE) file for details.

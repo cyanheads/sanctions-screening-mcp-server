@@ -1,8 +1,10 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: sanctions-screening-mcp-server
-abstract: "Screen names against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists and resolve legal entities against GLEIF, matched offline over a local SQLite + FTS5 mirror. A screening aid, not a compliance determination."
+abstract: "Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination."
 type: software
+version: "0.9.0"
+date-released: "2026-12-25"
 authors:
   - family-names: Hand
     given-names: Casey
@@ -14,5 +16,6 @@ keywords:
   - model-context-protocol
   - sanctions-screening
   - ofac
+  - export-controls
   - aml
   - compliance

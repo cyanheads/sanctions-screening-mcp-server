@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/sanctions-screening-mcp-server",
-  "description": "Screen eleven sanctions/export-control lists; resolve GLEIF entities offline. Screening aid.",
+  "description": "Screen names and IDs against OFAC, EU, UK, UN, BIS, and State sanctions lists. A screening aid.",
   "repository": {
     "url": "https://github.com/cyanheads/sanctions-screening-mcp-server",
     "source": "github"
   },
-  "version": "0.8.2",
+  "version": "0.9.0",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/sanctions-screening-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.8.2",
+      "version": "0.9.0",
       "environmentVariables": [
         {
           "name": "MCP_LOG_LEVEL",
@@ -30,10 +30,9 @@
         },
         {
           "name": "SANCTIONS_MIRROR_PATH",
-          "description": "Filesystem path for the local SQLite mirror. All sources are keyless; no API key is required. Populate the mirror out-of-band with `bun run mirror:init`.",
+          "description": "Path to the local SQLite mirror. Leave blank to use the per-user default that sanctions-screening-mcp-server mirror init builds. No tool but sanctions_list_sources answers until a mirror is loaded.",
           "format": "string",
-          "isRequired": false,
-          "default": "./data/sanctions.db"
+          "isRequired": false
         },
         {
           "name": "SANCTIONS_FUZZY_MIN_SCORE",
@@ -59,7 +58,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/sanctions-screening-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.8.2",
+      "version": "0.9.0",
       "environmentVariables": [
         {
           "name": "MCP_TRANSPORT_TYPE",
@@ -104,21 +103,20 @@
         },
         {
           "name": "SANCTIONS_MIRROR_PATH",
-          "description": "Filesystem path for the local SQLite mirror; a persistent volume on a hosted deployment. All sources are keyless; no API key is required.",
+          "description": "Path to the local SQLite mirror; a persistent volume on a hosted deployment. Leave blank to use the per-user default that sanctions-screening-mcp-server mirror init builds. No tool but sanctions_list_sources answers until a mirror is loaded.",
           "format": "string",
-          "isRequired": false,
-          "default": "./data/sanctions.db"
+          "isRequired": false
         },
         {
           "name": "SANCTIONS_REFRESH_CRON",
-          "description": "Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests the sanctions lists and rebuilds their indexes, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror:init is logged; the schedule never loads golden copies.",
+          "description": "Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests the sanctions lists and rebuilds their indexes, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror init is logged; the schedule never loads golden copies.",
           "format": "string",
           "isRequired": false,
           "default": "0 4 * * *"
         },
         {
           "name": "SANCTIONS_REFRESH_SKIP_GLEIF",
-          "description": "Set to 1 to skip the GLEIF leg of the scheduled refresh and of mirror:refresh, refreshing only the sanctions lists.",
+          "description": "Set to 1 to skip the GLEIF leg of the scheduled refresh and of mirror refresh, refreshing only the sanctions lists.",
           "format": "string",
           "isRequired": false
         },
