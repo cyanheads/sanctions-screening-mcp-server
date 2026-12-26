@@ -409,7 +409,7 @@ A name is admitted in one of two ways:
 - **The whole names are alike.** Without their legal forms they score at least `minScore`, and the shorter is at least half as long as the longer. This catches spacing, such as `Van den Berg` and `Vandenberg`. Without the length rule, Jaro-Winkler's bonus for a shared start gives `nicolas` and `nicolas maduroo moros` 0.87, above the default floor of 0.85. False matches measured a length ratio of 0.375 or less, real spacing variants 0.83 or more.
 - **A word matches, and enough of the query is accounted for.** One of the query's own words matches at `minScore` or more, and one of these holds:
   - The name accounts for half of the query's parts, or for all of its own words when those are fewer. A legal form counts as a part here, so `Rosneft Oil Company` has three, and a name that shares only `Oil` is left out.
-  - The name has no other word of its own, and its words make up that share of the query's: `Johnson` for `SC Johnson Company`.
+  - Every own word of the listed name pairs by spelling, and there are at least half as many pairs as distinct words in the query, excluding initials, articles and forms. In `TRINITI JSC Singapore`, the two words are `TRINITI` and `Singapore`. A listing for `TRINITI` qualifies. A listing for `TRINITI Industries` still has to meet another rule.
   - The name holds every rarer word of a query that mixes them with common ones.
 
 ### Common words do not outweigh the name
@@ -432,20 +432,21 @@ Two words with the same Double-Metaphone key, of three characters or more, pair 
 
 ### The order of approximate hits
 
-Exact and strong hits come first. Approximate ones are ordered by, in turn:
+Exact and strong hits come first. When the query mixes common and rare words, compare approximate hits on three things before the score.
 
-1. how many of the query's rarer words they hold, when it mixes them with common ones;
-2. the score;
-3. how many of the query's own words they hold;
-4. how many of its words they account for, legal forms and articles included;
-5. how few of those by sound alone;
-6. list and entry ID, or LEI, which only fix the order.
+1. Count spelling pairs at the score floor when there are at least two and one is exact. More pairs rank first. This keeps two loose spellings or an extra sound match from displacing an exact rare word.
+2. Prefer a listed name the query spells in full, in order, after setting aside forms. This takes at least two paired words or one paired word and a shared form. In `Gazprom PAO Singapore`, this favors `PJSC Gazprom` over a company sharing only the place. A listing for `Général` gets no such preference in `General Shoigu`.
+3. Prefer more rare words matched. This keeps a distinctive misspelling ahead of a match on `Group` alone.
+
+For all queries, the remaining order is higher score, more own words matched by spelling or sound, more query tokens covered (including forms, initials and articles), then fewer tokens matched by sound alone. List and entry ID, or LEI, break ties.
 
 Own words come before coverage because a shared form or letter says little. Ordered by coverage alone, `M/V Vladimir Tikhonov` ranked the vessel of that name 137th, behind names such as `Mazur Vladimir Vladimirovich`, which matched one word and both letters. The vessel now ranks first.
 
-These rules were compared with those of 0.8.2 on the OFAC, EU, UK, and UN lists. Of 3,555 queries made from listed names, with legal forms in many spellings, typos, initials, and Cyrillic, none lost its party and 165 found one that 0.8.2 missed. The right party came first for 2,927 of them instead of 2,576. Another 1,010 queries, for names on no list, returned 16,655 hits instead of 35,640.
+The 0.9.0 matching rules were compared with those of 0.8.2 on the OFAC, EU, UK, and UN lists. Of 3,555 queries made from listed names, with legal forms in many spellings, typos, initials, and Cyrillic, none lost its party and 165 found one that 0.8.2 missed. The right party came first for 2,927 of them instead of 2,576. Another 1,010 queries, for names on no list, returned 16,655 hits instead of 35,640.
 
 ### Fuzzy candidates are pooled in whole blocks, per list
+
+For a two-letter entity acronym written apart, the index also looks for the joined word. `B.P. Trading` can therefore reach `BP Holdings` without a shared `Trading` block. That lookup requires the whole word `BP`. It does not join a person's initials for scoring or turn a legal form into a name word.
 
 Each own word's prefix and phonetic key is one index lookup, and the names it finds are a block. Blocks are added whole, smallest first, up to 2,000 names per list. The names two left-out blocks share are then added the same way, through at most 28 more lookups. A legal form or an article gets no block of its own and only narrows one that did not fit. A fixed number of rows per lookup keeps whichever rows come first, so a match on a later list is never scored. One limit for all lists lets one list crowd out another. Over 600 misspelled names, the pool held the right one 597 times, against 410 with a row limit. The cost is scoring: a query of 64 common words takes two to three seconds on a busy machine. Ranking matches with bm25 found about as many but cannot be bounded on GLEIF, where 64 common prefixes match 2.5 million names.
 

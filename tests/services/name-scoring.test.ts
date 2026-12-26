@@ -76,6 +76,14 @@ describe('a legal form neither finds, scores, nor ranks a name', () => {
     expect(match('AO Johnson Company', 'Johnson Industries')).toBeDefined();
   });
 
+  it.each(FORMS)('keeps a fully spelled name beside %s and an extra word', (form) => {
+    for (const query of [`Triniti ${form} Singapore`, `${form} Triniti Singapore Singapore`]) {
+      expect(match(query, 'Triniti')).toMatchObject({ complete: false, covered: 1, score: 1 });
+      expect(match(query, 'Orion Triniti')).toBeUndefined();
+    }
+    expect(match(`Triniti ${form} Singapore Office`, 'Triniti')).toBeUndefined();
+  });
+
   it('compares whole names without their forms', () => {
     // As strings the two are 0.9 alike, all of it the form.
     const llc = 'Общество с ограниченной ответственностью';

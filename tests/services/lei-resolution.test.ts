@@ -1150,6 +1150,12 @@ describe('pre-index fuzzy pass — a bounded number of LIKE scans (#71)', () => 
     return { res, scans: captured.filter((c) => /\bLIKE\b/.test(c.sql)).map((c) => c.params[0]) };
   }
 
+  it('finds a joined acronym when the rest of a dotted query shares no prefix', async () => {
+    await svc.ingestLeiEntities([{ lei: lei('BP'), legalName: 'BP Holdings', otherNames: [] }]);
+    const { res } = await fuzzyScans('B.P. Shipping');
+    expect(res.matches).toMatchObject([{ lei: lei('BP'), matchedName: 'BP Holdings', score: 1 }]);
+  });
+
   it('scans every own-word prefix of a query within the cap and pools as before', async () => {
     const { res, scans } = await fuzzyScans('Vexmira Quindel Jarnwik');
     expect(scans).toEqual(['%vex%', '%qui%', '%jar%']);

@@ -550,7 +550,7 @@ describe('cross-script comparison on both tool surfaces', () => {
   });
 });
 
-describe('legal-form spellings on both tool surfaces (issue #90)', () => {
+describe('company names on both tool surfaces', () => {
   let harness: SeededService;
   afterEach(async () => {
     await harness.cleanup();
@@ -569,6 +569,163 @@ describe('legal-form spellings on both tool surfaces (issue #90)', () => {
   };
   const textOf = (result: Awaited<ReturnType<typeof runToolContract>>): string =>
     result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  const loadNames = async (names: string[]) => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations(
+      names.map((name, i) => organization(`eu:TEST-${i}`, name)),
+    );
+    await harness.service.ingestLeiEntities(
+      names.map((legalName, i) => ({
+        lei: `MATCH${String(i).padStart(13, '0')}42`,
+        legalName,
+        otherNames: [],
+        status: 'ISSUED',
+        jurisdiction: 'GB',
+      })),
+    );
+  };
+
+  it('pairs a joined query with a dotted company and keeps personal initials separate', async () => {
+    await loadNames(['B.P. Holdings', 'V. V. Tikhomirov Institute']);
+    await harness.service.ingestDesignations([
+      { ...organization('eu:INITIALS', 'V. V. Kozlov'), entityType: 'person' },
+      { ...organization('eu:JOINED', 'VV Kozlov'), entityType: 'person' },
+    ]);
+    const screen = await runToolContract(screenNameTool, { name: 'BP Trading', sources: ['eu'] });
+    expect(screen.structuredContent).toMatchObject({
+      hits: [
+        { matchedName: 'B.P. Holdings', score: 1, queryTokenCoverage: { covered: 1, total: 2 } },
+      ],
+    });
+    const initials = await runToolContract(screenNameTool, {
+      name: 'V. V. Plant',
+      sources: ['eu'],
+    });
+    expect(initials.structuredContent).toMatchObject({ hits: [] });
+    expect(textOf(initials)).toContain('No potential matches found');
+  });
+
+  it.each([
+    ['B.P. Trading', 'BP Holdings', 2, 3],
+    ['B P Trading', 'BP Holdings', 2, 3],
+    ['B-P Trading', 'BP Holdings', 2, 3],
+    ['J.S.C. B.P. Singapore', 'BP JSC', 5, 6],
+    ['TRINITI JSC Singapore', 'TRINITI', 1, 3],
+    ['Rosneft Oil Company Singapore Office', 'Rosneft Oil Company', 3, 5],
+    ['marble shipping ltd Singapore Office', 'Marble Shipping Ltd', 3, 5],
+    ['Gazprom PAO Singapore', 'Gazprom', 1, 3],
+    ['Limited Liabiltiy Company KVT-Rus', 'KVT-Rus', 2, 5],
+  ])('finds %j on both tools against %j', async (name, listed, covered, total) => {
+    await loadNames([listed]);
+    const expected = {
+      matchedName: listed,
+      matchType: 'approximate',
+      score: 1,
+      queryTokenCoverage: { covered, total },
+    };
+    for (const options of [{}, { matchMode: 'fuzzy', minScore: 1 }] as const) {
+      const screen = await runToolContract(screenNameTool, { name, sources: ['eu'], ...options });
+      const resolve = await runToolContract(resolveEntityTool, {
+        name,
+        jurisdiction: 'GB',
+        ...options,
+      });
+      expect(screen.structuredContent).toMatchObject({ hits: [expected] });
+      expect(resolve.structuredContent).toMatchObject({ matches: [expected] });
+      for (const result of [screen, resolve]) {
+        expect(textOf(result)).toContain(
+          `### ${listed} — approximate · score 1 · covers ${covered}/${total} query tokens`,
+        );
+      }
+    }
+  });
+
+  it('ranks a match on both common words ahead of the rare place on each tool', async () => {
+    // Over 200 names must hold each word. No filler matches both.
+    await loadNames([
+      'Tehran',
+      'Ansar Bank',
+      ...Array.from({ length: 200 }, (_, i) => `Ansar Industries ${i}`),
+      ...Array.from({ length: 200 }, (_, i) => `Bank Industries ${i}`),
+    ]);
+    for (const [offset, listed] of ['Ansar Bank', 'Tehran'].entries()) {
+      const input = { name: 'Ansar Bank Tehran', limit: 1, offset };
+      const screen = await runToolContract(screenNameTool, input);
+      const resolve = await runToolContract(resolveEntityTool, input);
+      expect(screen.structuredContent).toMatchObject({ hits: [{ matchedName: listed }] });
+      expect(resolve.structuredContent).toMatchObject({ matches: [{ matchedName: listed }] });
+      for (const result of [screen, resolve]) {
+        expect(textOf(result)).toContain(`### ${listed} — approximate · score 1`);
+      }
+    }
+    const past = await runToolContract(resolveEntityTool, { name: 'Ansar Bank Tehran', offset: 2 });
+    expect(past.structuredContent).toMatchObject({ matches: [] });
+    expect(textOf(past)).toContain('No LEI candidates found');
+  });
+
+  it('keeps the whole company ahead of a name that shares just the place', async () => {
+    await loadNames([
+      'PCC Singapore Pte Ltd',
+      'SINOPA',
+      'PJSC Gazprom',
+      ...Array.from({ length: 200 }, (_, i) => `Gazprom Industries ${i}`),
+    ]);
+    const input = { name: 'Gazprom PAO Singapore', limit: 1 };
+    const screen = await runToolContract(screenNameTool, input);
+    const resolve = await runToolContract(resolveEntityTool, input);
+    expect(screen.structuredContent).toMatchObject({ hits: [{ matchedName: 'PJSC Gazprom' }] });
+    expect(resolve.structuredContent).toMatchObject({ matches: [{ matchedName: 'PJSC Gazprom' }] });
+  });
+
+  it('keeps a lone common word below a distinctive word even when it is a full name', async () => {
+    await loadNames([
+      'Général',
+      'Surgutneftegas',
+      ...Array.from({ length: 200 }, (_, i) => `General Industries ${i}`),
+    ]);
+    await harness.service.ingestDesignations([
+      { ...organization('eu:TITLE', 'Général'), entityType: 'person' },
+      { ...organization('eu:SHOIGU', 'Shoigu Sergei Kuzhugetovich'), entityType: 'person' },
+    ]);
+    const person = await runToolContract(screenNameTool, { name: 'General Shoigu', limit: 1 });
+    expect(person.structuredContent).toMatchObject({ hits: [{ sourceEntryId: 'SHOIGU' }] });
+    const input = { name: 'Surgutnfetegas General', limit: 1 };
+    const screen = await runToolContract(screenNameTool, input);
+    const resolve = await runToolContract(resolveEntityTool, input);
+    expect(screen.structuredContent).toMatchObject({ hits: [{ matchedName: 'Surgutneftegas' }] });
+    expect(resolve.structuredContent).toMatchObject({
+      matches: [{ matchedName: 'Surgutneftegas' }],
+    });
+    for (const result of [screen, resolve]) expect(textOf(result)).toContain('### Surgutneftegas');
+  });
+
+  it('keeps an exact rare word ahead of two loose spelling pairs', async () => {
+    await loadNames([
+      'Operationele basis Karbala van de Islamitische Revolutionaire Garde (IRG)',
+      'Basij Resistance Force',
+      ...Array.from({ length: 201 }, (_, i) => `IRGC Industries ${i}`),
+    ]);
+    const input = { name: 'IRGC Basij', limit: 1 };
+    const screen = await runToolContract(screenNameTool, input);
+    const resolve = await runToolContract(resolveEntityTool, input);
+    expect(screen.structuredContent).toMatchObject({
+      hits: [{ matchedName: 'Basij Resistance Force' }],
+    });
+    expect(resolve.structuredContent).toMatchObject({
+      matches: [{ matchedName: 'Basij Resistance Force' }],
+    });
+  });
+
+  it('keeps a spelled acronym ahead of a looser match with an extra sound pair', async () => {
+    await loadNames([
+      'Група за опазване на светите места',
+      'M.S.D.',
+      ...Array.from({ length: 201 }, (_, i) => `Group ${i}`),
+    ]);
+    const screen = await runToolContract(screenNameTool, { name: 'MSD Group', limit: 1 });
+    expect(screen.structuredContent).toMatchObject({ hits: [{ matchedName: 'M.S.D.', score: 1 }] });
+  });
 
   it('reports a name equal up to legal-form spelling as strong in structuredContent and content', async () => {
     harness = await seededGlobalService();

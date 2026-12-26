@@ -323,7 +323,7 @@ describe('per-list fuzzy completion on both surfaces (#59)', () => {
       /the UK and UN lists for any name with a letter outside the Latin script/,
     );
     expect(screenNameTool.input.shape.matchMode.description).toMatch(
-      /lists that does not settle also get approximate matches, as the tool description explains/,
+      /lists without a settled match also get approximate matches, as the tool description explains/,
     );
   });
 });

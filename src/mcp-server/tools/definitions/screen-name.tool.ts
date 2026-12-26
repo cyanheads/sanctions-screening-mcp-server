@@ -157,7 +157,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .enum(['strict', 'fuzzy'])
       .default('strict')
       .describe(
-        'strict (default): exact names, then names holding every word, with spellings of one legal form equal (Ltd and Limited); lists that does not settle also get approximate matches, as the tool description explains. fuzzy: also a scored similarity and sound pass over every selected list.',
+        'strict (default): exact names, then names holding every word, with spellings of one legal form equal (Ltd and Limited); lists without a settled match also get approximate matches, as the tool description explains. fuzzy: also a scored similarity and sound pass over every selected list.',
       ),
     minScore: z
       .number()
@@ -189,7 +189,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Potential matches: exact, then strong, then approximate. When the query mixes words that many listed names hold (Group, Trading, Vladimir) with rarer ones, approximate hits that hold more of the rarer ones come first, even at a lower score. Then they are ordered by score, by how many words of the query other than legal forms and articles they hold, and by queryTokenCoverage. Ties are in list and entry ID order, which says nothing about relevance.',
+        'Potential matches: exact, then strong, then approximate. When common and rare words mix, approximate hits rank by spelling pairs (at least two with one exact), then a full name in order (two paired words or one plus a shared form), then rare words matched, even at a lower score. Next come score, name words matched by spelling or sound, queryTokenCoverage, then fewer tokens matched by sound alone. List and entry ID break remaining ties without implying relevance.',
       ),
     caveat: z
       .string()

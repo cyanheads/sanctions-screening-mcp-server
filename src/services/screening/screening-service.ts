@@ -1579,10 +1579,9 @@ export class ScreeningService {
     },
   ): FuzzyPass<Ranked<ScreeningHit>> {
     const queries = readQuery(args.rawQuery, (word) => this.isCommon(handle, word));
-    const { published, romanized, beside } = blockingWords(queries, args.queryTokens);
+    const { published, romanized, beside, joined } = blockingWords(queries, args.queryTokens);
     const blockingKeys = [
-      ...blockingPrefixes(published).map(prefixKey),
-      ...letterPhrases(published).map((phrase) => `normalized : "${phrase}"`),
+      ...nameBlocks(published, joined),
       ...phoneticKeys(published).map((key) => `phonetic : "${key}"`),
     ];
     const partners = blockingPrefixes(beside).map(prefixKey);
@@ -2282,7 +2281,7 @@ export class ScreeningService {
     handle: SqliteHandle,
     args: LeiFuzzyArgs & { jurisdictionTerm: string; statusClause: string },
   ): FuzzyPass<LeiMatch> {
-    const { published, beside } = blockingWords(args.queries, args.queryTokens);
+    const { published, beside, joined } = blockingWords(args.queries, args.queryTokens);
     const within = args.jurisdictionTerm ? ` AND ${jurisdictionMatch(args.jurisdictionTerm)}` : '';
     const names = handle.prepare<{ rowid: number }>(
       `SELECT rowid FROM ${LEI_NAME_FTS_TABLE} WHERE ${LEI_NAME_FTS_TABLE} MATCH ? LIMIT ?`,
@@ -2294,10 +2293,7 @@ export class ScreeningService {
        WHERE n.rowid IN (SELECT value FROM json_each(?))${args.statusClause}`,
     );
     let pool = poolCandidates(
-      [
-        ...blockingPrefixes(published).map(prefixKey),
-        ...letterPhrases(published).map((phrase) => `normalized : "${phrase}"`),
-      ],
+      nameBlocks(published, joined),
       (keys, limit) => {
         const rows = names.all(
           `${keys.map((key) => `(${key})`).join(' AND ')}${within}`,
@@ -2410,7 +2406,8 @@ export class ScreeningService {
     args: LeiFuzzyArgs & { filterClause: string },
   ): FuzzyPass<LeiMatch> {
     const byLei = new Map<string, LeiCandidateRow>();
-    const prefixes = blockingPrefixes(blockingWords(args.queries, args.queryTokens).published);
+    const { published, joined } = blockingWords(args.queries, args.queryTokens);
+    const prefixes = blockingPrefixes([...published, ...joined]);
     let bounded = prefixes.length > LEGACY_LEI_FUZZY_PREFIX_SCANS;
     for (const prefix of prefixes.slice(0, LEGACY_LEI_FUZZY_PREFIX_SCANS)) {
       const part = handle
@@ -2724,7 +2721,7 @@ function readQuery(
 function blockingWords(
   queries: Record<NameOwner, PreparedName>,
   queryTokens: readonly string[],
-): { beside: string[]; published: string[]; romanized: string[] } {
+): { beside: string[]; joined: string[]; published: string[]; romanized: string[] } {
   const own = [queries.person.reading, queries.entity.reading]
     .filter(({ hasWord }) => hasWord)
     .flatMap((reading) => reading.own.filter(({ kind }) => kind === 'word'));
@@ -2732,9 +2729,24 @@ function blockingWords(
   const published = own.length > 0 ? [...new Set(own.map(({ text }) => text))] : [...queryTokens];
   return {
     published,
+    joined: queries.entity.reading.parts
+      .filter((part) => part.kind === 'letter' && part.tokenCount === 2)
+      .map((part) => part.text),
     romanized: [...new Set(own.map(({ latin }) => latin))].filter((text) => text !== ''),
     beside: queryTokens.filter((token) => !published.includes(token)),
   };
+}
+
+/**
+ * Search both spellings of an acronym. A two-letter unit like B.P. can spell
+ * the joined word BP on an entity, but cannot pair by prefix or sound.
+ */
+function nameBlocks(published: readonly string[], joined: readonly string[]): string[] {
+  const phrases = [...letterPhrases(published), ...joined];
+  return [
+    ...blockingPrefixes(published).map(prefixKey),
+    ...phrases.map((phrase) => `normalized : "${phrase}"`),
+  ];
 }
 
 /** The Double-Metaphone keys of `words`, those without one left out. */
@@ -3129,15 +3141,14 @@ function compareFuzzyRank(a: Ranked<unknown>, b: Ranked<unknown>): number {
 }
 
 /**
- * Order two matches, the better first: the query's rare words held, then the raw
- * score, then its own words held, then its words covered, forms and articles
- * included, then the fewer covered by sound alone. The score is the best single
- * pair, so every name sharing one exact word reports 1.0; the counts say how much
- * of the query each explains. Rare words come first because a misspelled name
- * beside `Group` would otherwise rank below every `… Group` on the lists.
+ * A place can be the only rare word. Favor a supported name before rarity,
+ * but leave a lone common word (such as General in General Shoigu) and
+ * coincidental pairs of loose spellings to the usual rarity and score order.
  */
 function compareNameMatch(a: NameMatch, b: NameMatch): number {
   return (
+    b.mixedSpellingPairs - a.mixedSpellingPairs ||
+    Number(b.mixedNameInFull) - Number(a.mixedNameInFull) ||
     b.rareWords - a.rareWords ||
     b.score - a.score ||
     b.rankWords - a.rankWords ||

@@ -63,13 +63,17 @@ export interface NameMatch {
   readonly complete: boolean;
   /** Words of the query, as typed, that the name accounts for. */
   readonly covered: number;
+  /** A whole phrase in that query, or one word corroborated by a shared form. */
+  readonly mixedNameInFull: boolean;
+  /** Spelling pairs in a mixed query when at least two pair and one is exact. */
+  readonly mixedSpellingPairs: number;
   /** Of `covered`, those matched by sound alone. */
   readonly phonetic: number;
   /** The query's own words the name holds, by spelling or by sound. */
   readonly rankWords: number;
   /**
-   * Of the query's words that few names hold, how many this one does: what ranks
-   * first. 0 unless the query mixes them with common ones, which then say less.
+   * Of the query's words that few names hold, how many this one does.
+   * Zero unless the query mixes them with common ones.
    */
   readonly rareWords: number;
   /** The raw Jaro-Winkler maximum over pairs of own words and over the two names without their forms. */
@@ -264,8 +268,8 @@ const tokenCount = (parts: readonly NamePart[]): number =>
  *   those are fewer. A form counts among the parts, so `Rosneft Oil Company` asks
  *   for both words and never admits every `… Oil …`. A form that may be the
  *   query's own word is asked for too (`SC Johnson Company`).
- * - It has no other word, and accounts for that share of the query's words alone:
- *   `Johnson` for `SC Johnson Company`.
+ * - It has no other word and spells at least half the query's distinct words,
+ *   leaving forms and initials out of the threshold: `Triniti` for `Triniti JSC Singapore`.
  * - It spells every word of the query that few names hold, the rest being common:
  *   `Fidesys` for `Fidesys Oil Group`.
  */
@@ -292,7 +296,7 @@ export function matchName(
       n + (part.kind === 'letter' && !spelledLetterParts.has(part) ? part.tokenCount : 1),
     0,
   );
-  const asked = (words: number) => Math.min(Math.ceil(size / 2), words);
+  const asked = Math.min(Math.ceil(size / 2), distinct + Number(openingForm !== undefined));
   const holdsOpening = openingForm !== undefined && name.reading.forms.has(openingForm);
   const holdsNoOther = spelled === name.words.length;
   // The query's words that few names hold, when it mixes them with common ones.
@@ -305,8 +309,8 @@ export function matchName(
   const admitted =
     whole >= minScore ||
     ((spelled > 0 || onInitial) &&
-      (accounted >= asked(distinct + Number(openingForm !== undefined)) ||
-        (holdsNoOther && spelled >= asked(distinctOf(own.filter(isWord)))) ||
+      (accounted >= asked ||
+        (holdsNoOther && spelled * 2 >= distinctOf(own.filter(isWord))) ||
         (mixed && rare.every((pair) => pair === 'spelling'))));
   if (!admitted) return;
 
@@ -326,6 +330,12 @@ export function matchName(
       (openingForm === undefined || holdsOpening || holdsNoOther),
     covered: tokenCount(covered) + tokenCount(beside),
     phonetic: tokenCount(own.filter((_, i) => pairs[i] === 'sound')),
+    mixedSpellingPairs: mixed && spelled > 1 && best === 1 ? spelled : 0,
+    mixedNameInFull:
+      mixed &&
+      holdsNoOther &&
+      (spelled > 1 || beside.some((part) => part.kind === 'form')) &&
+      ` ${query.core.text} `.includes(` ${name.core.text} `),
     rankWords: spelled + count('sound'),
     rareWords: mixed ? rare.filter((pair) => pair !== undefined).length : 0,
     score: onInitial ? 1 : Math.max(best, whole),
