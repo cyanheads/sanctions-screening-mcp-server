@@ -39,7 +39,8 @@ const SOURCE = 'dod_1260h';
 const NoticeSchema = z.object({
   action: z.string().nullish(),
   document_number: z.string().min(1),
-  full_text_xml_url: z.string().nullish(),
+  /** The reader fetches only web addresses that the search names. */
+  full_text_xml_url: z.url({ protocol: /^https?$/ }).nullish(),
   publication_date: z.iso.date(),
   title: z.string(),
 });
@@ -278,8 +279,9 @@ function readCells(
 }
 
 /**
- * The companies that a notice introduces, and those an annual list says it drops. Throws where anything but the companies, or what is known to follow them,
- * stands between the introduction and the notice's closing paragraphs.
+ * The companies that a notice introduces, and those an annual list says it drops.
+ * Throws where anything but the companies, or what is known to follow them, stands
+ * between the introduction and the notice's closing paragraphs.
  */
 function readCompanies(
   paragraphs: readonly Paragraph[],

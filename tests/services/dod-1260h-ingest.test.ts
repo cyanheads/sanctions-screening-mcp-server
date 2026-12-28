@@ -467,6 +467,16 @@ describe('choosing the notices', () => {
       searchAnswer([{ ...JUNE.head, full_text_xml_url: null }]),
       /notice 2026-11571 has no full text to read/,
     ],
+    [
+      'names no web address for the full text',
+      searchAnswer([{ ...JUNE.head, full_text_xml_url: 'file:///notice.xml' }]),
+      /answered in another form, at results\.0\.full_text_xml_url/,
+    ],
+    [
+      'names a relative address for the full text',
+      searchAnswer([{ ...JUNE.head, full_text_xml_url: 'notice.xml' }]),
+      /answered in another form, at results\.0\.full_text_xml_url/,
+    ],
   ])('fails when the search %s', async (_case, search, message) => {
     const { entries, error } = await harvest(CURRENT, search);
     expect(entries.size).toBe(0);
