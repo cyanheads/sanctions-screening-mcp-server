@@ -1,6 +1,6 @@
 # sanctions-screening-mcp-server - Directory Structure
 
-Generated on: 2026-12-26 00:37:58
+Generated on: 2026-12-28 19:06:04
 
 ```text
 sanctions-screening-mcp-server/
@@ -142,7 +142,6 @@ sanctions-screening-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -181,15 +180,21 @@ sanctions-screening-mcp-server/
 │   │   └── server-instructions.ts
 │   ├── services/
 │   │   └── screening/
+│   │       ├── ca-ingest.ts
 │   │       ├── candidate-pool.ts
 │   │       ├── country-codes.ts
 │   │       ├── cross-reference.ts
 │   │       ├── csl-ingest.ts
 │   │       ├── designation-listing.ts
 │   │       ├── designation-parties.ts
+│   │       ├── document-ingest.ts
+│   │       ├── dod-1260h-ingest.ts
+│   │       ├── eu833-ingest.ts
+│   │       ├── fincen-ingest.ts
 │   │       ├── fixtures.ts
 │   │       ├── gleif-ingest.ts
 │   │       ├── gleif-sync.ts
+│   │       ├── html-page.ts
 │   │       ├── identifier-index.ts
 │   │       ├── identifier-matching.ts
 │   │       ├── index-build.ts
@@ -197,9 +202,14 @@ sanctions-screening-mcp-server/
 │   │       ├── labelled-number.ts
 │   │       ├── legal-forms.ts
 │   │       ├── lei-checksum.ts
+│   │       ├── mdb-ingest.ts
 │   │       ├── name-reading.ts
 │   │       ├── name-scoring.ts
+│   │       ├── ofac-change-files.ts
+│   │       ├── ofac-removal-store.ts
+│   │       ├── ofac-removals-sync.ts
 │   │       ├── program-values.ts
+│   │       ├── published-name.ts
 │   │       ├── sanctions-ingest.ts
 │   │       ├── sanctions-refresh.ts
 │   │       ├── scheduled-refresh-job.ts
@@ -210,6 +220,7 @@ sanctions-screening-mcp-server/
 │   │       ├── source-harvest.ts
 │   │       ├── text-matching.ts
 │   │       ├── types.ts
+│   │       ├── uflpa-ingest.ts
 │   │       ├── xml-stream.ts
 │   │       └── xml.ts
 │   └── index.ts
@@ -224,6 +235,7 @@ sanctions-screening-mcp-server/
 │   │   ├── fixtures/
 │   │   │   └── refresh-child.mjs
 │   │   ├── _mirror-command.ts
+│   │   ├── blank-optional-inputs.test.ts
 │   │   ├── framework-adoption.test.ts
 │   │   ├── input-normalization.test.ts
 │   │   ├── matching-correctness.test.ts
@@ -244,17 +256,32 @@ sanctions-screening-mcp-server/
 │   ├── scripts/
 │   │   └── bundle-agent-docs.test.ts
 │   ├── services/
+│   │   ├── _documents/
+│   │   │   ├── all.ts
+│   │   │   ├── ca.ts
+│   │   │   ├── dhs_uflpa.ts
+│   │   │   ├── dod_1260h.ts
+│   │   │   ├── eu_833.ts
+│   │   │   ├── fincen_sm.ts
+│   │   │   └── mdb_debarred.ts
+│   │   ├── _change-files.ts
 │   │   ├── _csl-fixture.ts
 │   │   ├── _gleif-publication.ts
 │   │   ├── _harvests.ts
 │   │   ├── _helpers.ts
 │   │   ├── _linear-time.ts
 │   │   ├── _lookup-corpus.ts
+│   │   ├── ca-ingest.test.ts
 │   │   ├── candidate-pool.test.ts
 │   │   ├── country-codes.test.ts
 │   │   ├── cross-reference.test.ts
 │   │   ├── csl-ingest.test.ts
+│   │   ├── document-ingest.test.ts
+│   │   ├── dod-1260h-ingest.test.ts
+│   │   ├── eu833-ingest.test.ts
+│   │   ├── fincen-ingest.test.ts
 │   │   ├── gleif-sync.test.ts
+│   │   ├── html-page.test.ts
 │   │   ├── identifier-index.test.ts
 │   │   ├── identifier-matching.test.ts
 │   │   ├── ingest-parsers.test.ts
@@ -262,14 +289,20 @@ sanctions-screening-mcp-server/
 │   │   ├── labelled-number.test.ts
 │   │   ├── lei-checksum.test.ts
 │   │   ├── lei-resolution.test.ts
+│   │   ├── mdb-ingest.test.ts
 │   │   ├── name-reading.test.ts
 │   │   ├── name-scoring.test.ts
+│   │   ├── ofac-change-files.test.ts
+│   │   ├── ofac-removal-store.test.ts
+│   │   ├── ofac-removals-sync.test.ts
 │   │   ├── program-values.test.ts
+│   │   ├── published-name.test.ts
 │   │   ├── sanctions-sync.test.ts
 │   │   ├── screening-service.test.ts
 │   │   ├── source-fetch.test.ts
 │   │   ├── source-harvest.test.ts
 │   │   ├── text-matching.test.ts
+│   │   ├── uflpa-ingest.test.ts
 │   │   └── xml-stream.test.ts
 │   ├── smoke/
 │   │   ├── server-instructions.smoke.test.ts

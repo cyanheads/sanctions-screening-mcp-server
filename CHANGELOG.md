@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.2](changelog/0.9.x/0.9.2.md) — 2026-12-28
+
+Screens six more lists (EU Regulation 833/2014, Canada, UFLPA, Section 1260H, FinCEN, development banks), shows entries OFAC has removed, and ranks approximate name matches by the words that tell parties apart.
+
 ## [0.9.1](changelog/0.9.x/0.9.1.md) — 2026-12-26
 
 Sanctions screening and GLEIF searches find dotted acronyms and give full names more weight when a query adds a place or branch.
