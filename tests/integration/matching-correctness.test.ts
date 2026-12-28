@@ -618,9 +618,9 @@ describe('company names on both tool surfaces', () => {
     ['Limited Liabiltiy Company KVT-Rus', 'KVT-Rus', 2, 5],
   ])('finds %j on both tools against %j', async (name, listed, covered, total) => {
     await loadNames([listed]);
-    // `trading` reads as a company's word once ten companies hold it, on whichever list.
+    // `trading` reads as a company's word once three companies hold it, on whichever list.
     await harness.service.ingestDesignations(
-      Array.from({ length: 10 }, (_, i) =>
+      Array.from({ length: 3 }, (_, i) =>
         organization(`uk:TEST-${i}`, `Distant Harbour Trading ${i}`),
       ),
     );
@@ -1077,7 +1077,7 @@ describe('two separate letters are an acronym or a person’s initials (issue #1
       record('ofac_sdn:5', 'organization', 'RA Marine'),
       record('uk:DRC0014', 'person', PERSON),
       record('uk:1', 'organization', 'Trading LLC'),
-      ...Array.from({ length: 9 }, (_, i) =>
+      ...Array.from({ length: 2 }, (_, i) =>
         record(`eu:${i}`, 'organization', `Distant Harbour Trading ${i}`),
       ),
       record('uk:2', 'organization', 'Tupolev PJSC'),
@@ -1135,7 +1135,7 @@ describe('two separate letters are an acronym or a person’s initials (issue #1
   });
 
   it.each([
-    // A word many companies hold, and more of them than people, before the letters or after them.
+    // A word three companies hold, and more of them than people, before the letters or after them.
     ['B.P. Trading', ['Trading LLC', 'BP LLC']],
     ['Trading B P', ['Trading LLC', 'BP LLC']],
     ['B-P Wetherby Trading', ['Trading LLC', 'BP LLC']],
@@ -1172,27 +1172,48 @@ describe('two separate letters are an acronym or a person’s initials (issue #1
     }
   });
 
-  it('asks for ten companies that hold the word, and for more of them than people', async () => {
-    const hold = (count: number, entityType: 'organization' | 'person') =>
+  it('asks for three differently named companies that hold the word, and for more entries than people', async () => {
+    const hold = (entityType: 'organization' | 'person', source: SourceCode, names: string[]) =>
       harness.service.ingestDesignations(
-        Array.from({ length: count }, (_, i) =>
+        names.map((name, i) =>
           record(
-            `un:${entityType}-${i}`,
+            `${source}:${entityType}-${i}`,
             entityType,
-            `Orbita ${i}`,
-            // An entry counts once, however many of its names hold the word.
-            entityType === 'person' ? [] : [`Orbita Works ${i}`, `Orbita Plant ${i}`],
+            name,
+            // An entry's other names add no company.
+            entityType === 'person' ? [] : [`${name} Works`, `${name} Plant`],
           ),
         ),
       );
-    await hold(9, 'organization');
+    await hold('organization', 'un', ['Orbita North', 'Orbita South']);
     expect(await matched('B.P. Orbita')).toEqual([]);
-    await hold(10, 'organization');
-    expect(await matched('B.P. Orbita')).toEqual(['BP LLC']);
-    await hold(10, 'person');
+    // One company on five more lists is still one name, however each writes it.
+    for (const source of ['eu', 'uk', 'ofac_sdn', 'bis_el', 'ca'] as const) {
+      await hold('organization', source, [source === 'eu' ? 'ORBITA NORTH' : 'Orbita-North']);
+    }
     expect(await matched('B.P. Orbita')).toEqual([]);
-    await hold(11, 'organization');
+    await hold('organization', 'un', ['Orbita North', 'Orbita South', 'Orbita East']);
     expect(await matched('B.P. Orbita')).toEqual(['BP LLC']);
+
+    // Those are eight entries, so seven people are fewer and eight are not.
+    const people = Array.from({ length: 8 }, (_, i) => `Olga Orbita ${i}`);
+    await hold('person', 'un', people.slice(0, 7));
+    expect(await matched('B.P. Orbita')).toEqual(['BP LLC']);
+    await hold('person', 'un', people);
+    expect(await matched('B.P. Orbita')).toEqual([]);
+  });
+
+  it('finds a company by its acronym typed beside a place that few companies are named for', async () => {
+    await harness.service.ingestDesignations([
+      record('ofac_sdn:7', 'organization', 'SK Meridian'),
+      ...Array.from({ length: 6 }, (_, i) =>
+        record(`uk:SG-${i}`, 'organization', `Distant Harbour Singapore ${i}`),
+      ),
+    ]);
+    const result = await runToolContract(screenNameTool, { name: 'S.K. Singapore' });
+    const { hits } = result.structuredContent as { hits: { matchedName: string }[] };
+    expect(hits.map((hit) => hit.matchedName)).toContain('SK Meridian');
+    expect(textOf(result)).toContain('### SK Meridian — approximate');
   });
 
   it('takes no word of an untyped company for one a person’s initial opens', async () => {

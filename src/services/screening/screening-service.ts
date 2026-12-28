@@ -497,12 +497,15 @@ interface LeiNameRow {
 const COMMON_WORD_NAMES = 200;
 
 /**
- * How many listed companies have to hold a word before two letters beside it read as an
- * acronym. One company or ship is an entry on several lists: the ship KELLY GRACE, on three,
- * made the initials of an `E.P. Kelly` the `EP-` of 148 aircraft. `trading` is in 801 entries
- * and `holdings` in 89, while of 200 common English surnames 6 are in ten or more.
+ * How many differently named companies, vessels, and aircraft have to hold a word before
+ * two letters beside it read as an acronym. Entries would count one ship once per list:
+ * KELLY GRACE, on three, made the initials of an `E.P. Kelly` the `EP-` of 148 aircraft.
+ * With three names, 13 of 200 common English surnames read as a company's, against 26 when
+ * one company is enough and 6 when ten entries are asked for. Of 595 queries that write a
+ * listed two-letter word as separate letters beside another word (`S.K. Singapore`), 412
+ * find it, as many as with no minimum, against 319 with ten entries.
  */
-const COMPANY_WORD_ENTRIES = 10;
+const COMPANY_WORD_NAMES = 3;
 
 /** The same share of the GLEIF names, counted from its entities, on a mirror large enough. */
 const COMMON_LEI_WORD_SHARE = 1 / 500;
@@ -1435,8 +1438,10 @@ export class ScreeningService {
     const completion = opts.matchMode === 'strict' && settledSources.size > 0;
     // A settled list completes a list that a screen needs (see neededToScreen) only when
     // it is one of them. `Myanma Gems Enterprise (MGE)`, which Canada prints, must not hide
-    // the `Myanma Gems Enterprise` of OFAC and the EU: what the needed lists answer never
-    // depends on whether another is loaded.
+    // the `Myanma Gems Enterprise` of OFAC and the EU: a strict hit on another list never
+    // narrows the search of the needed ones. Loading that list can still move what they
+    // answer, since how common a word is, and whether it is a company's, is counted over
+    // every loaded list.
     const neededSettled = [...settledSources].some(neededToScreen);
     const completed = new Set(
       completion ? fuzzySources.filter((code) => neededSettled || !neededToScreen(code)) : [],
@@ -1856,15 +1861,18 @@ export class ScreeningService {
   }
 
   /**
-   * Whether {@link COMPANY_WORD_ENTRIES} or more listed companies, vessels, and aircraft
-   * hold `word`, and more of them than people, as published or romanized. An entry counts
-   * once, however many of its names hold the word, since the EU publishes one company's
-   * name in many languages. An entry without a type counts for neither.
+   * Whether {@link COMPANY_WORD_NAMES} or more differently named companies, vessels, and
+   * aircraft hold `word`, and more such entries than people's do, as published or
+   * romanized. An entry counts once, under its primary name, however many of its names
+   * hold the word, since the EU publishes one company's name in many languages. An entry
+   * without a type counts for neither.
    */
   private isCompanyWord(handle: SqliteHandle, word: NamePart): boolean {
     const held = handle
-      .prepare<{ companies: number | null; people: number | null }>(
-        `SELECT SUM(entity_type NOT IN ('person', 'unknown')) AS companies,
+      .prepare<{ companies: number | null; names: number; people: number | null }>(
+        `SELECT COUNT(DISTINCT CASE WHEN entity_type NOT IN ('person', 'unknown')
+                                    THEN normalized_name END) AS names,
+                SUM(entity_type NOT IN ('person', 'unknown')) AS companies,
                 SUM(entity_type = 'person') AS people
          FROM designation
          WHERE id IN (
@@ -1875,8 +1883,7 @@ export class ScreeningService {
          )`,
       )
       .get(heldAs(word));
-    const companies = held?.companies ?? 0;
-    return companies >= COMPANY_WORD_ENTRIES && companies > (held?.people ?? 0);
+    return (held?.names ?? 0) >= COMPANY_WORD_NAMES && (held?.companies ?? 0) > (held?.people ?? 0);
   }
 
   /** The best match of a listed name, read as each kind of name it may be. */
@@ -3032,7 +3039,7 @@ const isPair = ({ kind, tokenCount }: NamePart): boolean => kind === 'letter' &&
 /**
  * Whether two letters a query writes apart are a person's initials. They are, unless the
  * rest of it is a company's name: it has a form that could not itself be initials, or a
- * word that many companies hold and fewer people. With no other word, they are an acronym.
+ * word that several companies hold and fewer people. With no other word, they are an acronym.
  */
 function writesInitials(
   { entity, person }: Record<NameOwner, NameReading>,

@@ -168,7 +168,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .enum(['any', 'person', 'organization', 'vessel', 'aircraft'])
       .default('any')
       .describe(
-        'Restrict to one entity class, or "any" (default) to screen across all. A class filter excludes records whose known type differs; unknown types remain eligible. It also decides how two letters written apart are read. person: as initials, which find no company by those letters. organization, vessel, or aircraft: as an acronym (B.P. finds BP). any: as an acronym only when the name has a legal form such as Ltd, a word that at least ten listed companies have, and fewer people (B.P. Trading), or no other word; otherwise as initials, so set organization for a company typed this way.',
+        'Restrict to one entity class, or "any" (default) to screen across all. A class filter excludes records whose known type differs; unknown types remain eligible. It also decides how two letters written apart are read. person: as initials, which find no company by those letters. organization, vessel, or aircraft: as an acronym (B.P. finds BP). any: as an acronym only when the name has a legal form such as Ltd, a word that at least three differently named listed companies have, and fewer people (B.P. Trading), or no other word; otherwise as initials, so set organization for a company typed this way.',
       ),
     matchMode: z
       .enum(['strict', 'fuzzy'])

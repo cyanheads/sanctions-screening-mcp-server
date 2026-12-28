@@ -298,7 +298,7 @@ describe('screenName — legal-form spellings (issue #90)', () => {
     expect(res.fuzzySources).toEqual(SOURCE_CODES.filter((code) => code !== 'ca'));
     expect(res.totalAvailableBasis).toBe('lower_bound');
 
-    // What the needed lists answer does not depend on the others.
+    // Canada's strict hit narrowed no search of a needed list: without `ca` they answer the same.
     const alone = await screen('Myanma Gems Enterprise (MGE)', SOURCE_CODES.filter(neededToScreen));
     expect(alone.modeUsed).toBe('fuzzy');
     expect(rows(alone.hits)).toEqual(['ofac_sdn:31651 approximate Myanma Gems Enterprise']);
