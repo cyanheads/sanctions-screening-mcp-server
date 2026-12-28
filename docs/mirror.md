@@ -24,7 +24,7 @@ Each command prints the path it uses.
 
 ### OFAC removals
 
-`init` and `refresh`, the scheduled one included, read OFAC's change files for the entries it has removed since 26 September 2022: 546 publications on 2026-12-28, the first of which is a copy of the lists and is skipped. A first load can take up to 20 minutes. It continues where it stopped, newest files first, and later refreshes read only new files. If OFAC's archive fails, the lists stay current, the command prints a warning and still exits 0 when nothing else failed, and the next refresh tries again. `OFAC_CHANGES_URL` sets the archive's address.
+`init` and `refresh`, the scheduled one included, read OFAC's change files for the entries it has removed since 26 September 2022: 546 publications on 2026-12-28, the first of which is a copy of the lists and is skipped. A first load can take up to 20 minutes. On a fast connection OFAC refuses requests after about 200 files, which ends the run: wait five minutes and run `refresh` again, until it no longer reports unread files. Each run continues where the last one stopped, newest files first, and later refreshes read only new files. If OFAC's archive fails, the lists stay current, the command prints a warning and still exits 0 when nothing else failed, and the next refresh tries again. `OFAC_CHANGES_URL` sets the archive's address.
 
 ### Canada's list under Bun
 
@@ -66,7 +66,7 @@ If another process is already refreshing the lists, `mirror refresh` fails witho
 | An OFAC, EU, UK, UN, BIS, or State list failed during the first `init` | GLEIF still loads, but no list can be searched until all of these have loaded. The command exits with 1 | Run `refresh`, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF |
 | `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` failed during the first `init` | The other lists can be screened, and results name the missing one. The command exits with 1 | Run `refresh` again |
 | A page, notice, or file of one of those six changed its layout | The list keeps its old entries until a release reads the new layout. `sanctionsAsOf` does not move for any list, while each other list's `lastHarvestedAt` does | Upgrade the server when a release covers it |
-| OFAC's change archive could not be read | The lists are current. Screens and failed lookups over an OFAC list say that removals are missing or behind. The command still exits with 0 | Run `refresh` again, or wait for the schedule |
+| OFAC's change archive could not be read | The lists are current. Screens and failed lookups over an OFAC list say that removals are missing or behind. The command still exits with 0 | Run `refresh` again after five minutes, or wait for the schedule |
 | The log warns that a removal was withheld | The new document dropped more than half of a list, so nothing was removed from it. It still counts as refreshed, and every result over it says that a match may be a party no longer listed | Check the source URL and the document. If the delisting is real, [reload the lists](#reload-the-lists-from-nothing) |
 | GLEIF failed part way | `leiAsOf` has not moved | Run `refresh` again; it starts from the same point |
 | `refresh` says GLEIF cannot be caught up from delta files | GLEIF is unchanged. The last load is more than a month old, or was never recorded | Run `init` |
