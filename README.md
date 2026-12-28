@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/sanctions-screening-mcp-server</h1>
-  <p><b>Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.</b>
+  <p><b>Screen names and identifiers against OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export-control lists and against forced-labor, military-company, FinCEN, and development-bank lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.</b>
   <div>8 Tools • 3 Resources • 1 Prompt</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.9.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/sanctions-screening-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/sanctions-screening-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/sanctions-screening-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.9.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/sanctions-screening-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/sanctions-screening-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/sanctions-screening-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Sanctions and export-control screening over eleven lists plus the GLEIF LEI registry, matched offline against a local mirror. Screen a name or identifier for potential watchlist hits, resolve a company to its Legal Entity Identifier (LEI), and trace its accounting-consolidation relationships. Ships the `sanctions-screening-guide` agent skill (`skill://sanctions-screening-guide/SKILL.md`), which covers confirming an identity, finishing an ownership trace, and reading an uncertain result.
+Sanctions, export-control, and restricted-party screening over seventeen lists plus the GLEIF LEI registry, matched offline against a local mirror. Screen a name or identifier for potential watchlist hits, resolve a company to its Legal Entity Identifier (LEI), and trace its accounting-consolidation relationships. Ships the `sanctions-screening-guide` agent skill (`skill://sanctions-screening-guide/SKILL.md`), which covers confirming an identity, finishing an ownership trace, and reading an uncertain result.
 
 | Source codes | Lists |
 |:---|:---|
@@ -37,6 +37,14 @@ Sanctions and export-control screening over eleven lists plus the GLEIF LEI regi
 | `eu`, `uk`, `un` | EU, UK Sanctions List, UN Security Council |
 | `bis_el`, `bis_dpl`, `bis_uvl`, `bis_meu` | BIS Entity, Denied Persons, Unverified, Military End User |
 | `state_dtc`, `state_acn` | State ITAR Debarred, Nonproliferation Sanctions |
+| `eu_833` | Parties named in EU Regulation 833/2014: export, port, transaction, capital-market, and broadcasting restrictions |
+| `ca` | Consolidated Canadian Autonomous Sanctions List |
+| `dhs_uflpa` | UFLPA Entity List (Homeland Security): import restriction |
+| `dod_1260h` | Section 1260H Chinese military companies (Defense): procurement restriction |
+| `fincen_sm` | FinCEN special measures, final and proposed: limits on US financial institutions |
+| `mdb_debarred` | Development bank debarments (IDB, World Bank, ADB, EBRD, AfDB): barred from bank-financed contracts |
+
+The lists restrict different things: `eu_833`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` are not asset freezes, so a hit must be reported with the list it is on.
 
 The six BIS and State lists come from trade.gov's keyless Consolidated Screening List (CSL) download. That file also repeats Treasury entries, which are skipped because the OFAC lists are loaded from OFAC.
 
@@ -76,9 +84,10 @@ All three are also reachable through the tools, for clients that don't surface r
 
 ### `sanctions_screen_name` <sub>tool</sub>
 
-- One `name` in any script, up to 64 words and 1,024 characters. `sources` and `entityType` narrow the search; an entry whose list gives no type is always included. Up to 100 hits per page
+- One `name` in any script, up to 64 words and 1,024 characters. `sources` and `entityType` narrow the search; an entry whose list gives no type is always included. `entityType` also decides whether two separate letters are an acronym or a person's initials: set `organization` for a company typed as `B.P. Kwinana`. Up to 100 hits per page
 - `matchMode: "strict"` (the default) finds the exact name, then names holding every word, with spellings of one legal form treated as equal (`Ltd` and `Limited`). It also returns approximate matches from lists where it finds nothing. `"fuzzy"` looks for approximate matches on every list
 - Each hit names its list, program, designation date, the listed name that matched, and a `matchType` of `exact`, `strong`, or `approximate`. Approximate hits add the raw similarity `score` (0–1) and `queryTokenCoverage`, how many words of the query the match explains. `totalAvailableBasis: "lower_bound"` means more matches may exist
+- `ofacRemovals` holds entries OFAC has removed since 26 September 2022 that match `exact` or `strong`, never approximately, apart from `hits`: at most `limit`, on the first page, with `ofacRemovalsTotal`. A removal is not a clearance
 
 ---
 
@@ -87,12 +96,13 @@ All three are also reachable through the tools, for clients that don't surface r
 - One `value` as you hold it: an IMO number, SWIFT/BIC code, wallet address, passport, national ID, or any other number a list publishes. A label beside it is fine (`INN: 7831000122`). `type` limits the search to one category; leave it at `any` for tax and registration numbers, which have none
 - Matches are exact once spacing, case, and punctuation are set aside, and never approximate. A branch's SWIFT/BIC code finds its institution. A number a list prints only in its remarks is not found
 - Returns every matching designation, unpaged, with the identifiers that matched as the list publishes them, including any mark that a document is fraudulent, expired, or revoked (`validity`)
+- Entries OFAC has removed that published the identifier come back in `ofacRemovals`, apart from the hits
 
 ---
 
 ### `sanctions_get_designation` <sub>tool</sub>
 
-- `source` plus `entryId`, which takes the entry ID from a hit, the list's own reference number (UN `QDe.004`, EU `EU.27.28`, UK `14196`), or, on `uk` and `eu`, the UN reference number the entry implements. An unknown ID fails as `designation_not_found`, and a reference two entries share as `reference_ambiguous`
+- `source` plus `entryId`, which takes the entry ID from a hit, the list's own reference number (UN `QDe.004`, EU `EU.27.28`, UK `14196`), or, on `uk` and `eu`, the UN reference number the entry implements. An unknown ID fails as `designation_not_found`, with `data.removal` for an entry OFAC has removed, and a reference two entries share as `reference_ambiguous`. On every list but `ofac_*`, `eu`, `uk`, and `un`, an entry ID can change when the record is edited
 - Returns aliases, identifiers, addresses, birth details, nationalities, program, legal basis, dates, remarks, and what only some lists publish, such as a vessel's flag or the UK statement of reasons. The server does not read every published field, so a missing one does not show the list left it out
 - OFAC entries add `relationships`, their links to other OFAC parties, up to 100 per page
 
@@ -101,7 +111,7 @@ All three are also reachable through the tools, for clients that don't surface r
 ### `sanctions_list_designations` <sub>tool</sub>
 
 - Optional filters: `sources`, `program`, `identifierType`, and `designatedFrom` / `designatedTo`. Up to 100 designations per page
-- `program` takes one whole published program, such as `RUSSIA-EO14024`. Part of a name matches nothing, but the `notice` then lists the programs that contain it. Five of the six BIS and State lists publish no program
+- `program` takes one whole published program, such as `RUSSIA-EO14024`. Part of a name matches nothing, but the `notice` then lists the programs that contain it. Where the text is one list's whole program, only that list's entries match, and the `notice` lists the longer ones: `Russia` is Canada's program, `RUSSIA-EO14024` OFAC's. Five of the six BIS and State lists publish no program. What `program` holds differs by list: on `fincen_sm` it is the stage of the rulemaking, not whether the measure is in effect
 - The date filters use the designation date, which can be earlier than the day the list published the entry. Undated entries are left out and counted in the `notice`
 
 ---
@@ -132,7 +142,7 @@ All three are also reachable through the tools, for clients that don't surface r
 
 ### `sanctions_list_sources` <sub>tool</sub>
 
-- No input. Returns each list's record count, source URL, license, `lastHarvestedAt` (when this server last loaded it), and `publishedAt` (the publisher's date on the file, which can move when nothing in the list changed)
+- No input. Returns each list's record count, source URL, license, `lastHarvestedAt` (when this server last loaded it), and `publishedAt` (the publisher's date on the file, which can move when nothing in the list changed). `ofacRemovals` gives the dates the removal records cover and the change files not read yet
 - Works before any data is loaded: `sanctionsReady` and `leiReady` say what can be searched, and `lastRefresh` appears while a refresh is running or after one failed
 
 ---
@@ -209,7 +219,7 @@ For other clients, add this to the MCP config file:
 }
 ```
 
-`SANCTIONS_INIT_SKIP_GLEIF=1` loads the eleven lists alone, which is enough to screen names and identifiers. The three company tools (`sanctions_resolve_entity`, `sanctions_get_entity`, `sanctions_trace_ownership`) also need GLEIF: run `mirror init` without the variable, and expect hours and several gigabytes of disk. For updates, Docker, or a source build, see [Running the server](#running-the-server).
+`SANCTIONS_INIT_SKIP_GLEIF=1` loads the lists and OFAC's removals without GLEIF, which is enough to screen names and identifiers. The three company tools (`sanctions_resolve_entity`, `sanctions_get_entity`, `sanctions_trace_ownership`) also need GLEIF: run `mirror init` without the variable, and expect hours and several gigabytes of disk. For updates, Docker, or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
@@ -218,13 +228,20 @@ Every source is keyless, so nothing here is required.
 | Variable | Description | Default |
 |:---|:---|:---|
 | `SANCTIONS_MIRROR_PATH` | Path of the sanctions database. GLEIF goes beside it, as `sanctions.gleif.db`. | `$XDG_DATA_HOME/sanctions-screening-mcp-server/sanctions.db`, or under `~/.local/share` when `XDG_DATA_HOME` is unset |
-| `SANCTIONS_INIT_SKIP_GLEIF` | Set to `1` to have `mirror init` load the eleven lists without GLEIF. | unset |
+| `SANCTIONS_INIT_SKIP_GLEIF` | Set to `1` to have `mirror init` load everything but GLEIF. | unset |
 | `SANCTIONS_REFRESH_SKIP_GLEIF` | Set to `1` to have `mirror refresh` and the scheduled refresh update the lists without GLEIF. | unset |
 | `SANCTIONS_REFRESH_CRON` | Schedule for the automatic refresh, on the HTTP transport only. | `0 4 * * *` |
 | `SANCTIONS_FUZZY_MIN_SCORE` | Lowest similarity score an approximate match may have when the call sets no `minScore`. | `0.85` |
 | `SANCTIONS_NORMALIZE_INPUTS` | Accept lowercase LEIs and reduce oversized page limits to the maximum. `false` rejects both, though `sanctions_trace_ownership` always reduces its `limit`. | `true` |
 | `OFAC_SDN_URL`, `OFAC_CONSOLIDATED_URL`, `EU_FSF_URL`, `UK_SANCTIONS_URL`, `UN_SC_URL` | Download URL of one list's XML file. | the publisher's URL |
 | `CSL_URL` | Download URL of the trade.gov file that holds all six BIS and State lists. | the publisher's URL |
+| `EU_PUBLICATIONS_BASE_URL` | Base URL of the EU Publications Office, for the text of Regulation 833/2014 (`eu_833`). | `https://publications.europa.eu` |
+| `CA_SANCTIONS_URL` | Download URL of Canada's XML file (`ca`). | the publisher's URL |
+| `DHS_UFLPA_URL` | URL of the UFLPA Entity List page. | the publisher's URL |
+| `DOD_1260H_URL` | Federal Register API search URL for the section 1260H notices. | the publisher's URL |
+| `FINCEN_SM_URL` | URL of the FinCEN special measures page. | the publisher's URL |
+| `MDB_DEBARRED_URL` | URL of the IDB's JSON dataset of debarments. | the publisher's URL |
+| `OFAC_CHANGES_URL` | Base URL of OFAC's change-file archive. | `https://sanctionslistservice.ofac.treas.gov/changes` |
 | `GLEIF_GOLDEN_COPY_BASE_URL` | Base URL of the GLEIF download API. | `https://goldencopy.gleif.org` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
@@ -234,6 +251,8 @@ Every source is keyless, so nothing here is required.
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log the arguments and result of each failed tool call. Redaction goes by key name, so a secret inside a free-form value is kept. | `false` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
+
+`CA_SANCTIONS_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` also take the `file:` address of a saved copy. Replace the copy before each refresh: the server cannot tell how old it is, and dates the list by the refresh.
 
 See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
 
@@ -251,8 +270,8 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 | Command | Purpose |
 |:---|:---|
-| `mirror init` | Download and index the eleven lists, then GLEIF. An interrupted run starts over |
-| `mirror refresh` | Reload the lists, then apply GLEIF's changes since the last load |
+| `mirror init` | Download and index the lists and OFAC's removals, then GLEIF. An interrupted run starts over, except the removals, which resume |
+| `mirror refresh` | Reload the lists, read what OFAC has removed since, then apply GLEIF's changes since the last load |
 | `mirror verify` | Report what is loaded, how many records, and how current each list is |
 | `mirror seed` | Load a few invented records for a smoke test. Refuses a database that holds real data |
 
@@ -264,13 +283,13 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 The commands and the server read the same `SANCTIONS_MIRROR_PATH`, so they find the same files from any directory. An HTTP server refreshes itself on `SANCTIONS_REFRESH_CRON`. A stdio server does not, so schedule `mirror refresh` yourself, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you never loaded GLEIF.
 
-If a list fails to download, the rest still load and the command exits 1. After a first load, nothing can be screened until every list has loaded: run `mirror refresh`, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF.
+If a list fails to download, the rest still load and the command exits 1. After a first load, nothing can be screened until the OFAC, EU, UK, UN, BIS, and State lists have all loaded; a failure on one of the other six does not block screening, and results name the list that was not searched. Run `mirror refresh` to retry, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF. Under Bun, the Docker image included, Canada's host can close the connection, so `ca` fails while every other list loads: download the file with `curl` and set `CA_SANCTIONS_URL` to its `file:` address, again before each refresh.
 
 After upgrading the server, run `mirror refresh` once so the stored records gain any fields the new version reads. [docs/mirror.md](./docs/mirror.md) covers older versions, failed sources, rollbacks, and disk use.
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install**:
 
@@ -339,9 +358,16 @@ The server redistributes open data from these sources:
 |:---|:---|:---|
 | OFAC SDN and Consolidated lists | US Department of the Treasury, Office of Foreign Assets Control | US Government public domain |
 | BIS Entity, Denied Persons, Unverified, Military End User; State ITAR Debarred and Nonproliferation Sanctions | US Departments of Commerce and State, via [ITA CSL](https://www.trade.gov/consolidated-screening-list) | US Government public domain; [ITA terms](https://developer.trade.gov/terms-of-service) |
-| EU Consolidated Financial Sanctions List | European Commission / EEAS | Freely redistributable |
+| EU Consolidated Financial Sanctions List | European Commission / EEAS | Reuse permitted with acknowledgement of the source: © European Union |
 | UK Sanctions List (UKSL) | UK Foreign, Commonwealth & Development Office | [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/) (attribution required) |
 | UN Security Council Consolidated List | United Nations Security Council | Freely redistributable |
+| Regulation (EU) No 833/2014, consolidated text | European Union | [CC BY 4.0](https://eur-lex.europa.eu/content/legal-notice/legal-notice.html): © European Union, https://eur-lex.europa.eu. This server divided the annexes into entries. Only the Official Journal of the European Union is authentic |
+| Consolidated Canadian Autonomous Sanctions List | Global Affairs Canada | [Open Government Licence – Canada](https://open.canada.ca/en/open-government-licence-canada): Contains information licensed under the Open Government Licence – Canada. |
+| UFLPA Entity List | US Department of Homeland Security | US Government public domain |
+| Section 1260H notices | US Department of Defense, in the Federal Register | US Government public domain |
+| FinCEN special measures | Financial Crimes Enforcement Network | US Government public domain |
+| Development bank debarments | Inter-American Development Bank | CC BY 4.0: Inter-American Development Bank, et al. (2026). Dataset of Sanctioned firms and individuals. IDB Open Data. https://doi.org/10.60966/7pfpgt0f. This server divided some titles into names and numbers |
+| OFAC change files (removed entries) | US Department of the Treasury, Office of Foreign Assets Control | US Government public domain |
 | GLEIF LEI data (Level 1 + Level 2) | Global Legal Entity Identifier Foundation | [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) |
 
 The UK Sanctions List replaced the OFSI Consolidated List, which closed on 28 January 2026.

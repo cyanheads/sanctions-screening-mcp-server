@@ -1,16 +1,17 @@
 ---
 name: sanctions-screening-guide
-description: Gates and identifier chains for the sanctions_* tools over OFAC, EU, UK, UN, BIS, and State Department lists and the GLEIF company registry. Covers confirming that a match is the right party, what an empty result proves, picking a company's LEI, finishing an ownership trace, and wording a finding. Use when screening a person, company, vessel, or wallet, or vetting a counterparty and its corporate parents.
+description: Gates and identifier chains for the sanctions_* tools over OFAC, EU, UK, UN, BIS, State Department, Canadian, and other restricted-party lists and the GLEIF company registry. Covers confirming that a match is the right party, what an empty result proves, picking a company's LEI, finishing an ownership trace, and wording a finding. Use when screening a person, company, vessel, or wallet, or vetting a counterparty and its corporate parents.
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
 
-- Eleven OFAC, EU, UK, UN, BIS, and State Department lists, as they stand now. A delisted party drops out at the next refresh, so these tools cannot say whether someone used to be listed.
-- Not covered: politically exposed persons, adverse media, and lists from other governments.
+- Seventeen lists, as they stand now: OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export controls, EU Regulation 833/2014, UFLPA, Section 1260H, FinCEN special measures, and development-bank debarments.
+- An entry leaves its list at the next refresh. For OFAC removals published since 26 September 2022, `ofacRemovals` still shows it. For every other list, these tools cannot say whether someone used to be listed.
+- Not covered: politically exposed persons, adverse media, and lists these seventeen leave out.
 - Company records and corporate parents come from GLEIF, which holds only entities with a Legal Entity Identifier (LEI). Some listed companies have none: Transneft is on the OFAC and UK lists, while GLEIF has only a record for Transneft Invest. Screen those by name and identifier alone.
 - Results feed a person's review. A hit is a candidate to verify at the official source, and an empty result is never a clearance.
 
@@ -24,7 +25,7 @@ metadata:
 | LEI | `sanctions_resolve_entity`, a `successors` entry, or a node or boundary of a trace | `sanctions_get_entity`, `sanctions_trace_ownership` |
 | Passport, tax, registration, IMO, SWIFT/BIC, or wallet number | The user, or a designation record | `sanctions_screen_identifier` |
 
-Entry IDs on the BIS and State lists can change when a record is edited. If a saved one is not found, screen the name again; the party has not necessarily been delisted.
+Entry IDs can change when a record is edited, on every list but `ofac_*`, `eu`, `uk`, and `un`. If a saved one is not found, screen the name again; the party has not necessarily been delisted.
 
 ## Gates
 
@@ -41,6 +42,13 @@ Entry IDs on the BIS and State lists can change when a record is edited. If a sa
 ### Before describing what a match means
 
 - Name the list and the program with every hit instead of calling the party "sanctioned". The lists restrict different things. A BIS entry restricts exports, not assets. An OFAC Consolidated entry can be narrower than an asset freeze: Huawei Technologies is there under `CMIC-EO13959`, which restricts trading in its securities.
+- Never call an entry on these five lists sanctioned. Say what the list does:
+  - `eu_833`: export, port, transaction, capital-market, or broadcasting restrictions under the annex the hit names. Many also reach companies a listed party owns; the cited article says which. Verify in the Official Journal, since the consolidated text read here has no legal effect.
+  - `dhs_uflpa`: an import restriction on the company's goods.
+  - `dod_1260h`: a restriction on US Defense Department procurement. The date is when the current notice was published, not when the company was first listed. The grounds are on the parent's record, so open the parent from a subsidiary.
+  - `fincen_sm`: limits on what US financial institutions may do with the institution. `program` is the published stage (`Finding`, `Notice of Proposed Rulemaking`, or `Final Rule`), not whether the measure is in effect; the linked notice has the effective date.
+  - `mdb_debarred`: barred from bank-financed contracts when the measure was published. Never call the debarment active: the end date (`To`) may have passed, and an entry can be a letter of reprimand.
+- Treat an OFAC entry in `ofacRemovals` as removed, never as cleared. OFAC also deletes duplicates of entries it keeps and lists some parties again. Read the change file it links, and look for the same party under another entry ID.
 - Check `features` and `remarks` on the full record for the terms, such as an OFAC directive. Published end dates and order flags are the list's own text, so do not turn one into a legal conclusion.
 - Leave an `unknown` entity type unknown. The BIS and State lists often omit it.
 
@@ -49,6 +57,9 @@ Entry IDs on the BIS and State lists can change when a record is edited. If a sa
 - Write "no match on these lists as of this date", with the names and numbers you searched. Never write "clear". Take the dates from `sanctions_list_sources`.
 - Read `notice` on every result, hits included. It names each list that is behind, was never loaded, was read by an older version of the server, or kept entries that its latest document dropped (so a hit on that list may be a party no longer listed). Carry those gaps into the answer.
 - Search each name separately: legal, former, and trading names. Pass the name alone, without titles or job descriptions, because strict matching needs every word.
+- Search a company typed as two separate letters and a word (`B.P. Kwinana`) again with `entityType: organization`, or with the letters joined (`BP Kwinana`). Otherwise they can be read as a person's initials, which finds nothing by those letters.
+- A miss does not cover what a list leaves out. `mdb_debarred` omits other banks' debarments of a year or less, those the IDB does not enforce, and every other bank, so it never shows "not debarred". `eu_833` misses amendments made after its `publishedAt`, the date of the consolidated text, and parties the regulation names only in an article, such as the Russian Direct Investment Fund. `ca` holds the listings under Canada's two autonomous sanctions acts, not its listed terrorist entities or its United Nations measures. `dhs_uflpa` and `dod_1260h` cover companies they do not name, and `fincen_sm` omits affiliates named only in an order.
+- Before saying OFAC never removed an entry, check `ofacRemovals` in `sanctions_list_sources`: the dates covered, and the change files not read yet.
 - Search a name from another script in both scripts. Only the Russian alphabet is converted to Latin letters for matching, so an Arabic or Chinese name reaches just the spellings a list publishes.
 - Do not count an empty hit list beside `screeningStatus: not_ready` as a search. The company record loaded, but the sanctions lists did not.
 - Search both the name and the number. An entry can match on one list by number and on another only by name: Rosneft's registration number finds its OFAC entry, while its UK and BIS entries turn up by name.
@@ -94,6 +105,6 @@ A company record returns up to 25 hits and a trace node up to 10. When either sa
 
 ### Browse by program or date
 
-- Guess a program name and read the `notice`. When nothing matches exactly, it lists the published names that contain your text: `Russia` leads to `RUSSIA-EO14024`, among others. The BIS lists and State's debarred list publish no program.
+- Guess a program name and read the `notice`. When nothing matches exactly, it lists the published names that contain your text. When one list has that name, only its entries come back, and the `notice` lists the longer names: `Russia` returns Canada's entries and names `RUSSIA-EO14024`, among others. Browse each one you need. The BIS lists and State's debarred list publish no program. On other lists `program` holds an annex, country, section, rulemaking stage, or bank.
 - A date window covers designation dates, so it is not a full record of what a list added. Report the entries the `notice` counts as undated.
 - `publishedAt` dates the publisher's file. It does not show that the list changed that day, since the UN file is regenerated daily.

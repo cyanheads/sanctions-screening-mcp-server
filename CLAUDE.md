@@ -2,9 +2,9 @@
 
 **Server:** sanctions-screening-mcp-server
 **Version:** 0.9.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (via the framework)
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (via the framework)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -13,7 +13,7 @@
 
 ## What This Server Is
 
-Screens names and identifiers against eleven sanctions and export-control lists, and resolves companies through the GLEIF legal-entity registry, all from a local mirror. The lists are OFAC SDN and Consolidated; EU; UK; UN; BIS Entity, Denied Persons, Unverified, and Military End User; and State ITAR Debarred and Nonproliferation Sanctions. GLEIF supplies LEIs and accounting-consolidation parents and subsidiaries, never beneficial owners.
+Screens names and identifiers against seventeen lists, and resolves companies through the GLEIF legal-entity registry, all from a local mirror. The lists are OFAC SDN and Consolidated; EU; UK; UN; BIS Entity, Denied Persons, Unverified, and Military End User; State ITAR Debarred and Nonproliferation Sanctions; EU Regulation 833/2014 (`eu_833`); Canada (`ca`); the UFLPA Entity List (`dhs_uflpa`); Section 1260H (`dod_1260h`); FinCEN special measures (`fincen_sm`); and development-bank debarments (`mdb_debarred`). `eu_833`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` are not asset freezes, so no text calls their entries sanctioned, or a debarment active. Both screens and the designation lookup also report entries OFAC has removed, apart from the listed ones. GLEIF supplies LEIs and accounting-consolidation parents and subsidiaries, never beneficial owners.
 
 `docs/design.md` records what was decided and why; `docs/mirror.md` covers loading, refreshing, and upgrading the data. Three things every edit preserves:
 
@@ -33,6 +33,9 @@ Specific to this server:
 - **Dates mean what their field says.** `sanctionsAsOf` is the last local refresh in which every list harvested, `lastHarvestedAt` one list's own last harvest, and `publishedAt` the publisher's date on that document, not when the list changed. Absent means unknown, not stale.
 - **Ownership pages hold exactly `limit` records** (nodes, then edges, then boundaries), except the last. A cursor is bound to its query and topology, and one with a key the server did not write is invalid. `complete` covers loaded accounting-consolidation data only.
 - **Bump the version that makes stored data rebuild.** A parser change that fills a field left empty before appends to `PARSER_ADDITIONS` (`source-harvest.ts`). A change to the identifier table, classification, or key rules bumps `IDENTIFIER_STAMP_VERSION` (`identifier-index.ts`); one to the name index bumps `NAME_STAMP_VERSION` (`screening-service.ts`).
+- **A change to how OFAC change files are read** (`ofac-change-files.ts`) sets every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
+- **Removed entries never go in `designation` or `name`** (`ofac-removal-store.ts`): every release reads those as current listings. Say that OFAC removed an entry, never that a party was cleared.
+- **The six small documents are read whole** (`document-ingest.ts`): a reader fails the list, before it yields, on a layout it does not know. None publishes an entry ID, so `entryKey` makes one, and a change to it renames every entry.
 - **A new `designation` column needs a migration that adds the column, then its index** (`schema.ts`). Listed in the spec's `indexes`, the index would fail to open a mirror an earlier release wrote. `name_fts` keeps its one-column shape, which earlier releases read after a rollback.
 - **Escape upstream text in `format()`**, with `escapeMarkdownInline`, never in the handler: `structuredContent` carries every string as published.
 
@@ -71,6 +74,7 @@ Read the closest existing file before you write a new one. Paths are under `src/
 ### Settings
 
 - **A new variable** goes in `ServerConfigSchema` and in the name map passed to `parseEnvConfig`, which makes errors name the variable. Then add it to `.env.example`, the README table, and the manifests ([Bundling](#bundling)). `SANCTIONS_INIT_SKIP_GLEIF` and `SANCTIONS_REFRESH_SKIP_GLEIF` are the exceptions: they are read where they are used, and only `1` turns them on.
+- **Every source has a URL override** in `ServerConfigSchema`. Those of `ca`, `dhs_uflpa`, `fincen_sm`, and `mdb_debarred` also take a `file:` address, which `sanctions_list_sources` reports as the publisher's own (`sourceUrls()`). `eu_833` has a base URL, and the 1260H search only names the notices to fetch, so one saved file replaces neither.
 - **Booleans use `z.stringbool()`.** `z.coerce.boolean()` reads `"false"` as true.
 - **Call `getServerConfig()` from `setup()` or a command, never while a module loads.** A bad value then prints the framework's startup message instead of a stack trace.
 - **The default mirror path stays absolute.** The server and the `mirror` commands start in different directories and must find the same file. The Docker image sets its own path, on the volume.
@@ -155,6 +159,12 @@ src/
     # Loading
     sanctions-ingest.ts             # One reader per list
     csl-ingest.ts                   # The shared trade.gov download behind six lists
+    document-ingest.ts              # What the lists read whole share: fetch, checks, entry keys
+    {eu833,ca,uflpa,dod-1260h,fincen,mdb}-ingest.ts  # Their readers, one each
+    html-page.ts, published-name.ts # Web-page trees; a company cell's names and subsidiaries
+    ofac-change-files.ts            # Reads one change file for the entries it removes
+    ofac-removals-sync.ts           # Loads the change-file archive
+    ofac-removal-store.ts           # Removal tables, ledger, and reads
     gleif-ingest.ts                 # GLEIF file reader
     gleif-sync.ts                   # Full GLEIF load, and deltas from a checkpoint
     ingest-validation.ts            # Which records are rejected, and the tally
@@ -218,10 +228,10 @@ Run scripts with `bun run <name>`.
 | `devcheck` | The gate: lint, format, types, security, definitions, packaging, and docs, skills, and changelog sync |
 | `test` / `test:coverage` | The Vitest suite. Use `bun run test`; bare `bun test` bypasses Vitest |
 | `format` / `format:unsafe` | Apply Biome's safe fixes; also the unsafe ones, which can change behavior, so review the diff |
-| `lint:mcp` / `lint:packaging` | Check the MCP definitions; check the manifests, bundle, and published skill |
+| `lint:mcp` / `lint:packaging` | Check the MCP definitions; check the manifests, bundle, and published skill, and that the framework and the OpenTelemetry SDK load one `@opentelemetry/api` version |
 | `start` / `start:stdio` / `start:http` | Run the built server |
-| `mirror:init` | Load the eleven lists, then GLEIF. Takes hours, and an interrupted run starts over. A list that fails does not stop the rest, but the command exits 1. `SANCTIONS_INIT_SKIP_GLEIF=1` loads the lists alone |
-| `mirror:refresh` | Reload the lists, dropping what each no longer publishes, then apply GLEIF deltas. Fails and names `mirror init` when a GLEIF gap is too old for deltas. `SANCTIONS_REFRESH_SKIP_GLEIF=1` leaves GLEIF alone |
+| `mirror:init` | Load the lists and OFAC's removals, then GLEIF. Takes hours, and an interrupted run starts over, except the removals, which resume. A list that fails does not stop the rest, but the command exits 1. `SANCTIONS_INIT_SKIP_GLEIF=1` leaves GLEIF out |
+| `mirror:refresh` | Reload the lists, dropping what each no longer publishes, read new OFAC change files, then apply GLEIF deltas. Fails and names `mirror init` when a GLEIF gap is too old for deltas. `SANCTIONS_REFRESH_SKIP_GLEIF=1` leaves GLEIF alone |
 | `mirror:verify` | Report readiness, record counts, each list's dates, and the GLEIF checkpoint |
 | `mirror:seed` | Load invented records for a smoke test. Refuses a mirror that holds real data |
 | `audit:fix` / `audit:refresh` | Upgrade vulnerable packages within their ranges. `audit:refresh` deletes `bun.lock` and re-resolves everything, the framework included: a last resort, after `audit:fix`, `bun update <name>`, and `bun dedupe` |
@@ -287,7 +297,7 @@ import { getScreeningService } from '@/services/screening/screening-service.js';
 ## Checklist
 
 - [ ] Zod schemas: every field has `.describe()` and a type JSON Schema can express, with no `.transform()` in `output`
-- [ ] Optional inputs accept the empty string a form-based client sends, as `jurisdiction` does in `resolve-entity.tool.ts`
+- [ ] A new optional input has a row in `tests/integration/blank-optional-inputs.test.ts`: the empty string a form-based client sends reads as left out. Declare enums, patterns, and ranges plainly, since the framework unsets a `''` they refuse on a `readOnlyHint: true` tool. Where the schema accepts `''`, as `program` does, the handler reads it
 - [ ] `format()` renders everything `structuredContent` carries, since clients read one or the other
 - [ ] The screening-aid framing is in the description and the output: a hit is a candidate to verify, an empty result is not a clearance
 - [ ] Nothing returned is inferred: no fact filled in for a field the source left out, no score that is not a raw measurement

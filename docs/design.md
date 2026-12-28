@@ -1,6 +1,6 @@
 # sanctions-screening-mcp-server design
 
-This server screens names and identifiers against eleven sanctions and export-control lists, and resolves companies through the GLEIF legal-entity registry. It answers every request from a local SQLite mirror.
+This server screens names and identifiers against seventeen lists (sanctions, export controls, and other restricted-party lists), and resolves companies through the GLEIF legal-entity registry. It answers every request from a local SQLite mirror.
 
 This document records what was decided and why, for someone about to change it. [mirror.md](mirror.md) covers loading, refreshing, and upgrading the data. The [README](../README.md) describes the tools. Measurements name the lists they were taken on; the 2026-10-03 lists held 102,467 names.
 
@@ -25,6 +25,8 @@ All sources are free bulk downloads that need no key. One local index makes it p
 
 The two mirrors are separate files, `sanctions.db` and `sanctions.gleif.db`. The framework keeps one sync state per database, and the two have different lifecycles.
 
+`sanctionsReady` is true once a refresh has loaded every list, or once these eleven each have a harvest on record: the two OFAC lists, EU, UK, UN, and the six BIS and State lists. The other six can fail without holding it back, since they are kept as pages, notices, and files whose layout can change in a way only a new release can follow, so one of them must not keep a new installation from screening the rest. A result over a list with no entries says it was not searched.
+
 ### Sanctions lists and GLEIF share one server
 
 An LEI tells two companies of the same name apart and leads to their parents and subsidiaries, which can then be screened. `sanctions_trace_ownership` with `screenNodes: true` does both in one call. A GLEIF parent is a company that consolidates the entity in its accounts. GLEIF never names the people who own it.
@@ -38,15 +40,26 @@ The data belongs to its publishers, so no tool writes. Results are records to re
 | Codes | List | Default file | License |
 |:--|:--|:--|:--|
 | `ofac_sdn`, `ofac_consolidated` | OFAC SDN and Consolidated lists | [`SDN_ADVANCED.XML`](https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN_ADVANCED.XML), [`CONS_ADVANCED.XML`](https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/CONS_ADVANCED.XML) | US government public domain |
-| `eu` | EU Consolidated Financial Sanctions List | [`xmlFullSanctionsList_1_1`](https://webgate.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw) | Freely redistributable |
+| `eu` | EU Consolidated Financial Sanctions List | [`xmlFullSanctionsList_1_1`](https://webgate.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw) | Reuse permitted with acknowledgement of the source: © European Union |
 | `uk` | UK Sanctions List (FCDO) | [`UK-Sanctions-List.xml`](https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.xml) | Open Government Licence v3.0, attribution required |
 | `un` | UN Security Council Consolidated List | [`consolidated.xml`](https://scsanctions.un.org/resources/xml/en/consolidated.xml) | Freely redistributable |
 | `bis_el`, `bis_dpl`, `bis_uvl`, `bis_meu`, `state_dtc`, `state_acn` | BIS Entity, Denied Persons, Unverified, and Military End User lists; State ITAR Debarred and Nonproliferation Sanctions | trade.gov [Consolidated Screening List](https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated.json) (CSL), one JSON file | US government public domain, under the [ITA terms](https://developer.trade.gov/terms-of-service) |
+| `eu_833` | Parties named in the annexes of [Regulation (EU) No 833/2014](https://eur-lex.europa.eu/eli/reg/2014/833/oj): export, port, transaction, capital-market, and broadcasting restrictions, not asset freezes | The newest consolidated text, XHTML from the [Publications Office](https://publications.europa.eu) | [CC BY 4.0](https://eur-lex.europa.eu/content/legal-notice/legal-notice.html): © European Union, https://eur-lex.europa.eu. The server divides the annexes into entries. Only the Official Journal is authentic |
+| `ca` | Consolidated Canadian Autonomous Sanctions List | [`sema-lmes.xml`](https://www.international.gc.ca/world-monde/assets/office_docs/international_relations-relations_internationales/sanctions/sema-lmes.xml) | [Open Government Licence – Canada](https://open.canada.ca/en/open-government-licence-canada): Contains information licensed under the Open Government Licence – Canada. |
+| `dhs_uflpa` | UFLPA Entity List (Homeland Security): an import restriction | The [web page](https://www.dhs.gov/uflpa-entity-list) | US government public domain |
+| `dod_1260h` | Section 1260H Chinese military companies (Defense): a procurement restriction | Notices found through the [Federal Register API](https://www.federalregister.gov/developers/documentation/api/v1) | US government public domain |
+| `fincen_sm` | FinCEN special measures, final and proposed: limits on US financial institutions | The [special measures page](https://www.fincen.gov/resources/statutes-and-regulations/special-measures/) | US government public domain |
+| `mdb_debarred` | Development bank debarments (IDB, World Bank, ADB, EBRD, AfDB): barred from bank-financed contracts, not sanctions | The IDB's [open dataset](https://data.iadb.org/dataset/dataset-of-sanctioned-firms-and-individuals), as JSON | CC BY 4.0: Inter-American Development Bank, et al. (2026). Dataset of Sanctioned firms and individuals. IDB Open Data. https://doi.org/10.60966/7pfpgt0f. The server divides some titles into names and numbers |
+| OFAC removals | Entries OFAC has removed since 26 September 2022 | OFAC's [change files](https://sanctionslist.ofac.treas.gov/Home/DeltaFileArchive) | US government public domain |
 | GLEIF | Level 1 entities (`lei2`), Level 2 relationships (`rr`), reporting exceptions (`repex`) | [Golden Copy API](https://goldencopy.gleif.org), zipped XML, published three times a day | CC0 1.0 |
 
 The EU token is a fixed part of a public path, not a credential. Every URL can be overridden, for tests and for restricted networks.
 
 This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration. The ITA asks users to verify CSL candidates against the agency lists and the Federal Register.
+
+### The lists restrict different things
+
+`eu_833`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` are not asset freezes: they restrict trade, imports, procurement, transactions, or bank-financed contracts. Their labels say so, and every hit names its list, so that no entry on them is passed on as a sanctioned party.
 
 ### The UK source is the UK Sanctions List
 
@@ -74,17 +87,17 @@ The primary key `id` is `{source}:{source_entry_id}`.
 
 | Column | Contents |
 |:--|:--|
-| `source` | One of the eleven codes above |
-| `source_entry_id` | The list's own entry ID |
+| `source` | One of the seventeen list codes above |
+| `source_entry_id` | The list's own entry ID, or for a list that publishes none, a key made from what the entry publishes |
 | `entity_type` | `person`, `organization`, `vessel`, `aircraft`, or `unknown` |
 | `primary_name` | As published. For the EU, see [below](#the-eu-primary-name-is-chosen-by-script) |
 | `normalized_name` | The folded primary name, indexed for full-text search |
-| `program` | The sanctions program or regime. Several are joined with `, ` on OFAC and `; ` on CSL |
-| `legal_basis` | The instrument, as published, several joined with `; `. Null for UN and CSL |
+| `program` | What the list published the entry under: a sanctions program or regime (OFAC, EU, UK, UN, CSL), the annex and its measure (`eu_833`), the country or regulation (`ca`), the sections (`dhs_uflpa`), `Section 1260H`, the stage of the rulemaking (`fincen_sm`), or the bank's `Source` value (`mdb_debarred`). Several are joined with `, ` on OFAC and `; ` on CSL and `dhs_uflpa` |
+| `legal_basis` | The instrument, as published, several joined with `; `. On `eu_833`, the regulation and the article the annex cites. Null for UN, CSL, and the other five lists from `ca` to `mdb_debarred` |
 | `designation_date` | The date the source gives the designation, never an update or regulation date. Null when unpublished |
 | `reference_number` | The list's published reference number: UN `REFERENCE_NUMBER`, EU `euReferenceNumber`, UK `OFSIGroupID`. Null elsewhere |
 | `un_reference_number` | The UN reference a UK or EU entry implements, as published. Null elsewhere |
-| `payload` | Aliases, identifiers, addresses, dates of birth, nationalities, features, remarks, `lastUpdated` (UK, UN), and the UK's `statementOfReasons`, `parentCompanies`, and `subsidiaries` |
+| `payload` | Aliases, identifiers, addresses, dates of birth, nationalities, features, remarks, `lastUpdated` (UK, UN), the UK's `statementOfReasons`, and `parentCompanies` and `subsidiaries` (UK, `dod_1260h`) |
 
 Folding decomposes a name (NFKD), drops accents and other combining marks, lowercases it, turns `ς` into `σ`, drops the Arabic tatweel, and replaces every run of characters that are not letters or digits with one space. Letters of every script survive. The Spacing Modifier Letters block counts as punctuation, because its characters stand in for apostrophes.
 
@@ -146,9 +159,92 @@ Folding decomposes a name (NFKD), drops accents and other combining marks, lower
 | Addresses, nationalities, births | `addresses`; `nationalities` and `citizenships`; `dates_of_birth` and `places_of_birth` as published |
 | Features | License requirement and policy, Federal Register notice, standard order, end date, country, source URLs, title, and vessel type, flag, owner, and tonnage |
 
+**EU Regulation 833/2014 (`eu_833`)**
+
+An annex is read when the first line under its title says it lists legal persons, vessels, or ports, so one that an amendment adds or fills needs no release.
+
+| Stored | From |
+|:--|:--|
+| Entry ID | Annex, part, and item number (`annex-xlii-7`), or the name where the annex numbers nothing (`annex-xiv-bank-otkritie`) |
+| Primary name, aliases | The name cell up to its first label; labelled lines such as `Local name` and `A.k.a`, divided at `;`; `(formerly …)` or `(ex …)` as `fka` |
+| Type | `vessel` for a list of vessels; `organization` where the heading names legal persons only; `unknown` where it also covers natural persons or lists ports |
+| Program, legal basis | The annex with its measure (`Annex XLII: port access and services ban`), or its number alone where the measure is unknown; the regulation and the article the heading cites |
+| Designation date | `Date of listing`, which only Annex IV has |
+| Identifiers, addresses | The `IMO number` column; phone numbers, websites, email addresses, registration numbers, and addresses from `Identifying information` |
+| Features | The part of the annex, every other column under its title, and every other labelled detail. `Date of application` and `Entry into force` stay features: a ban can start months after the listing |
+| `publishedAt` | The date of the consolidated text |
+
+Measures by annex: III, V, VI, XII, and XIII restrict capital-market access and lending; IV bans exports of dual-use and Annex VII goods and technology; XV is a broadcasting ban; XLII a port access and services ban; XLVI a landing and overflight ban; XIV, XIX, XLIII to XLV, XLVII, XLIX, L, and LIV to LVI are transaction bans.
+
+The list fails when the text is cut or is another act or language, when Annex IV, XIV, XLII, XLIV, or XLV has no table or lacks a column the reader needs, when a row does not fit its columns, or when over 1% of vessels have no seven-digit IMO number.
+
+**Canada (`ca`)**
+
+| Stored | From |
+|:--|:--|
+| Entry ID | The English country or regulation, schedule, and item (`russia-1-part-2-904`) |
+| Primary name, type | `GivenName` and `LastName`: `person`. `EntityOrShip`: `vessel` when a ship column is filled, else `organization` |
+| Program, designation date | The English half of `Country`, which is never read as a nationality; `DateOfListing` |
+| Identifiers | `ShipIMONumber` as `IMO Number` when it is seven digits |
+| Births | A person's `DateOfBirthOrShipBuildDate`: `A or B` is two dates, a range an interval, other text stays |
+| Aliases | `Aliases`, divided as below, and `(also known as …)` or `(or …)` inside an entity's name |
+| Features | `Schedule`, `Item`, `TitleOrShipType`, a ship's `ShipBuildDate`, another value of `ShipIMONumber`, and `Aliases` or `EntityOrShip` as published where it was divided |
+
+Columns are known by the English half of their names, before the hyphen (`Country-Pays`). The file carries no date, so `publishedAt` stays absent. `Aliases` has no one way of dividing names. `;` and a language label (`Russian:`) always divide. `,` divides unless a lower-case word or a legal form follows, it stands inside brackets or quotes, or it inverts or respells a person's name. `and`, `or`, and `/` divide only between names in a non-Latin script, and `or` never in a person's. What is not divided is stored whole, where a strict screen still finds each name.
+
+**UFLPA Entity List (`dhs_uflpa`)**
+
+| Stored | From |
+|:--|:--|
+| Entry ID, primary name | The name, hyphenated (`cofco-sugar-holdings-co-ltd`); the name cell without its parentheses of other names |
+| Type | `organization` |
+| Program, designation date | The sections that list the company (`Section 2(d)(2)(B)(ii)`), joined with `; `; the earliest effective date |
+| Aliases | The parentheses that end the name cell |
+| Features | Each section's description, and its own effective date |
+| Remarks | The whole name cell, where the listing also covers unnamed subsidiaries or affiliates, or the cell states a number of aliases that was not met |
+| `publishedAt` | The page's `Last Updated` date |
+
+A company in several tables is one entry. A subsidiary that a row names is an entry of its own.
+
+**Section 1260H (`dod_1260h`)**
+
+| Stored | From |
+|:--|:--|
+| Entry ID, primary name | The name, hyphenated; the company's paragraph in the notice |
+| Type, program | `organization`; `Section 1260H` |
+| Designation date | The publication date of the notice that lists the company now. The list is reissued yearly, so this is not when it was first listed |
+| Features | The stated grounds, and the notice's link |
+| `parentCompanies`, `subsidiaries` | What the notice names. Each subsidiary is an entry of its own, and the grounds stay on the parent, since the notice states them only for it |
+| `publishedAt` | The date of the newest notice applied |
+
+**FinCEN special measures (`fincen_sm`)**
+
+| Stored | From |
+|:--|:--|
+| Entry ID, primary name | The name, hyphenated; the name cell |
+| Type | `unknown`: the table does not say what a row is |
+| Program, designation date | The latest stage with a date (`Finding`, `Notice of Proposed Rulemaking`, or `Final Rule`), and the first date in that column. The stage does not say whether the measure is in effect |
+| Features | Every date and link under its column name, with its note, and the row's footnote |
+| Remarks | The name cell, where it says more than the name and a short name |
+
+Rescinded rows are left out, and so are countries and classes of transactions, which are not parties to screen. A row that names two banks is two entries. The page carries no date, so `publishedAt` stays absent.
+
+**Development bank debarments (`mdb_debarred`)**
+
+| Stored | From |
+|:--|:--|
+| Entry ID | Bank, start date, and title, with a hash of the row's content when two rows share them. `_id` is assigned again with each upload |
+| Primary name, aliases, identifiers | `Title`, with only what it labels taken out: other and former names, tax and registration numbers, and the name in its own script |
+| Type | `Firm`: `organization`. `Individual`: `person`. Else `unknown` |
+| Program, designation date, nationality | `Source`; `From`; `Nationality` |
+| Features | `To`, `Tipo de sancion del BID`, `Prohibited Practice`, `Country`, `IDB Sanction Source`, `Other Name` (the deciding body, stored under `IDB Sanction Source`), and `Title` as published where it was divided |
+
+Rows equal in every column but `_id` are one entry. An entry whose end date has passed stays, so an entry is a published measure and not a statement that one is in force. The answer carries no date, so `publishedAt` stays absent.
+
 ### Rules every normalizer follows
 
 - **An entry needs an ID and a name.** One without either is dropped and counted in the log. An invented ID would change on every refresh. A name containing U+FFFD was damaged in decoding and is not used.
+- **A list that publishes no entry ID is keyed by what it publishes**: the name, or for `ca`, `eu_833`, and `mdb_debarred` the fields above. Case, accents, and punctuation do not change the key, except a period between digits. A rewritten name gets a new ID and the old one is removed, so every surface says the ID can change and that a miss shows no delisting.
 - **Absent stays absent.** A value with no letter or digit, or one that is only `N/A`, `na`, or `unknown`, is not stored. Names and country codes are exempt, because `Na` is a surname and `NA` is Namibia. An address country is never read as a nationality.
 - **Addresses** run from the most specific part to the country, joined with `, `.
 - **Dates of birth keep their published precision**, in ISO 8601: `1960-05-02`, `1960-05`, `1960`, or an interval such as `1955/1957` or `../1980`. `circa: true` marks a date the source calls approximate. Text with no ISO form, such as the UK's `15/08/19yy`, stays as published. CSL dates are not rewritten.
@@ -253,7 +349,23 @@ A `payload` field needs no migration. A new field read from a list does need an 
 
 Together they hold tens of thousands of entries, few enough to read again each time. A refresh stores every record anew, so a parser fix reaches a whole list at once.
 
-### Every source is streamed
+### The six small documents are read whole
+
+`eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` are each read and checked to the end before the first entry is stored. A harvest commits pages as they arrive, so a layout change found halfway through would leave part of a list behind; here it fails the list with nothing stored and nothing removed. A list also fails when it holds no entry, when two entries share an ID, or when over 1% of its records lack a key or a usable name.
+
+### The 1260H list is rebuilt from its notices
+
+The Defense Department publishes no data file. The list is the newest annual notice with every later notice about it applied in order, same-day notices in document order. A notice about the list, a paragraph, or a footnote that the reader does not know fails the list, because any of them could change who is listed.
+
+### An unknown FinCEN row is loaded
+
+The table does not mark which rows are countries or classes of transactions, so the known ones are named in `fincen-ingest.ts`. Any other row loads with type `unknown`: an extra entry does less harm than a missed bank.
+
+### The EU text is asked for at its own address
+
+The regulation's public address redirects to `http://`. A run asks SPARQL for the consolidated versions, takes the newest not dated in the future, requests that text's own path over the configured base URL, and fails on a redirect.
+
+### The large sources are streamed
 
 A parser that needs the whole document peaked at 12 to 16 times its size, about 15 GiB for a one-month GLEIF delta. The streaming path read the same file in about 150 MiB. It cuts complete records out of the text and hands each to the XML parser, which works because no record nests inside another of its name. OFAC publishes addresses and documents before the parties that refer to them, so those are kept as short strings while the parties are read, about 9.5 MiB for the SDN file of 2026-09-23. Programs, dates, and legal bases come after the parties. Until they are applied, a party keeps the values it had, so a harvest cut short does not blank them.
 
@@ -269,7 +381,7 @@ An entry that is still published but can no longer be read is deleted like a del
 
 ### One failed list does not stop the others
 
-A list that fails keeps its entries and deletes nothing. The remaining lists are still harvested, GLEIF is still refreshed, and the run then fails with every failed list named. GLEIF continues because a list that stays down for a month would otherwise push GLEIF past its longest delta. `sanctionsAsOf` moves only on a run in which every list succeeded.
+A list that fails keeps its entries and deletes nothing. The remaining lists are still harvested, GLEIF is still refreshed, and the run then fails with every failed list named. GLEIF continues because a list that stays down for a month would otherwise push GLEIF past its longest delta. `sanctionsAsOf` moves only on a run in which every list succeeded, so one failed list holds it for all of them, while each list's `lastHarvestedAt` still moves.
 
 ### A run finishes together with its indexes
 
@@ -282,6 +394,16 @@ The index rebuild and each list's outcome are written in one transaction, before
 ### Scheduled refreshes run in a child process
 
 SQLite writes are synchronous and would block the server's event loop. WAL mode lets the server keep reading while the child writes. On timeout or shutdown the child gets five seconds to finish, and is then killed. The server waits for it to exit before closing its own files. The schedule applies GLEIF deltas only and never starts a full load.
+
+### OFAC removals are read from the change files
+
+The lists say nothing of an entry once it is gone. OFAC's change files do: `action="remove"` on an `<entity>` means the entry left every OFAC list, and the element holds its record. The same attribute on one of its lists, names, or other values is a change to a listed entry and not a removal. A removal is dated by the file's publication date, not by the archive's upload time.
+
+`mirror init`, `mirror refresh`, and the scheduled refresh read the archive after the lists. Each file is read once, newest first, and marked read in the transaction that stores its removals, so an interrupted load goes on where it stopped and a cut file stores nothing. A file that fails is tried again by a later run, after those not yet tried. A run stops after three failures in a row, or after 30 minutes. An archive that cannot be read fails nothing: the lists are current without it, the run logs and reports it, and results over an OFAC list say what is missing. The archive's first publication is a copy of the lists, not a change, and is skipped. A change to how the files are read must set every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
+
+### Removed entries have their own tables
+
+Every release reads a row in `designation` or `name` as a current listing, including one the mirror is rolled back to. Removals are therefore stored in `ofac_removal`, `ofac_removal_name` (with its full-text index), and `ofac_removal_identifier`, with `ofac_change_file` and `ofac_change_check` as the load's ledger. No address, birth date, or nationality of a removed party is stored; the change file has them. An entry ID that is on an OFAC list is left out of every read, so the order of the two loads does not matter.
 
 ### GLEIF is refreshed from a checkpoint
 
@@ -308,6 +430,10 @@ A list harvested by an earlier release may lack fields this one reads. `source_h
 
 Vessel, payment, and wallet screening starts from a number. Passed to a name tool, a number matches nothing or unrelated names. `sanctions_screen_identifier` compares keys, so it has no score. It returns one hit per party and does not page: the most widely shared values on the 2026-09-25 lists, a phone number and a website, each appear on 12 designations.
 
+### A removed entry is shown beside the hits
+
+Both screens return entries OFAC has removed since 26 September 2022 in `ofacRemovals`, never counted in `hits`. They qualify by an `exact` or `strong` name, or an exact identifier, and never by an approximate match. The name screen shows the group on its first page only, at most `limit` entries with the total in `ofacRemovalsTotal`. `sanctions_get_designation` on a removed ID stays `designation_not_found`, with the removal in `data.removal`, because a success would read as a current listing. Every text says that OFAC removed an entry, never that a party was cleared: OFAC also deletes duplicates of entries it keeps.
+
 ### An OFAC party on both files is one hit
 
 OFAC publishes some parties in both files under one entry ID, 93 of them on the 2026-10-03 lists. As two hits they fill pages with copies: 10 pairs on the first page for `Sberbank`. The hit shows one record's fields, the SDN record on a tie, so every field belongs to its `source`, and `sources` names both lists. The records are not merged, because 77 of the 93 carry a different date in each file. The exceptions are fields that say what matched, which cover both records. Grouping happens when results are read, so each record can still be opened under its own list. Entries of different regimes are never grouped, since each is a separate designation.
@@ -322,7 +448,7 @@ Notices cite UN and EU entries by reference number (`QDe.004`, `EU.27.28`), not 
 
 ### A program filter matches whole programs
 
-Program names are long published strings, and `Russia` is part of several. Case, accents, and punctuation are ignored, but part of a name never matches. When nothing matches, the notice lists the published programs that contain the text, or every program if none does, because the next call needs the exact name.
+Program names are long published strings, and `Russia` is part of several. Case, accents, and punctuation are ignored, but part of a name never matches. When nothing matches, the notice lists the published programs that contain the text, or every program if none does, because the next call needs the exact name. When the text is one list's whole program and a word of others', the notice lists the longer ones: `Russia` is Canada's program, and without that a browse of it would read as if no other list had one.
 
 ### A date window counts what it cannot place
 
@@ -331,6 +457,10 @@ Program names are long published strings, and `Russia` is part of several. Case,
 ### Input aliases must have one meaning
 
 Callers send `query` for a name and `sourceEntryId` for `entryId`. These are declared as `inputAliases`, which leaves the advertised schema unchanged. A name with a second reading is rejected: `country` on `sanctions_resolve_entity` could mean the country of the headquarters, while the filter reads the legal jurisdiction.
+
+### An empty string leaves an optional input out
+
+Form-based clients send `""` for every field left empty, so every optional input reads it as omitted: the default applies, or the filter is off. The framework does this wherever a field's own schema refuses `""`, because every tool here is read-only. `program`, `designatedFrom`, `designatedTo`, `jurisdiction`, and `cursor` accept `""`, and their handlers read it the same way. Whitespace alone is still an error, except as a `cursor`, since a filter of spaces is more likely a mistake than an empty field. None of this depends on `SANCTIONS_NORMALIZE_INPUTS`, which covers LEI case and page limits.
 
 ### Published text is escaped only in `content[]`
 
@@ -358,7 +488,7 @@ A hit carries its match type, the name that matched, and, when approximate, two 
 |:--|:--|:--|
 | Own word | `Rosneft`, `Oil` | Decides whether a name is returned, its score, and its place |
 | Initial | the `V.` of `V. Putin` | Stands for a word it starts |
-| Legal form, ship's prefix, country code | `PJSC`, `M/V`, `UK` | One part, however many words it is written with. A shared form adds coverage and can lift a complete one-word name in a query mixing common and rare words |
+| Legal form, ship's prefix, country code | `PJSC`, `M/V`, `UK` | One part, however many words it is written with. A shared form adds coverage, and in a query mixing common and rare words it lets a listed name of one common word count as a name in full |
 | Article or preposition | `al`, `of` | Counts toward coverage only |
 
 A name that holds nothing but forms, letters, and articles is compared by those.
@@ -375,9 +505,21 @@ The lists publish it beside a `Limited` alias of the same company, never beside 
 
 ### Separate letters are read by whose name it is
 
-`S.A.` is a company form and also two initials. In a person's name the letters are initials, so `S.A. Hassan` does not meet `Sa'id Hassan`. In any other name they are one word, which may be a form: `S.A.` is `sa`, and `M.S.D.` is the same word as `MSD`. A record with no entity type is read both ways.
+`S.A.` is a company form and also two initials. In a person's name the letters are initials, so `S.A. Hassan` does not meet `Sa'id Hassan`. In any other name they are one word, which may be a form: `S.A.` is `sa`, and `M.S.D.` is the same word as `MSD`.
+
+A record with no entity type is read both ways, unless its name shows that it is a company's: it has a form that could not be initials (`Pamchel Trading Beijing CO. Ltd.`), or it ends in one that could (`Novax Group S.A.`). Of the 11,715 names on the BIS and State Department lists of 2026-12-28, all 97 of the second kind are companies', while initials stand before a surname (`A.S. Yakovlev`). Read as a person's, Pamchel held both letters of `B.P. Trading` and ranked above the companies listed as `BP`.
 
 A form this short can also be the first word of a name, as in `SC Johnson`. A query that opens with one asks for it, unless the listed name has no other word than the ones that match.
+
+A screened name does not say whose it is, and two letters that spell no form can be either: `B.P. Trading` is a company, `E.P. Ruohimbere` a person. They are read as an acronym, which finds the companies listed as `BP`, when any of these holds:
+
+- The caller's `entityType` is `organization`, `vessel`, or `aircraft`.
+- Nothing else is in the name, or it has a legal form that could not itself be initials: `Ltd`, but not `S.A.`.
+- Another of its words is held by at least ten listed companies, vessels, and aircraft, and by more of them than people. `trading` is in 801 entries for companies and none for a person, `hassan` in 6 and 275. Entries are counted rather than names, because the EU publishes a company's name in many languages. Counted by name, foundations called after Akhmat Kadyrov, one of them listed in ten translations, outnumber the people called Kadyrov.
+
+Otherwise, and always with `entityType: person`, they are initials. Read as an acronym in every query, the letters matched every aircraft registered `EP-…` ahead of Eric Ruohimbere, and gave a person on no list a mean of 11.7 hits instead of 1.7.
+
+A word no list holds counts as a person's, since most people screened are on no list. The cost is a company typed as `B.P. Kwinana`, which is found only with `entityType: organization` or as `BP Kwinana`. One company or ship is not enough to make a word a company's, because a ship named in three lists turned the letters of an unlisted `E.P. Kelly` into the `EP-` of 148 aircraft. With no minimum, 26 of 200 common English surnames read that way; with ten entries, 6 do. Nothing is lost by it: 256 listed names with a two-letter word, typed with those letters apart, were all still found, and the same 222 came first. `sanctions_resolve_entity` holds companies alone and always reads one.
 
 ### A strict hit settles its list, and the others are completed
 
@@ -385,6 +527,8 @@ Lists with no strict hit get a fuzzy pass that keeps only names accounting for e
 
 - Letting any strict hit stop the fuzzy pass everywhere. A hit on one list then hides spelling variants on the others: `Vladimir Poutine` matched the EU and hid the OFAC and UK records.
 - Completing with every fuzzy candidate. Over 200 listed names that added 3,602 hits, mostly noise, against 64 for full coverage.
+
+A strict hit on `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` completes only the others of these six. The OFAC, EU, UK, UN, BIS, and State lists then get the full fuzzy pass, unless one of them has a strict hit too, so what they answer never depends on whether the six are loaded. Canada prints `Myanma Gems Enterprise (MGE)`, and that exact hit hid the `Myanma Gems Enterprise` of OFAC and the EU. Of 90 spellings that only the six lists give for a party an older list also holds, the older record was on the first page for 47 when any list settled the rest, and for 66 this way. The cost is the approximate hits below an exact one: 36 hits on average for a name one of the six publishes, against 12.
 
 ### A hit through letters alone settles nothing
 
@@ -414,7 +558,7 @@ A name is admitted in one of two ways:
 
 ### Common words do not outweigh the name
 
-A word held by more than 200 listed names is common. That is 126 words on lists with 100,534 names, from `abu` and `group` down to `oil`. The count is read from the index for each query, so there is no list of such words to maintain. For GLEIF the limit is one entity in 500, and at least 200. A query's only word is never common.
+A word held by more than 200 listed names is common. That is 126 words on the OFAC, EU, UK, and UN lists, which hold 100,534 names, from `abu` and `group` down to `oil`. The count is read from the index for each query, so there is no list of such words to maintain. For GLEIF the limit is one entity in 500, and at least 200. A query's only word is never common, unless a two-letter acronym stands beside it.
 
 `Surgutnfetegas Group` ranked the listed company about 622nd of 727, below every name that holds `Group`, and `Fidesys Oil Group` did not find Fidesys. With 25 misspelled names followed by `Group`, the right company is now in the first ten 24 times instead of 3. At a limit of 400, `oil` is no longer common and Fidesys is missed again. At 100, names on no list return a fifth more hits and nothing more is found.
 
@@ -424,7 +568,7 @@ The query's own words and the name's are paired one to one, so `yong` cannot sta
 
 ### Initials stand for a person's names, on either side
 
-`V. Putin` must reach `Vladimir Putin`, and `Vladimir Putin` a record that reads `Putin V.` In a person's name, or a record with no entity type, an initial takes a word it starts. It admits no name by itself. In a company's name a letter meets only the same letter: read as initials, the `S.A.` of `Kazan Helicopter Plant S.A.` put the listed plant 62nd of 94. In a test of 4,599 queries, reading initials this way put the right record in the first ten results for 446 of those shaped like `V. Putin`, instead of 88.
+`V. Putin` must reach `Vladimir Putin`, and `Vladimir Putin` a record that reads `Putin V.` In a person's name, or an untyped one that may be a person's, an initial takes a word it starts. It admits no name by itself, and neither do two of them that spell a company's word: `E.P. Ruohimbere` does not find `EP-GOL`. In a company's name a letter meets only the same letter: read as initials, the `S.A.` of `Kazan Helicopter Plant S.A.` put the listed plant 62nd of 94. In a test of 4,599 queries, reading initials this way put the right record in the first ten results for 446 of those shaped like `V. Putin`, instead of 88.
 
 ### Sound supports a match and never makes one
 
@@ -432,13 +576,16 @@ Two words with the same Double-Metaphone key, of three characters or more, pair 
 
 ### The order of approximate hits
 
-Exact and strong hits come first. When the query mixes common and rare words, compare approximate hits on three things before the score.
+Exact and strong hits come first. When the query mixes common and rare words, compare approximate hits on four things before the score. The first two pair words by spelling at the score floor, one of them exactly.
 
-1. Count spelling pairs at the score floor when there are at least two and one is exact. More pairs rank first. This keeps two loose spellings or an extra sound match from displacing an exact rare word.
-2. Prefer a listed name the query spells in full, in order, after setting aside forms. This takes at least two paired words or one paired word and a shared form. In `Gazprom PAO Singapore`, this favors `PJSC Gazprom` over a company sharing only the place. A listing for `Général` gets no such preference in `General Shoigu`.
-3. Prefer more rare words matched. This keeps a distinctive misspelling ahead of a match on `Group` alone.
+1. A listed name the query holds in full, forms aside, more words first. It has two or more words, or one that is rare or stands beside a form both names have. `Alrosa International Trading` finds the company listed as `Alrosa`, and `Gazprom PAO Singapore` favors `PJSC Gazprom` over a company sharing only the place. A listing for `Général` gets no such preference in `General Shoigu`.
+2. A name that matches three or more words, more first. `Research Production Association Shanghai` finds the association listed with one more word of its own ahead of names that share only the place.
+3. More rare words matched. This keeps a distinctive misspelling ahead of a match on `Group` alone, and a rare word ahead of two common ones.
+4. A name in full whose words stand together in the query, in the same order.
 
-For all queries, the remaining order is higher score, more own words matched by spelling or sound, more query tokens covered (including forms, initials and articles), then fewer tokens matched by sound alone. List and entry ID, or LEI, break ties.
+For all queries, the remaining order is higher score, more own words matched by spelling or sound, more query tokens covered (including forms, initials and articles), then fewer tokens matched by sound alone. Before the own words are counted, a name that shares only a two-letter acronym goes behind the others with its score, unless the query has a common word: `A.N. Tupolev` with `entityType: organization` ranks the Tupolev companies above `AN …`, and `B.P. Trading` still ranks `BP …` first. List and entry ID, or LEI, break ties.
+
+Two alternatives to the first two were rejected. Counting any two matched words ahead of the rare one put `Alrosa International Trading` behind 88 names that hold `International` and `Trading`. Counting them only for a name in full moved the association above from second to 318th of 486.
 
 Own words come before coverage because a shared form or letter says little. Ordered by coverage alone, `M/V Vladimir Tikhonov` ranked the vessel of that name 137th, behind names such as `Mazur Vladimir Vladimirovich`, which matched one word and both letters. The vessel now ranks first.
 
@@ -446,7 +593,7 @@ The 0.9.0 matching rules were compared with those of 0.8.2 on the OFAC, EU, UK, 
 
 ### Fuzzy candidates are pooled in whole blocks, per list
 
-For a two-letter entity acronym written apart, the index also looks for the joined word. `B.P. Trading` can therefore reach `BP Holdings` without a shared `Trading` block. That lookup requires the whole word `BP`. It does not join a person's initials for scoring or turn a legal form into a name word.
+For a two-letter acronym written apart, the index also looks for the joined word. `B.P. Trading` can therefore reach `BP Holdings` without a shared `Trading` block. That lookup requires the whole word `BP`. It is not made for two letters read as a person's initials, and does not turn a legal form into a name word.
 
 Each own word's prefix and phonetic key is one index lookup, and the names it finds are a block. Blocks are added whole, smallest first, up to 2,000 names per list. The names two left-out blocks share are then added the same way, through at most 28 more lookups. A legal form or an article gets no block of its own and only narrows one that did not fit. A fixed number of rows per lookup keeps whichever rows come first, so a match on a later list is never scored. One limit for all lists lets one list crowd out another. Over 600 misspelled names, the pool held the right one 597 times, against 410 with a row limit. The cost is scoring: a query of 64 common words takes two to three seconds on a busy machine. Ranking matches with bm25 found about as many but cannot be bounded on GLEIF, where 64 common prefixes match 2.5 million names.
 
@@ -526,3 +673,10 @@ A boundary names a branch the walk did not follow, and the direction to continue
 - **Only the Russian alphabet is romanized.** Arabic, Chinese, and other scripts match through the transliterations the lists publish. Letters such as `ł`, `ø`, and `ß` do not fold to a plain letter.
 - **A name published in two scripts at once is indexed whole**, so its Latin part alone is `strong` and not `exact`.
 - **A mirror is as current as its last refresh.** Lists often change on the day of a designation.
+- **`eu_833`** holds the party annexes only, not those on goods, countries, economic zones, or crypto-assets, and no other EU regulation. A party that only an article names is missing: the Russian Direct Investment Fund (Article 5ag) and the Central Bank of Russia (Article 5a). Many of its restrictions also reach companies that a listed party owns; only the article says which. Amendments after the consolidated text's date are missing until the next text appears, and the consolidated text has no legal effect.
+- **`dhs_uflpa`** leaves out subsidiaries and affiliates it covers but does not name, and the reasons for each listing, which only Federal Register notices give.
+- **`dod_1260h`** leaves out the Mandarin names, and companies a listed company controls that the notice does not name.
+- **`fincen_sm`** leaves out affiliates named only in an order, each measure's terms and effective date, and measures against a country or a class of transactions.
+- **`ca`** holds the listings under Canada's Special Economic Measures Act and Justice for Victims of Corrupt Foreign Officials Act. Canada's listed terrorist entities and its United Nations measures are published elsewhere.
+- **`mdb_debarred`** leaves out other banks' debarments of a year or less, those the IDB does not enforce, and every other bank. A miss does not mean "not debarred".
+- **Removals are OFAC's alone**, from 26 September 2022. The EU, UK, and UN files mark none. A party listed again under a new ID is a hit and a removal at once, since no published field joins the two. `sanctions_get_entity`, `sanctions_trace_ownership`, and `sanctions_list_designations` describe current listings only.

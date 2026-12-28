@@ -1,7 +1,7 @@
 {
   "name": "sanctions-screening-mcp-server",
   "version": "0.9.1",
-  "description": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
+  "description": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export-control lists and against forced-labor, military-company, FinCEN, and development-bank lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -19,6 +19,9 @@
     "kyc",
     "compliance",
     "watchlist",
+    "forced-labor",
+    "debarment",
+    "fincen",
     "gleif",
     "lei",
     "mcp",
@@ -28,8 +31,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "sanctions-screening-mcp-server",
-    "shortDescription": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
-    "longDescription": "Screen names and identifiers against eleven OFAC, EU, UK, UN, BIS, and State sanctions and export-control lists from a keyless local mirror. Resolve legal entities through GLEIF and page through their accounting-consolidation parents and subsidiaries with optional screening. Approximate name matches carry raw Jaro-Winkler similarity, never a confidence percentage. Verify candidates against official agency lists and Federal Register publications; an empty result is not a clearance.",
+    "shortDescription": "Screen names and identifiers against OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export-control lists and against forced-labor, military-company, FinCEN, and development-bank lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination.",
+    "longDescription": "Screen names and identifiers against seventeen lists from a keyless local mirror: OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export controls, EU Regulation 833/2014, UFLPA, Section 1260H, FinCEN special measures, and development-bank debarments. They restrict different things, so a hit names its list. Resolve legal entities through GLEIF and page through their accounting-consolidation parents and subsidiaries with optional screening. Approximate name matches carry raw Jaro-Winkler similarity, never a confidence percentage. Verify candidates against official agency lists and Federal Register publications; an empty result is not a clearance.",
     "developerName": "cyanheads",
     "category": "compliance",
     "capabilities": ["Read"],

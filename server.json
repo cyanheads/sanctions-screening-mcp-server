@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/sanctions-screening-mcp-server",
-  "description": "Screen names and IDs against OFAC, EU, UK, UN, BIS, and State sanctions lists. A screening aid.",
+  "description": "Screen names and IDs on OFAC, EU, UK, UN, Canada, and other restricted-party lists. A screening aid.",
   "repository": {
     "url": "https://github.com/cyanheads/sanctions-screening-mcp-server",
     "source": "github"
@@ -109,14 +109,14 @@
         },
         {
           "name": "SANCTIONS_REFRESH_CRON",
-          "description": "Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests the sanctions lists and rebuilds their indexes, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror init is logged; the schedule never loads golden copies.",
+          "description": "Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests every list and rebuilds their indexes, loads the entries OFAC has removed from its own since the last run, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror init is logged; the schedule never loads golden copies.",
           "format": "string",
           "isRequired": false,
           "default": "0 4 * * *"
         },
         {
           "name": "SANCTIONS_REFRESH_SKIP_GLEIF",
-          "description": "Set to 1 to skip the GLEIF leg of the scheduled refresh and of mirror refresh, refreshing only the sanctions lists.",
+          "description": "Set to 1 to skip the GLEIF leg of the scheduled refresh and of mirror refresh, refreshing only the lists and OFAC's removed entries.",
           "format": "string",
           "isRequired": false
         },
