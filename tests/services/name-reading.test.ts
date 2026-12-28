@@ -68,6 +68,7 @@ describe('a legal form is one part in every spelling', () => {
         'Zakrytoye Aktsionernoye Obschestvo',
       ],
     ],
+    ['Acme', 'form:тоо', ['ТОО', 'Т.О.О.', 'Товарищество с ограниченной ответственностью']],
     [
       'Acme',
       'form:jsc',

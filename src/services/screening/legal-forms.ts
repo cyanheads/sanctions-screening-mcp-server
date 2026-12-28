@@ -136,6 +136,7 @@ export const FORM_SPELLINGS: Readonly<Record<string, readonly string[]>> = {
     'некоммерческая организация',
   ],
   tov: ['тов', 'товариство з обмеженою відповідальністю'],
+  тоо: ['товарищество с ограниченной ответственностью'],
   // German and Dutch
   gmbh: ['gesellschaft mit beschränkter Haftung'],
   ag: ['Aktiengesellschaft'],
@@ -245,7 +246,7 @@ export const PLAIN_FORMS: readonly string[] = [
   'joint stock liability aktsionernoe aktsionernoye otkrytoe zakrytoe obshchestvo общество',
   'ogranichennoi ogranichennoy otvetstvennostyu ограниченнои ответственностью акционерное',
   'sociedad anonima societatea actiuni anonim spolka',
-  'аад тоо зат аат таа شذمم ذمم ممح مدمس شمح شمل شمم شمخ شمي',
+  'аад зат аат таа شذمم ذمم ممح مدمس شمح شمل شمم شمخ شمي',
 ]
   .join(' ')
   .split(' ');
