@@ -618,6 +618,12 @@ describe('company names on both tool surfaces', () => {
     ['Limited Liabiltiy Company KVT-Rus', 'KVT-Rus', 2, 5],
   ])('finds %j on both tools against %j', async (name, listed, covered, total) => {
     await loadNames([listed]);
+    // `trading` reads as a company's word once ten companies hold it, on whichever list.
+    await harness.service.ingestDesignations(
+      Array.from({ length: 10 }, (_, i) =>
+        organization(`uk:TEST-${i}`, `Distant Harbour Trading ${i}`),
+      ),
+    );
     const expected = {
       matchedName: listed,
       matchType: 'approximate',
@@ -662,6 +668,97 @@ describe('company names on both tool surfaces', () => {
     const past = await runToolContract(resolveEntityTool, { name: 'Ansar Bank Tehran', offset: 2 });
     expect(past.structuredContent).toMatchObject({ matches: [] });
     expect(textOf(past)).toContain('No LEI candidates found');
+  });
+
+  /** 201 names that hold `word` and nothing else a query here has, which makes it a common word. */
+  const holding = (word: string) => Array.from({ length: 201 }, (_, i) => `${word} Filler ${i}`);
+  /** The matched names of a page from each tool, which must agree, in order. */
+  const matchedOnBoth = async (name: string, limit: number) => {
+    const screen = await runToolContract(screenNameTool, { name, limit });
+    const resolve = await runToolContract(resolveEntityTool, { name, limit });
+    const { hits } = screen.structuredContent as { hits: { matchedName: string }[] };
+    const { matches } = resolve.structuredContent as { matches: { matchedName: string }[] };
+    const names = hits.map(({ matchedName }) => matchedName);
+    expect(matches.map(({ matchedName }) => matchedName)).toEqual(names);
+    for (const result of [screen, resolve]) {
+      const headings = [...textOf(result).matchAll(/^### (.+?) — /gm)].map(([, title]) => title);
+      expect(headings).toEqual(names);
+    }
+    return names;
+  };
+
+  it('ranks a listed name the query holds in full, three shared words, then a rare word, on each tool (issue #139)', async () => {
+    // Loaded with the weaker name first, so an ID tie-break puts it ahead.
+    await loadNames([
+      'International Pacific Trading',
+      'Alrosa Finance',
+      'Pacific International Trading Bureau',
+      'Alrosa',
+      'International Trading',
+      ...['International', 'Trading', 'Bureau'].flatMap(holding),
+    ]);
+    expect(await matchedOnBoth('Alrosa International Trading', 5)).toEqual([
+      'International Trading',
+      'Alrosa',
+      'Alrosa Finance',
+      'International Pacific Trading',
+      'Pacific International Trading Bureau',
+    ]);
+    // Three words of the query outrank its rare one; two do not.
+    expect(await matchedOnBoth('Alrosa International Trading Bureau', 5)).toEqual([
+      'International Trading',
+      'Alrosa',
+      'Pacific International Trading Bureau',
+      'Alrosa Finance',
+      'International Pacific Trading',
+    ]);
+  });
+
+  it('prefers, of two names held in full, the one whose words the query has in order (issue #139)', async () => {
+    await loadNames([
+      'Trading Alrosa',
+      'Alrosa Trading',
+      ...holding('Trading'),
+      ...holding('Bank'),
+    ]);
+    expect(await matchedOnBoth('Bank Alrosa Trading', 2)).toEqual([
+      'Alrosa Trading',
+      'Trading Alrosa',
+    ]);
+  });
+
+  it('shows, of a record’s names, the one held in full over one that shares two common words (issue #139)', async () => {
+    await loadNames([...holding('International'), ...holding('Trading')]);
+    const names = ['International Trading House', 'Alrosa'];
+    const [primaryName = '', alias = ''] = names;
+    await harness.service.ingestDesignations([
+      {
+        ...organization('eu:ALIASED', primaryName),
+        payload: {
+          ...organization('eu:ALIASED', primaryName).payload,
+          aliases: [{ name: alias, nameType: 'aka' }],
+        },
+      },
+    ]);
+    await harness.service.ingestLeiEntities([
+      {
+        lei: 'ALIASED0000000000042',
+        legalName: primaryName,
+        otherNames: [alias],
+        status: 'ISSUED',
+        jurisdiction: 'GB',
+      },
+    ]);
+    const input = { name: 'Alrosa International Trading', limit: 1 };
+    const screen = await runToolContract(screenNameTool, input);
+    expect(screen.structuredContent).toMatchObject({
+      hits: [
+        { primaryName, matchedName: alias, score: 1, queryTokenCoverage: { covered: 1, total: 3 } },
+      ],
+    });
+    expect(textOf(screen)).toContain(`**Matched on:** "${alias}" (aka)`);
+    const resolve = await runToolContract(resolveEntityTool, input);
+    expect(resolve.structuredContent).toMatchObject({ matches: [{ matchedName: alias }] });
   });
 
   it('keeps the whole company ahead of a name that shares just the place', async () => {
@@ -940,6 +1037,244 @@ describe('letters and legal forms beside a name on both tool surfaces (issues #1
       ],
     });
     expect(textOf(result)).toContain('covers 1/3 query tokens');
+  });
+});
+
+describe('two separate letters are an acronym or a person’s initials (issue #140)', () => {
+  let harness: SeededService;
+  const PERSON = 'Eric Ruohimbere';
+  const record = (
+    id: string,
+    entityType: NormalizedDesignation['entityType'],
+    primaryName: string,
+    aliases: string[] = [],
+  ): NormalizedDesignation => {
+    const [source, sourceEntryId] = id.split(':') as [SourceCode, string];
+    return {
+      id,
+      source,
+      sourceEntryId,
+      entityType,
+      primaryName,
+      payload: {
+        aliases: aliases.map((name) => ({ name, nameType: 'aka' as const })),
+        identifiers: [],
+        addresses: [],
+        datesOfBirth: [],
+        nationalities: [],
+      },
+    };
+  };
+
+  beforeEach(async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      // Each sorts ahead of the party its letters could hide.
+      record('ofac_sdn:1', 'aircraft', 'EP-GOL'),
+      record('ofac_sdn:2', 'organization', 'BP LLC'),
+      record('ofac_sdn:3', 'organization', 'Jama’at-ud-Da’awah'),
+      record('ofac_sdn:4', 'organization', 'AN Marine'),
+      record('ofac_sdn:5', 'organization', 'RA Marine'),
+      record('uk:DRC0014', 'person', PERSON),
+      record('uk:1', 'organization', 'Trading LLC'),
+      ...Array.from({ length: 9 }, (_, i) =>
+        record(`eu:${i}`, 'organization', `Distant Harbour Trading ${i}`),
+      ),
+      record('uk:2', 'organization', 'Tupolev PJSC'),
+      // One ship, on the three lists that name it.
+      record('uk:8', 'vessel', 'KELLY GRACE'),
+      record('eu_833:1', 'vessel', 'Kelly Grace'),
+      record('ca:1', 'vessel', 'Kelly Grace'),
+      // One company under four names, and two people under one each.
+      record('uk:3', 'organization', 'Kadyrov Foundation', [
+        'Fundación Kadyrov',
+        'Fondation Kadyrov',
+        'Kadyrov Fund',
+      ]),
+      record('uk:4', 'person', 'Ramzan Kadyrov'),
+      record('uk:5', 'person', 'German Kadyrov'),
+      // A word as many people hold as companies, and one only an untyped record holds.
+      record('uk:6', 'organization', 'Zvezda Works'),
+      record('uk:7', 'person', 'Olga Zvezda'),
+      record('bis_el:1', 'unknown', 'Kwinana Refinery'),
+    ]);
+  });
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>): string =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+  const matched = async (name: string, extra: Record<string, unknown> = {}) => {
+    const result = await runToolContract(screenNameTool, { name, ...extra });
+    const { hits } = result.structuredContent as { hits: { matchedName: string }[] };
+    return hits.map((hit) => hit.matchedName);
+  };
+
+  it.each([
+    'E.P. Ruohimbere',
+    'E. P. Ruohimbere',
+    'E P Ruohimbere',
+    'E.-P. Ruohimbere',
+    'Ruohimbere E.P.',
+    'Ruohimbere, E. P.',
+    'Eric E.P. Ruohimbere',
+    'e.p. ruohimbere',
+    // Held by no list.
+    'E.P. Ruohimbare',
+  ])('reads %j as a person’s initials, and finds no aircraft by them', async (name) => {
+    for (const extra of [{}, { entityType: 'person' }, { matchMode: 'fuzzy' }]) {
+      expect(await matched(name, extra), JSON.stringify(extra)).toEqual([PERSON]);
+    }
+  });
+
+  it('finds nothing for a person on no list, on either surface', async () => {
+    const result = await runToolContract(screenNameTool, { name: 'D.A. Wetherby' });
+    expect(result.structuredContent).toMatchObject({ hits: [], totalAvailable: 0 });
+    expect(textOf(result)).toContain('No potential matches found');
+    expect(textOf(result)).toContain('NOT a clearance');
+  });
+
+  it.each([
+    // A word many companies hold, and more of them than people, before the letters or after them.
+    ['B.P. Trading', ['Trading LLC', 'BP LLC']],
+    ['Trading B P', ['Trading LLC', 'BP LLC']],
+    ['B-P Wetherby Trading', ['Trading LLC', 'BP LLC']],
+    // A legal form, in letters or in words.
+    ['B.P. Wetherby Ltd', ['BP LLC']],
+    ['J.S.C. B.P. Wetherby', ['BP LLC']],
+    ['B.P. Wetherby AG', ['BP LLC']],
+    ['B.P. Wetherby Aktiengesellschaft', ['BP LLC']],
+    // No word but a form that could be initials.
+    ['B.P. S.A.', ['BP LLC']],
+    // Neither: a form that could be initials, a word people hold as often, one held by no typed record.
+    ['B.P. Wetherby S.A.', []],
+    ['B.P. Wetherby AS', []],
+    ['B.P. Zvezda', []],
+    ['B.P. Kwinana', []],
+    // A surname that only one ship, or one company, holds.
+    ['E.P. Kelly', []],
+    ['A.N. Tupolev', ['Tupolev PJSC']],
+  ])('reads the letters of %j by the rest of the name', async (name, expected) => {
+    expect(await matched(name)).toEqual(expected);
+  });
+
+  it('reads them as the caller’s entityType says, whatever the rest of the name does', async () => {
+    for (const entityType of ['organization', 'vessel', 'aircraft']) {
+      const names = await matched('E.P. Ruohimbere', { entityType });
+      expect(names, entityType).toEqual(entityType === 'aircraft' ? ['EP-GOL'] : []);
+    }
+    // An untyped record is eligible beside a person too, and initials do not find it.
+    await harness.service.ingestDesignations([record('bis_el:2', 'unknown', 'BP Ltd')]);
+    for (const name of ['B.P. Wetherby', 'B.P. Trading', 'B.P. Wetherby Ltd']) {
+      expect(await matched(name, { entityType: 'person' }), name).toEqual([]);
+      const companies = await matched(name, { entityType: 'organization' });
+      expect(companies, name).toEqual(expect.arrayContaining(['BP LLC', 'BP Ltd']));
+    }
+  });
+
+  it('asks for ten companies that hold the word, and for more of them than people', async () => {
+    const hold = (count: number, entityType: 'organization' | 'person') =>
+      harness.service.ingestDesignations(
+        Array.from({ length: count }, (_, i) =>
+          record(
+            `un:${entityType}-${i}`,
+            entityType,
+            `Orbita ${i}`,
+            // An entry counts once, however many of its names hold the word.
+            entityType === 'person' ? [] : [`Orbita Works ${i}`, `Orbita Plant ${i}`],
+          ),
+        ),
+      );
+    await hold(9, 'organization');
+    expect(await matched('B.P. Orbita')).toEqual([]);
+    await hold(10, 'organization');
+    expect(await matched('B.P. Orbita')).toEqual(['BP LLC']);
+    await hold(10, 'person');
+    expect(await matched('B.P. Orbita')).toEqual([]);
+    await hold(11, 'organization');
+    expect(await matched('B.P. Orbita')).toEqual(['BP LLC']);
+  });
+
+  it('takes no word of an untyped company for one a person’s initial opens', async () => {
+    await harness.service.ingestDesignations([
+      // A form no person has, and one that could be initials but ends the name.
+      record('bis_el:3', 'unknown', 'Pamchel Trading Beijing Co., Ltd.'),
+      record('bis_el:4', 'unknown', 'Novax Trading S.A.'),
+      // A person, and initials that stand before a surname, though `A.S.` is a form too.
+      record('bis_el:5', 'unknown', 'Boris P. Zvezdin'),
+      record('bis_el:6', 'unknown', 'A.S. Yakovlev Bureau'),
+    ]);
+    const coverage = async (name: string) => {
+      const result = await runToolContract(screenNameTool, { name });
+      const { hits } = result.structuredContent as {
+        hits: { matchedName: string; queryTokenCoverage?: { covered: number; total: number } }[];
+      };
+      return Object.fromEntries(
+        hits.map((hit) => [hit.matchedName, hit.queryTokenCoverage?.covered]),
+      );
+    };
+    // `B.P.` opens no word of Pamchel or Beijing, which leaves one word of three.
+    expect(await coverage('B.P. Trading')).toEqual({ 'Trading LLC': 1, 'BP LLC': 2 });
+    // Nor is the `S` of `S.A.` short for Surgutneftegas.
+    expect((await coverage('Surgutneftegas Trading'))['Novax Trading S.A.']).toBe(1);
+    expect(await coverage('B.P. Zvezdin')).toEqual({ 'Boris P. Zvezdin': 3 });
+    expect(await coverage('Alexander Yakovlev')).toEqual({ 'A.S. Yakovlev Bureau': 2 });
+  });
+
+  it('ranks a name that holds a word few names hold above one that shares only the letters', async () => {
+    expect(await matched('A.N. Tupolev', { entityType: 'organization' })).toEqual([
+      'Tupolev PJSC',
+      'AN Marine',
+    ]);
+    const kadyrovs = await matched('R.A. Kadyrov');
+    expect(kadyrovs[0]).toBe('Ramzan Kadyrov');
+    expect(kadyrovs).not.toContain('RA Marine');
+  });
+
+  it('keeps the acronym first beside a common word, with another word or without', async () => {
+    await harness.service.ingestDesignations(
+      Array.from({ length: 201 }, (_, i) => record(`eu:${i}`, 'organization', `Trading ${i}`)),
+    );
+    expect(await matched('B.P. Trading')).toEqual(['BP LLC', 'Trading LLC']);
+    // The name that holds the rare word, then the acronym, then the common word.
+    expect(await matched('B.P. Trading Kwinana')).toEqual([
+      'Kwinana Refinery',
+      'BP LLC',
+      'Trading LLC',
+    ]);
+  });
+
+  it('finds the initials’ person in the Russian alphabet, in the completion and the romanized read', async () => {
+    await harness.service.ingestDesignations([
+      record('eu:RU-1', 'person', 'В. А. Никифорова'),
+      record('eu:RU-2', 'person', 'V. A. Nikiforova'),
+      record('un:RU-3', 'person', 'Viktoria Nikiforova'),
+      record('un:RU-4', 'organization', 'ВА Марин'),
+    ]);
+    for (const name of ['В.А. Никифорова', 'В. А. Никифорова']) {
+      expect(await matched(name), name).toEqual(['В. А. Никифорова', 'V. A. Nikiforova']);
+    }
+    expect(await matched('В.А. Никифорова', { sources: ['un'] })).toEqual(['Viktoria Nikiforova']);
+  });
+
+  it('is always an acronym to sanctions_resolve_entity, which holds companies alone', async () => {
+    await harness.service.ingestLeiEntities(
+      ['EP Marine', 'BP Holdings', 'Tupolev PJSC', 'AN Marine'].map((legalName, i) => ({
+        lei: `LETTERS000000000${i}42`,
+        legalName,
+        otherNames: [],
+        status: 'ISSUED',
+        jurisdiction: 'GB',
+      })),
+    );
+    const resolved = async (name: string) => {
+      const result = await runToolContract(resolveEntityTool, { name });
+      const { matches } = result.structuredContent as { matches: { matchedName: string }[] };
+      return matches.map((match) => match.matchedName);
+    };
+    expect(await resolved('E.P. Ruohimbere')).toEqual(['EP Marine']);
+    expect(await resolved('B.P. Kwinana')).toEqual(['BP Holdings']);
+    expect(await resolved('A.N. Tupolev')).toEqual(['Tupolev PJSC', 'AN Marine']);
   });
 });
 

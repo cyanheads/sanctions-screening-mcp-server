@@ -15,10 +15,11 @@ import { designationResource } from '@/mcp-server/resources/definitions/designat
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
 import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
+import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
-import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
+import { FIXTURE_DESIGNATIONS } from '@/services/screening/fixtures.js';
 import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
 import {
   DAY_1,
@@ -33,7 +34,11 @@ import {
   UK_UNREAD,
   UN_UNREAD,
 } from '../services/_harvests.js';
-import { type SeededService, seededGlobalService } from '../services/_helpers.js';
+import {
+  emptyGlobalService,
+  type SeededService,
+  seededGlobalService,
+} from '../services/_helpers.js';
 
 /** The fixture entity with a parent, a child, and a name on the Consolidated list. */
 const LEI = '5493001KJTIIGC8Y1R12';
@@ -50,7 +55,11 @@ afterEach(async () => {
 /** The fixture mirror with an entry on every list, each one harvested in the last run. */
 async function currentMirror(): Promise<SeededService['service']> {
   seeded = await seededGlobalService();
-  await storeOnEach(seeded.service, CSL_SOURCE_CODES);
+  const seededLists = new Set(FIXTURE_DESIGNATIONS.map(({ source }) => source));
+  await storeOnEach(
+    seeded.service,
+    SOURCE_CODES.filter((code) => !seededLists.has(code)),
+  );
   await recordRun(seeded.service, DAY_1, 'complete', harvested(DAY_1));
   return seeded.service;
 }
@@ -165,6 +174,49 @@ describe('a list its last refresh left behind', () => {
     const result = await runToolContract(screenIdentifierTool, { value: 'X1234567' });
     expect(result.structuredContent).toMatchObject({ hits: [{ sourceEntryId: 'FX-1001' }] });
     expect(noticeOf(result)).toBe(behind('ofac_sdn'));
+  });
+});
+
+describe('a first load that did not finish every list', () => {
+  /** A mirror whose first load stored and harvested every list but `missed`. */
+  async function firstLoadWithout(missed: SourceCode): Promise<void> {
+    seeded = await emptyGlobalService();
+    const loaded = SOURCE_CODES.filter((code) => code !== missed);
+    await storeOnEach(seeded.service, loaded);
+    await recordRun(seeded.service, DAY_1, 'error', [
+      ...harvested(DAY_1, loaded),
+      ...failed(missed),
+    ]);
+  }
+
+  it.each(['eu_833', 'ca', 'dhs_uflpa', 'dod_1260h', 'fincen_sm', 'mdb_debarred'] as const)(
+    'answers without %s, and says that it was not searched',
+    async (missed) => {
+      await firstLoadWithout(missed);
+      const result = await runToolContract(screenNameTool, { name: 'Fictional uk Party' });
+      expect(result.structuredContent).toMatchObject({
+        hits: expect.arrayContaining([expect.objectContaining({ source: 'uk' })]),
+      });
+      expect(noticeOf(result)).toContain(
+        `${missed} has no stored entries, so it was not searched.`,
+      );
+      const { sanctionsReady, sanctionsAsOf, coverageNotice } = (
+        await runToolContract(listSourcesTool, {})
+      ).structuredContent as Record<string, unknown>;
+      expect({ sanctionsReady, sanctionsAsOf }).toEqual({ sanctionsReady: true });
+      expect(coverageNotice).toContain(`No records are loaded for ${missed}`);
+    },
+  );
+
+  it.each(['ofac_sdn', 'un', 'bis_el'] as const)('stays not ready without %s', async (missed) => {
+    await firstLoadWithout(missed);
+    const result = await runToolContract(screenNameTool, { name: 'Fictional uk Party' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'mirror_not_ready' } },
+    });
+    expect((await runToolContract(listSourcesTool, {})).structuredContent).toMatchObject({
+      sanctionsReady: false,
+    });
   });
 });
 
@@ -291,6 +343,190 @@ describe('a designation that is not found on a list that is not current', () => 
   });
 });
 
+describe('what a result over an OFAC list says of the removal records (#143)', () => {
+  const GROUP =
+    "ofacRemovals holds entries that OFAC has removed from its lists; hits does not count them. A removal is not a clearance. OFAC also removes duplicate entries, and lists some parties again under a new entry ID, so check hits and screen the party's other names before reading it as delisted.";
+  const NOT_LOADED =
+    "OFAC's removal records are not loaded here, so an entry that OFAC listed and later removed looks the same as one it never listed. Whoever runs this server can load them with npx -y @cyanheads/sanctions-screening-mcp-server mirror refresh (in the Docker image or a clone: bun run mirror:refresh).";
+  const UNREAD =
+    '2 of 3 OFAC change files have not been read yet, so some OFAC removals may not be shown.';
+  const BEHIND =
+    "OFAC's removal records were last checked 2026-11-30, so a removal published since then is not shown.";
+  const START_NAME =
+    "OFAC's removal records start on 2023-03-21 and are never searched for approximate matches, so an entry removed before then is not shown, and one under another spelling may not be.";
+  const START_IDENTIFIER =
+    "OFAC's removal records start on 2023-03-21, so an entry removed before then is not shown.";
+  const EMPTY_NAME =
+    'No potential match for "Zzqxwv Qqpzm" across the selected lists (mode: fuzzy). This is NOT a clearance — the entity may be listed under a name variant the mirror does not index, or under a transliteration. Try a broader name, or verify directly against the official source.';
+  const EMPTY_IDENTIFIER =
+    'No stored designation on the selected lists publishes an identifier matching "ZZ99887766" (type: any). This is NOT a clearance — a list may print the identifier only in free-text remarks, bundle it with other numbers in one field, or file it under another label. Screen the holder\'s name with sanctions_screen_name, or verify directly against the official source.';
+
+  type State = 'behind' | 'current' | 'not loaded' | 'unread' | 'unread and behind';
+
+  /** Put the current mirror's removal records in `state`: the fixture's one change file read, and nothing newer known. */
+  async function arrange(service: SeededService['service'], state: State): Promise<void> {
+    if (state === 'not loaded') {
+      // As a mirror an earlier release wrote opens: the tables exist, and hold nothing.
+      const handle = (await service.designations.raw()) as SqliteHandle;
+      for (const table of [
+        'ofac_change_file',
+        'ofac_change_check',
+        'ofac_removal',
+        'ofac_removal_name',
+        'ofac_removal_identifier',
+      ]) {
+        handle.exec(`DELETE FROM ${table}`);
+      }
+      return;
+    }
+    const unread = [
+      { publicationId: 3, uploadedAt: '2026-11-29T10:00:00' },
+      { publicationId: 5, uploadedAt: '2026-11-30T10:00:00' },
+    ];
+    await service.recordChangePublications(
+      state.startsWith('unread') ? unread : [],
+      state.endsWith('behind') ? '2026-11-30T12:00:00.000Z' : DAY_1.end,
+    );
+  }
+
+  it.each([
+    ['current', undefined],
+    ['not loaded', NOT_LOADED],
+    ['unread', UNREAD],
+    ['behind', BEHIND],
+    ['unread and behind', `${UNREAD} ${BEHIND}`],
+  ] as [State, string | undefined][])(
+    'reads as one paragraph on every kind of result: %s',
+    async (state, says) => {
+      await arrange(await currentMirror(), state);
+      const paragraph = (...sentences: (string | false | undefined)[]) =>
+        sentences.filter(Boolean).join(' ') || undefined;
+      const loaded = state !== 'not loaded';
+      const name = async (input: Parameters<typeof runToolContract<typeof screenNameTool>>[1]) =>
+        noticeOf(await runToolContract(screenNameTool, input));
+      const identifier = async (value: string) =>
+        noticeOf(await runToolContract(screenIdentifierTool, { value }));
+
+      expect(await name({ name: 'Ivan Testovich Volkov' }), 'name hit').toBe(says);
+      expect(await identifier('X1234567'), 'identifier hit').toBe(says);
+      // Another spelling finds only approximate hits, and the removals are not held to it.
+      expect(await name({ name: 'Ivan Testovich Volkow' }), 'approximate hits').toBe(
+        paragraph(says, loaded && START_NAME),
+      );
+      expect(await name({ name: 'Zzqxwv Qqpzm' }), 'empty name screen').toBe(
+        paragraph(EMPTY_NAME, says, loaded && START_NAME),
+      );
+      expect(await identifier('ZZ99887766'), 'empty identifier screen').toBe(
+        paragraph(EMPTY_IDENTIFIER, says, loaded && START_IDENTIFIER),
+      );
+      // A later page holds no group, so nothing is said of one or of what it lacks.
+      expect(await name({ name: 'Ivan Testovich Volkov', offset: 7 }), 'past the end').toBe(
+        paragraph(
+          'Offset 7 is past the end of this result set, which holds 1 potential match(es) — a lower bound: more may exist beyond it. Re-request from offset 0 and page forward with nextOffset.',
+          says,
+        ),
+      );
+      if (loaded) {
+        expect(await identifier('TEST-DMP-1'), 'identifier removal').toBe(
+          paragraph(EMPTY_IDENTIFIER.replace('ZZ99887766', 'TEST-DMP-1'), GROUP, says),
+        );
+        expect(
+          await name({ name: 'Delisted Mixer Protocol', sources: ['ofac_sdn'], minScore: 1 }),
+          'name removal',
+        ).toBe(
+          paragraph(EMPTY_NAME.replace('Zzqxwv Qqpzm', 'Delisted Mixer Protocol'), GROUP, says),
+        );
+      }
+
+      for (const sources of [['eu'], ['uk', 'un', 'bis_el']] as SourceCode[][]) {
+        const others = [
+          await name({ name: 'Zzqxwv Qqpzm', sources }),
+          noticeOf(await runToolContract(screenIdentifierTool, { value: 'ZZ99887766', sources })),
+        ];
+        expect(others.join(' '), `${sources} alone`).not.toMatch(
+          /removal|ofacRemovals|change file/,
+        );
+      }
+    },
+  );
+
+  it('says it after what the lists’ own states say, and contradicts none of it', async () => {
+    const service = await mirrorBehindOn('ofac_sdn');
+    await arrange(service, 'unread and behind');
+    expect(
+      noticeOf(
+        await runToolContract(screenNameTool, {
+          name: 'Delisted Mixer Protocol',
+          minScore: 1,
+          limit: 500,
+        }),
+      ),
+    ).toBe(
+      `Requested limit 500 clamped to 100 records. ${EMPTY_NAME.replace('Zzqxwv Qqpzm', 'Delisted Mixer Protocol')} ${behind('ofac_sdn')} ${GROUP} ${UNREAD} ${BEHIND}`,
+    );
+  });
+
+  it('counts one unread file in the singular', async () => {
+    const service = await currentMirror();
+    await service.recordChangePublications(
+      [{ publicationId: 3, uploadedAt: '2026-11-29T10:00:00' }],
+      DAY_1.end,
+    );
+    expect(noticeOf(await runToolContract(screenIdentifierTool, { value: 'X1234567' }))).toBe(
+      '1 of 2 OFAC change files has not been read yet, so some OFAC removals may not be shown.',
+    );
+  });
+
+  it('is not said where a result describes current listings alone', async () => {
+    await arrange(await currentMirror(), 'not loaded');
+    const others = [
+      await runToolContract(getDesignationTool, { source: 'ofac_sdn', entryId: 'FX-1001' }),
+      await runToolContract(listDesignationsTool, { sources: ['ofac_sdn'] }),
+      await runToolContract(getEntityTool, { lei: LEI }),
+      await runToolContract(traceOwnershipTool, { lei: LEI, screenNodes: true }),
+    ];
+    expect(others.map(noticeOf)).toEqual(others.map(() => undefined));
+  });
+
+  describe('when a lookup misses', () => {
+    const missing =
+      'No ofac_sdn designation with entry ID, reference number, or UN reference number "NOPE".';
+    const NONE = "OFAC's removal records, which start on 2023-03-21, hold no such entry.";
+
+    /** The message of a missed OFAC lookup, the same from the tool and from the resource. */
+    async function missOf(entryId: string): Promise<string> {
+      const wire = await runToolContract(getDesignationTool, { source: 'ofac_sdn', entryId });
+      const { error } = wire.structuredContent as { error: { message: string } };
+      expect(textOf(wire).replaceAll('\\', '')).toContain(error.message);
+      await expect(readDesignation('ofac_sdn', entryId)).rejects.toMatchObject({
+        message: error.message,
+      });
+      return error.message;
+    }
+
+    it.each([
+      ['current', NONE],
+      ['not loaded', NOT_LOADED],
+      ['unread', `${NONE} ${UNREAD}`],
+      ['behind', `${NONE} ${BEHIND}`],
+      ['unread and behind', `${NONE} ${UNREAD} ${BEHIND}`],
+    ] as [State, string][])('says what the records can show: %s', async (state, says) => {
+      await arrange(await currentMirror(), state);
+      expect(await missOf('NOPE')).toBe(`${missing} ${says}`);
+    });
+
+    it('reads a miss on a list left behind as no delisting, and a removal as what it is', async () => {
+      await mirrorBehindOn('ofac_sdn');
+      expect(await missOf('NOPE')).toBe(
+        `${missing} ${NONE} ${behind('ofac_sdn')} This miss does not show a delisting.`,
+      );
+      expect(await missOf('FX-1101')).toBe(
+        `${missing.replace('NOPE', 'FX-1101')} OFAC removed entry FX-1101 (Delisted Mixer Protocol, type organization, program TEST-CYBER, TEST-PROGRAM, designated 2022-08-08) from ofac_sdn on 2023-03-21. ${behind('ofac_sdn')}`,
+      );
+    });
+  });
+});
+
 describe('sanctions://designation/{source}/{entryId}', () => {
   it('carries the tool’s notice, and no such key when there is nothing to say', async () => {
     await mirrorBehindOn('eu');
@@ -332,7 +568,7 @@ describe('a list an earlier release harvested', () => {
     ).toBe(identifiers);
     expect(
       noticeOf(await runToolContract(screenIdentifierTool, { value: 'ZZ99887766' }))?.endsWith(
-        identifiers,
+        `${identifiers} OFAC's removal records start on 2023-03-21, so an entry removed before then is not shown.`,
       ),
       'identifier miss',
     ).toBe(true);

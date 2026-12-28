@@ -15,7 +15,10 @@ import {
   buildScreeningService,
   type ScreeningService,
 } from '@/services/screening/screening-service.js';
+import { archiveBodies, changeFileXml, TORNADO_CASH } from '../services/_change-files.js';
 import { cslDocument } from '../services/_csl-fixture.js';
+import { DOCUMENT_FEEDS, documentEnv } from '../services/_documents/all.js';
+import type { Body } from '../services/_gleif-publication.js';
 
 const ENTRY = fileURLToPath(new URL('../../src/index.ts', import.meta.url));
 const BUN = process.versions.bun === undefined ? 'bun' : process.execPath;
@@ -46,15 +49,19 @@ const LISTS: Record<string, { body: string; env: string }> = {
   '/csl.json': { env: 'CSL_URL', body: cslDocument() },
 };
 
-/** The list documents a stand-in serves, by path. */
-export const LIST_BODIES = Object.fromEntries(
-  Object.entries(LISTS).map(([path, { body }]) => [path, body]),
-);
+/** The documents a stand-in serves, by path: each list, and OFAC's change archive with one removal in it. */
+export const LIST_BODIES: Record<string, Body> = {
+  ...Object.fromEntries(Object.entries(LISTS).map(([path, { body }]) => [path, body])),
+  ...DOCUMENT_FEEDS,
+  ...archiveBodies(632, changeFileXml('2025-03-21', TORNADO_CASH)),
+};
 
 /** The environment that points every upstream at `base`. */
 export function sourceEnv(base: string): Record<string, string> {
   return {
     GLEIF_GOLDEN_COPY_BASE_URL: base,
+    OFAC_CHANGES_URL: `${base}/changes`,
+    ...documentEnv(base),
     ...Object.fromEntries(Object.entries(LISTS).map(([path, { env }]) => [env, `${base}${path}`])),
   };
 }

@@ -187,6 +187,75 @@ describe('sanctions_screen_name format()', () => {
     expect(text).toContain('**No potential matches found.**');
     expect(text).toMatch(/not a compliance determination/i);
   });
+
+  const TORNADO = {
+    sourceEntryId: '39796',
+    sources: ['ofac_sdn'],
+    entityType: 'organization',
+    primaryName: 'TORNADO CASH',
+    matchedName: 'TORNADO CASH',
+    matchedNameType: 'primary',
+    matchType: 'exact',
+    program: 'CYBER2, DPRK3',
+    designationDate: '2022-11-08',
+    removalDate: '2025-03-21',
+    changeFileUrl: 'https://sanctionslistservice.ofac.treas.gov/changes/632',
+  };
+
+  it('renders every field of a removed entry, below the hits and apart from them (#143)', () => {
+    const text = render(screenNameTool, {
+      hits: [],
+      ofacRemovals: [TORNADO],
+      caveat: SCREENING_CAVEAT,
+    });
+    expect(text).toBe(
+      [
+        '**No potential matches found.**',
+        '',
+        '**1 entry OFAC has removed** — not listed now, and not counted as a match:',
+        '',
+        '### TORNADO CASH — exact · removed 2025-03-21',
+        '**Removed from:** OFAC Specially Designated Nationals (SDN) List (`ofac_sdn`) | **Entry ID:** 39796 | **Type:** organization',
+        '**Matched on:** "TORNADO CASH" (primary)',
+        '**Program:** CYBER2, DPRK3',
+        '**Designated:** 2022-11-08',
+        '**Change file:** [https://sanctionslistservice.ofac.treas.gov/changes/632](<https://sanctionslistservice.ofac.treas.gov/changes/632>)',
+        '',
+        `> ${SCREENING_CAVEAT}`,
+      ].join('\n'),
+    );
+  });
+
+  it('names both lists, and leaves out what a removed entry lacks (#143)', () => {
+    const { designationDate: _date, program: _program, ...sparse } = TORNADO;
+    const text = render(screenNameTool, {
+      hits: [],
+      ofacRemovals: [
+        { ...sparse, sources: ['ofac_sdn', 'ofac_consolidated'], matchType: 'strong' },
+        TORNADO,
+      ],
+      caveat: SCREENING_CAVEAT,
+    });
+    expect(text).toContain('**2 entries OFAC has removed** — ');
+    const [first] = text.split('### ').slice(1);
+    expect(first).toContain('TORNADO CASH — strong · removed 2025-03-21\n');
+    expect(first).toContain(
+      '**Removed from:** OFAC Specially Designated Nationals (SDN) List (`ofac_sdn`), OFAC Consolidated Sanctions List (`ofac_consolidated`) | ',
+    );
+    expect(first).not.toMatch(/Program|Designated:/);
+  });
+
+  it('accepts no approximate match, and no list but OFAC’s, among the removed entries (#143)', () => {
+    for (const wrong of [{ matchType: 'approximate' }, { sources: ['eu'] }]) {
+      expect(() =>
+        render(screenNameTool, {
+          hits: [],
+          ofacRemovals: [{ ...TORNADO, ...wrong }],
+          caveat: SCREENING_CAVEAT,
+        }),
+      ).toThrow();
+    }
+  });
 });
 
 describe('sanctions_get_designation format()', () => {
@@ -1435,6 +1504,23 @@ describe('sanctions_list_sources format()', () => {
     url: 'https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.XML',
     license: 'US Government work — public domain',
   };
+  const archive = 'https://sanctionslistservice.ofac.treas.gov/changes';
+  const removalsLoaded = {
+    loaded: true,
+    recordCount: 1_234,
+    coversFrom: '2022-09-26',
+    coversThrough: '2026-12-18',
+    lastCheckedAt: '2026-12-28T04:00:20.000Z',
+    unreadFiles: 7,
+    url: archive,
+    license: 'US Government public domain',
+  };
+  const removalsNotLoaded = {
+    loaded: false,
+    recordCount: 0,
+    url: archive,
+    license: 'US Government public domain',
+  };
 
   it('reports both mirrors as ready with their as-of timestamps', () => {
     const text = render(listSourcesTool, {
@@ -1445,6 +1531,7 @@ describe('sanctions_list_sources format()', () => {
       reportingExceptionsLoaded: true,
       alternateNamesIndexed: true,
       entityStatusLoaded: true,
+      ofacRemovals: removalsLoaded,
       sources: [
         source,
         {
@@ -1472,7 +1559,7 @@ describe('sanctions_list_sources format()', () => {
       readBlocks(text)
         .filter((block) => block.text.includes('\nSource: '))
         .map((b) => b.links),
-    ).toEqual([[source.url], ['https://goldencopy.gleif.org']]);
+    ).toEqual([[source.url], ['https://goldencopy.gleif.org'], [archive]]);
     expect(text).toContain('**Reporting exceptions:** 6378146');
     expect(text).not.toMatch(/reporting exceptions:\*\* not loaded/i);
     expect(text).toContain('**GLEIF alternate-name index:** built');
@@ -1489,13 +1576,14 @@ describe('sanctions_list_sources format()', () => {
       reportingExceptionsLoaded: false,
       alternateNamesIndexed: false,
       entityStatusLoaded: false,
+      ofacRemovals: removalsNotLoaded,
       sources: [{ ...source, recordCount: 0 }],
     });
 
     expect(text).toContain('**Sanctions mirror:** NOT ready');
     expect(text).toContain('**GLEIF mirror:** NOT ready');
     expect(text).not.toContain('as of');
-    expect(text).toContain('**Records:** 0 | ');
+    expect(text).toContain('(`ofac_sdn`)\n**Records:** 0 | ');
     expect(text).not.toContain('Level 2 relationships');
     // Unloaded exception data is stated as unloaded, never as a zero count.
     expect(text).toMatch(/reporting exceptions:\*\* not loaded/i);
@@ -1517,6 +1605,7 @@ describe('sanctions_list_sources format()', () => {
       reportingExceptionsLoaded: true,
       alternateNamesIndexed: false,
       entityStatusLoaded: true,
+      ofacRemovals: removalsLoaded,
       sources: [source],
     });
     expect(text).toContain(
@@ -1532,6 +1621,7 @@ describe('sanctions_list_sources format()', () => {
       reportingExceptionsLoaded: true,
       alternateNamesIndexed: true,
       entityStatusLoaded: false,
+      ofacRemovals: removalsLoaded,
       sources: [source],
     });
     expect(text).toContain(
@@ -1547,9 +1637,10 @@ describe('sanctions_list_sources format()', () => {
         leiReady: true,
         reportingExceptionsLoaded: true,
         alternateNamesIndexed: true,
+        ofacRemovals: removalsLoaded,
         sources: [source],
       }),
-    ).toThrow();
+    ).toThrow(/entityStatusLoaded/);
   });
 
   /** A ready mirror's flags, for the per-list harvest and refresh cases (#88). */
@@ -1560,7 +1651,34 @@ describe('sanctions_list_sources format()', () => {
     reportingExceptionsLoaded: true,
     alternateNamesIndexed: true,
     entityStatusLoaded: true,
+    ofacRemovals: removalsLoaded,
   };
+
+  it('renders every field of the record of removed entries (#143)', () => {
+    const text = render(listSourcesTool, { ...ready, sources: [source] });
+    expect(text).toContain(
+      '### Entries OFAC has removed\n**Records:** 1234 | **License:** US Government public domain\n**Covers:** 2022-09-26 to 2026-12-18 | **Last checked:** 2026-12-28T04:00:20.000Z | **Unread change files:** 7\n**Source:** ',
+    );
+  });
+
+  it('says what a record that is not loaded hides, and who can load it once the lists are (#143)', () => {
+    const removals = (sanctionsReady: boolean) =>
+      render(listSourcesTool, {
+        ...ready,
+        sanctionsReady,
+        ofacRemovals: removalsNotLoaded,
+        sources: [source],
+      }).split('### Entries OFAC has removed\n')[1];
+    expect(removals(true)).toContain(
+      '**Records:** 0 | **License:** US Government public domain\n**Not loaded** — an entry that OFAC listed and later removed looks the same as one it never listed. Whoever runs this server can load them with npx -y @cyanheads/sanctions-screening-mcp-server mirror refresh (in the Docker image or a clone: bun run mirror:refresh).\n**Source:** ',
+    );
+    // Before the lists have loaded, `mirror init` loads both, as the line for the lists says.
+    expect(removals(false)).toContain('\n**Not loaded**\n**Source:** ');
+    for (const text of [removals(true), removals(false)]) {
+      expect(text).not.toMatch(/Covers|Last checked|Unread/);
+    }
+  });
+
   const uk = {
     code: 'uk',
     label: 'UK Sanctions List (FCDO)',
@@ -1641,7 +1759,7 @@ describe('sanctions_list_sources format()', () => {
         startedAt: '2026-11-19T04:00:00.000Z',
         failedSources: ['uk', 'bis_el'],
       },
-      '**Last sanctions refresh:** error, started 2026-11-19T04:00:00.000Z — the harvest failed for `uk`, `bis_el`; each keeps its previous harvest below. sanctionsAsOf stays at the last refresh in which every list harvested.\n',
+      '**Last sanctions refresh:** error, started 2026-11-19T04:00:00.000Z — the harvest failed for `uk`, `bis_el`; each keeps any earlier harvest below. sanctionsAsOf stays at the last refresh in which every list harvested.\n',
     ],
     [
       'failed with no list failed',
@@ -1656,7 +1774,7 @@ describe('sanctions_list_sources format()', () => {
     [
       'failed with no recorded start',
       { status: 'error', failedSources: ['uk'] },
-      '**Last sanctions refresh:** error — the harvest failed for `uk`; each keeps its previous harvest below. sanctionsAsOf stays at the last refresh in which every list harvested.\n',
+      '**Last sanctions refresh:** error — the harvest failed for `uk`; each keeps any earlier harvest below. sanctionsAsOf stays at the last refresh in which every list harvested.\n',
     ],
   ] as const)('renders a %s refresh in words (#88)', (_state, lastRefresh, line) => {
     const text = render(listSourcesTool, {
@@ -1666,6 +1784,22 @@ describe('sanctions_list_sources format()', () => {
     });
     expect(text).toContain(line);
     expect(text.match(/\*\*Last sanctions refresh:\*\*/g)).toHaveLength(1);
+  });
+
+  it('dates no refresh when a first load is ready and has never harvested every list', () => {
+    const { sanctionsAsOf: _, ...undated } = ready;
+    const text = render(listSourcesTool, {
+      ...undated,
+      lastRefresh: {
+        status: 'error',
+        startedAt: '2026-11-19T04:00:00.000Z',
+        failedSources: ['ca'],
+      },
+      sources: [uk],
+    });
+    expect(text).toContain(
+      '**Sanctions mirror:** ready\n**Last sanctions refresh:** error, started 2026-11-19T04:00:00.000Z — the harvest failed for `ca`; each keeps any earlier harvest below. No refresh has harvested every list yet, so there is no sanctionsAsOf.\n',
+    );
   });
 
   it('rejects a lastRefresh state the payload never carries, and a failed list that is not a sanctions list (#88)', () => {
@@ -1872,6 +2006,45 @@ describe('sanctions_screen_identifier format()', () => {
     const text = render(screenIdentifierTool, { hits: [], caveat: SCREENING_CAVEAT });
     expect(text).toContain('**No stored designation publishes a matching identifier.**');
     expect(text).toMatch(/an empty result is not a clearance/i);
+  });
+
+  it('renders every field of a removed entry and each identifier that matched (#143)', () => {
+    const text = render(screenIdentifierTool, {
+      hits: [],
+      ofacRemovals: [
+        {
+          sourceEntryId: '90210',
+          sources: ['ofac_consolidated'],
+          entityType: 'aircraft',
+          primaryName: 'T-INV1',
+          program: 'TEST-PROGRAM',
+          designationDate: '2020-01-15',
+          removalDate: '2025-06-30',
+          changeFileUrl: 'https://sanctionslistservice.ofac.treas.gov/changes/700',
+          matchedIdentifiers: [
+            { type: 'Aircraft Manufacturer’s Serial Number (MSN)', value: 'INV-550' },
+            { type: 'Registration', value: 'INV550', country: 'Testland', validity: 'Not valid' },
+          ],
+        },
+      ],
+      caveat: SCREENING_CAVEAT,
+    });
+    expect(text).toBe(
+      [
+        '**No stored designation publishes a matching identifier.**',
+        '',
+        '**1 entry OFAC has removed** — not listed now, and not counted as a match:',
+        '',
+        '### T-INV1 — removed 2025-06-30',
+        '**Removed from:** OFAC Consolidated Sanctions List (`ofac_consolidated`) | **Entry ID:** 90210 | **Type:** aircraft',
+        '**Matched identifiers:** Aircraft Manufacturer’s Serial Number (MSN): INV-550; Registration: INV550 (Testland; validity: Not valid)',
+        '**Program:** TEST-PROGRAM',
+        '**Designated:** 2020-01-15',
+        '**Change file:** [https://sanctionslistservice.ofac.treas.gov/changes/700](<https://sanctionslistservice.ofac.treas.gov/changes/700>)',
+        '',
+        `> ${SCREENING_CAVEAT}`,
+      ].join('\n'),
+    );
   });
 });
 
@@ -2376,6 +2549,18 @@ describe('sanctions list text in content[] (issue #96)', () => {
     'Ivan Wolkow',
   ];
 
+  /** A removed entry's shared fields; its link is a fixed URL, as `sanctions_list_sources` tests one. */
+  const removedEntry = (fill: Fill) => ({
+    sourceEntryId: fill(),
+    sources: ['ofac_sdn', 'ofac_consolidated'],
+    entityType: 'person',
+    primaryName: fill('heading'),
+    program: fill(),
+    designationDate: fill(),
+    removalDate: fill('heading'),
+    changeFileUrl: 'https://feeds.example.invalid/a_b*c/(changes)/632',
+  });
+
   const screenName = (fill: Fill) => ({
     hits: [
       {
@@ -2410,6 +2595,14 @@ describe('sanctions list text in content[] (issue #96)', () => {
         matchType: 'exact',
       },
     ],
+    ofacRemovals: [
+      {
+        ...removedEntry(fill),
+        matchedName: fill(),
+        matchedNameType: 'low-quality-aka',
+        matchType: 'strong',
+      },
+    ],
     caveat: SCREENING_CAVEAT,
   });
 
@@ -2438,6 +2631,15 @@ describe('sanctions list text in content[] (issue #96)', () => {
         primaryName: fill('heading'),
         entityType: 'organization',
         matchedIdentifiers: [{ type: fill(), value: fill() }],
+      },
+    ],
+    ofacRemovals: [
+      {
+        ...removedEntry(fill),
+        matchedIdentifiers: [
+          { type: fill(), value: fill() },
+          { type: fill(), value: fill(), country: fill(), validity: fill() },
+        ],
       },
     ],
     caveat: SCREENING_CAVEAT,
@@ -2532,6 +2734,12 @@ describe('sanctions list text in content[] (issue #96)', () => {
       reportingExceptionsLoaded: false,
       alternateNamesIndexed: false,
       entityStatusLoaded: false,
+      ofacRemovals: {
+        loaded: false,
+        recordCount: 0,
+        url: `${url}/changes`,
+        license: 'US Government public domain',
+      },
       sources: [
         {
           code: 'ofac_sdn',
@@ -2543,11 +2751,14 @@ describe('sanctions list text in content[] (issue #96)', () => {
         },
       ],
     });
-    const source = readBlocks(text).find((block) => block.text.includes('\nSource: '));
+    const sources = readBlocks(text).filter((block) => block.text.includes('\nSource: '));
 
-    expect(source?.text.split('\n').at(-1)).toBe(`Source: ${url}`);
-    expect(source?.links).toEqual([url]);
-    expect(source?.marks.at(-1)).toBe('link');
+    expect(sources.map((source) => source.text.split('\n').at(-1))).toEqual([
+      `Source: ${url}`,
+      `Source: ${url}/changes`,
+    ]);
+    expect(sources.map((source) => source.links)).toEqual([[url], [`${url}/changes`]]);
+    for (const source of sources) expect(source.marks.at(-1)).toBe('link');
   });
 
   it.each(TOOLS)(

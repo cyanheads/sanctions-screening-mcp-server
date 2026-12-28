@@ -177,6 +177,26 @@ describe('mirror seed', () => {
     expect(await withMirror((service) => service.gleifCheckpoint())).toEqual(checkpoint);
   });
 
+  it('refuses a mirror that holds only OFAC’s removals', async () => {
+    mkdirSync(join(cwd, 'mirror'));
+    await withMirror(async (service) => {
+      await service.recordChangePublications(
+        [631, 632].map((publicationId) => ({ publicationId, uploadedAt: '2025-03-21T10:00:00' })),
+        '2025-03-21T12:00:00.000Z',
+      );
+      await service.ingestChangeFile({
+        publicationId: 632,
+        publishedDate: '2025-03-21',
+        rejected: 0,
+        removals: [],
+        removedFromOneList: 0,
+      });
+    });
+    const run = await runMirror(['seed'], { cwd, env: { SANCTIONS_MIRROR_PATH: mirrorPath } });
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain('This mirror holds real data, so nothing was seeded.');
+  });
+
   it('seeds a seeded mirror again', async () => {
     const env = { SANCTIONS_MIRROR_PATH: mirrorPath };
     expect((await runMirror(['seed'], { cwd, env })).code).toBe(0);
@@ -211,7 +231,7 @@ describe('mirror init', () => {
     const run = await runMirror(['init'], { cwd, env: env() });
     expect(run.code, run.stderr).toBe(0);
     expect(run.stdout).toContain(
-      'Sanctions lists loaded: 11 records applied, 0 removed, 11 stored.',
+      'Sanctions lists loaded: 24 records applied, 0 removed, 24 stored.',
     );
     expect(run.stdout).toContain(
       'GLEIF loaded: 1 entities, 0 relationships, 0 reporting exceptions.',
@@ -259,6 +279,58 @@ describe('mirror init', () => {
     const refresh = await runMirror(['refresh'], { cwd, env: env() });
     expect(refresh.code, refresh.stderr).toBe(0);
     expect(await withMirror((service) => service.sanctionsReady())).toBe(true);
+  });
+
+  it('loads the removals after the lists, with GLEIF skipped too, and verify reports them', async () => {
+    const run = await runMirror(['init'], {
+      cwd,
+      env: { ...env(), SANCTIONS_INIT_SKIP_GLEIF: '1' },
+    });
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stdout).toContain('OFAC removals loaded: 1 removed entries in 1 change files.\n');
+    expect(run.stderr).not.toContain('Not every OFAC change file was read');
+    expect(standIn.requested.indexOf('/changes/history/2023')).toBeGreaterThan(
+      standIn.requested.indexOf('/csl.json'),
+    );
+    const verify = await runMirror(['verify'], { cwd, env: env() });
+    expect(verify.stdout).toMatch(
+      /ofacRemovals: +1 entries, 2025-03-21 to 2025-03-21, checked \d{4}-\d{2}-\d{2}T[\d:.]+Z, 0 files unread\n/,
+    );
+  });
+
+  it('exits 0 with the lists and GLEIF current when the change archive cannot be read, and says so', async () => {
+    const lists = Object.fromEntries(
+      Object.entries(LIST_BODIES).filter(([path]) => !path.startsWith('/changes')),
+    );
+    const header = { contentDate: GOLDEN_DATE };
+    standIn.serve(
+      {
+        lei2: { full: leiFile(header, [{ lei: LEI, legalName: 'A HOLDINGS' }]), deltas: {} },
+        rr: { full: rrFile(header, []), deltas: {} },
+        repex: { full: repexFile(header, []), deltas: {} },
+      },
+      lists,
+    );
+    const run = await runMirror(['init'], { cwd, env: env() });
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stderr).toMatch(/^Not every OFAC change file was read, so .*404/m);
+    expect(run.stdout).toContain('GLEIF loaded: 1 entities');
+    expect(await withMirror((service) => service.removalCoverage())).toEqual({
+      status: 'not_loaded',
+    });
+    const verify = await runMirror(['verify'], { cwd, env: env() });
+    expect(verify.stdout).toMatch(/ofacRemovals: +not loaded\n/);
+  });
+
+  it('loads the removals when a list failed, and still exits 1 for the list', async () => {
+    const { '/un.xml': _un, ...others } = LIST_BODIES;
+    standIn.serve({}, others);
+    const run = await runMirror(['init'], {
+      cwd,
+      env: { ...env(), SANCTIONS_INIT_SKIP_GLEIF: '1' },
+    });
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain('OFAC removals loaded: 1 removed entries');
   });
 
   it('exits 1 on a failed list when GLEIF is skipped', async () => {

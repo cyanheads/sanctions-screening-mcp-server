@@ -15,13 +15,13 @@ import { DESIGNATION_TABLE } from '@/services/screening/schema.js';
 import { fold } from '@/services/screening/text-matching.js';
 import { isOfacSource, SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
 
-/** The six BIS/State CSL lists, whose multi-program strings join on `"; "`. */
-const CSL_SOURCE_SET: ReadonlySet<SourceCode> = new Set(CSL_SOURCE_CODES);
+/** The lists whose multi-program strings join on `"; "`: the six CSL ones, and the UFLPA list's sections. */
+const SEMICOLON_SOURCES: ReadonlySet<SourceCode> = new Set([...CSL_SOURCE_CODES, 'dhs_uflpa']);
 
 /** What joins the programs of one entry on `source`; undefined on a list that publishes one per entry. */
 function programDelimiter(source: SourceCode): string | undefined {
   if (isOfacSource(source)) return ', ';
-  return CSL_SOURCE_SET.has(source) ? '; ' : undefined;
+  return SEMICOLON_SOURCES.has(source) ? '; ' : undefined;
 }
 
 /**

@@ -220,6 +220,7 @@ describe('mirror refresh — the GLEIF leg', () => {
     expect(after.sanctionsReady).toBe(true);
     // The run builds the exact-name index strict resolution reads first (#9).
     expect(after.exactNamesIndexed).toBe(true);
+    expect(run.output).toContain('OFAC removals loaded: 1 removed entries in 1 change files.');
   }, 60_000);
 
   it('loads the exceptions golden copy when no load of it is recorded', async () => {

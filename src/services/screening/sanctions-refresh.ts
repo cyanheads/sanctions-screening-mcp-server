@@ -1,9 +1,10 @@
 /**
- * @fileoverview The mirror refresh — the sanctions lists, then the GLEIF delta
- * windows — run in a scheduled HTTP child or by hand via `mirror refresh` —
- * and the long-run time bound both share with `mirror init`. Every run goes
- * through {@link refreshMirrors} under a {@link longRunSignal}, so a run that
- * stalls ends as a failure instead of holding the job open.
+ * @fileoverview The mirror refresh — the sanctions lists, the entries OFAC has
+ * removed from its own, then the GLEIF delta windows — run in a scheduled HTTP child
+ * or by hand via `mirror refresh` — and the long-run time bound both share with
+ * `mirror init`. Every run goes through {@link refreshMirrors} under a
+ * {@link longRunSignal}, so a run that stalls ends as a failure instead of holding
+ * the job open.
  * @module services/screening/sanctions-refresh
  */
 
@@ -17,6 +18,10 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { type GleifRefreshOutcome, refreshGleif } from '@/services/screening/gleif-sync.js';
+import {
+  type RemovalsSyncResult,
+  syncOfacRemovals,
+} from '@/services/screening/ofac-removals-sync.js';
 import { scheduledRefreshProcess } from '@/services/screening/scheduled-refresh-process.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
 
@@ -64,37 +69,52 @@ export interface RefreshMirrorsOptions {
 export interface RefreshMirrorsResult {
   /** The GLEIF leg's outcome; absent when `SANCTIONS_REFRESH_SKIP_GLEIF=1` skipped it. */
   gleif?: GleifRefreshOutcome;
+  /** What was read of OFAC's change archive, its failures included: they fail nothing here. */
+  removals: RemovalsSyncResult;
   sanctions: SyncResult;
 }
 
+const legNames = new Intl.ListFormat('en', { type: 'conjunction' });
+
 /**
  * One refresh run: re-harvest the sanctions lists (rebuilding the name and
- * identifier indexes), then bring the GLEIF mirror current from its checkpoint,
- * both under `signal`. `SANCTIONS_REFRESH_SKIP_GLEIF=1` skips the GLEIF leg.
+ * identifier indexes), read the entries OFAC has removed since, then bring the GLEIF
+ * mirror current from its checkpoint, all under `signal`.
+ * `SANCTIONS_REFRESH_SKIP_GLEIF=1` skips the GLEIF leg.
  *
- * A sanctions failure does not stop the GLEIF leg: the datasets are independent,
+ * A failed leg does not stop the ones after it: the datasets are independent,
  * and a list that stayed down for days would otherwise let the GLEIF mirror fall
  * past its one-month delta window into needing `mirror init`. The index builds are
  * part of that leg, so a list that is down does not hold them back either. A run
  * the signal ended stops there. A gap that needs `mirror init` is reported in the
- * result and logged, never attempted.
+ * result and logged, never attempted, and so is a change archive that could not be
+ * read ({@link syncOfacRemovals}).
  *
- * @throws The sanctions failure once the GLEIF leg has run, the GLEIF failure, or
- *   both together as an `AggregateError`.
+ * @throws The failure of the one leg that failed, once the rest have run, or those of
+ *   several together as an `AggregateError` naming them.
  */
 export async function refreshMirrors(
   service: ScreeningService,
   signal: AbortSignal,
   options: RefreshMirrorsOptions,
 ): Promise<RefreshMirrorsResult> {
-  const failures: unknown[] = [];
+  const failures: { error: unknown; leg: string }[] = [];
   let sanctions: SyncResult | undefined;
   try {
     sanctions = await service.syncSanctions('refresh', signal);
   } catch (err) {
     // Another writer is already refreshing the shared mirror.
     if (err instanceof McpError && err.data?.reason === 'sync_locked') throw err;
-    failures.push(err);
+    failures.push({ leg: 'the sanctions lists', error: err });
+  }
+  let removals: RemovalsSyncResult | undefined;
+  // A lists run the signal ended has failed with that reason already.
+  if (sanctions || !signal.aborted) {
+    try {
+      removals = await syncOfacRemovals(service, signal, { context: options.context });
+    } catch (err) {
+      failures.push({ leg: "OFAC's removed entries", error: err });
+    }
   }
   let gleif: GleifRefreshOutcome | undefined;
   if (process.env.SANCTIONS_REFRESH_SKIP_GLEIF === '1') {
@@ -111,23 +131,26 @@ export async function refreshMirrors(
         if (gleif.needsInit.length === 0) await service.indexLeiExactNames();
       }
     } catch (err) {
-      failures.push(err);
+      failures.push({ leg: 'the GLEIF data', error: err });
     }
   }
   if (failures.length > 1) {
-    throw new AggregateError(failures, 'Both the sanctions refresh and the GLEIF refresh failed.');
+    throw new AggregateError(
+      failures.map(({ error }) => error),
+      `The refresh failed for ${legNames.format(failures.map(({ leg }) => leg))}.`,
+    );
   }
-  if (failures.length === 1 || !sanctions) throw failures[0];
-  return { sanctions, ...(gleif ? { gleif } : {}) };
+  if (!sanctions || !removals || failures.length === 1) throw failures[0]?.error;
+  return { sanctions, removals, ...(gleif ? { gleif } : {}) };
 }
 
 /**
  * Register and start the mirror refresh on `SANCTIONS_REFRESH_CRON`. Each run is
- * a supervised compiled child running {@link refreshMirrors}: sanctions lists,
- * then GLEIF deltas only (never a golden copy), under a fresh time bound. A stall ends as a
- * failure the scheduler logs at error level, and the next tick starts a new run
- * rather than being skipped as an overlap. A failure to register is logged, not
- * thrown: the server keeps serving the mirror it has.
+ * a supervised compiled child running {@link refreshMirrors}: sanctions lists, OFAC's
+ * removed entries, then GLEIF deltas only (never a golden copy), under a fresh time
+ * bound. A stall ends as a failure the scheduler logs at error level, and the next
+ * tick starts a new run rather than being skipped as an overlap. A failure to
+ * register is logged, not thrown: the server keeps serving the mirror it has.
  *
  * @param runSignal The time bound of one run: {@link longRunSignal} of
  *   {@link REFRESH_HOURS}, unless a caller needs a shorter one.
@@ -146,7 +169,7 @@ export async function scheduleSanctionsRefresh(
         await run(runSignal(), ctx);
         logger.info('Scheduled mirror refresh complete', ctx);
       },
-      'Refreshes the sanctions watchlists, then applies the GLEIF deltas.',
+      "Refreshes the sanctions watchlists and OFAC's removed entries, then applies the GLEIF deltas.",
     );
     schedulerService.start(SANCTIONS_REFRESH_JOB);
   } catch (err) {

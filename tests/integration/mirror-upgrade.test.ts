@@ -39,7 +39,11 @@ import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
-import { FIXTURE_DESIGNATIONS, FIXTURE_LEI_ENTITIES } from '@/services/screening/fixtures.js';
+import {
+  FIXTURE_CHANGE_FILES,
+  FIXTURE_DESIGNATIONS,
+  FIXTURE_LEI_ENTITIES,
+} from '@/services/screening/fixtures.js';
 import { loadGleifGoldenCopies, refreshGleif } from '@/services/screening/gleif-sync.js';
 import {
   designationStoreSpec,
@@ -791,7 +795,7 @@ describe('a 0.6.1 mirror (schema version 2) opened by the current service', () =
     const after = await runToolContract(listSourcesTool, {});
     expect(after.isError).toBeFalsy();
     const refreshed = after.structuredContent as SourcesPayload;
-    expect(recorded()).toBe(11);
+    expect(recorded()).toBe(17);
     expect(refreshed).not.toHaveProperty('lastRefresh');
     for (const row of refreshed.sources.filter((source) => source.code !== 'gleif')) {
       expect(row.lastHarvestedAt! >= startedAt!, row.code).toBe(true);
@@ -1155,6 +1159,93 @@ describe('a 0.8.0 mirror opened by the current service', () => {
       await look();
       expect(readState).toHaveBeenCalledTimes(2);
     });
+  });
+});
+
+describe('a 0.9.1 mirror opened by the current service', () => {
+  /** The tables 0.9.1 does not have; everything else in the file it creates alike. */
+  const REMOVAL_TABLES = [
+    'ofac_change_check',
+    'ofac_change_file',
+    'ofac_removal',
+    'ofac_removal_identifier',
+    'ofac_removal_name',
+    'ofac_removal_name_fts',
+  ];
+  const removalObjects = (handle: SqliteHandle) =>
+    handle
+      .prepare<{ name: string }>(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'ofac\\_%' ESCAPE '\\' AND name NOT GLOB '*_fts_*' ORDER BY name",
+      )
+      .all()
+      .map((row) => row.name);
+  const open = () => sqliteMirrorStore({ path, ...designationStoreSpec });
+
+  beforeEach(async () => {
+    await getScreeningService().sourceCounts();
+    await getScreeningService().close();
+    resetScreeningService();
+    const store = open();
+    const handle = await store.raw();
+    handle.exec(REMOVAL_TABLES.map((table) => `DROP TABLE ${table};`).join(''));
+    expect(removalObjects(handle)).toEqual([]);
+    // Marks only a rebuild erases.
+    handle.exec("DELETE FROM name WHERE designation_id = 'ofac_sdn:FX-8008'");
+    handle.exec(`DELETE FROM ${IDENTIFIER_TABLE} WHERE designation_id = 'uk:FX-4004'`);
+    await store.close();
+    initScreeningService();
+  });
+
+  it('gains the empty removal tables with no reload or rebuild, and reads removals as not loaded', async () => {
+    const service = getScreeningService();
+    expect(await service.removalCoverage()).toEqual({ status: 'not_loaded' });
+    expect(await service.removalCount()).toBe(0);
+    expect(await service.getRemoval('39796')).toBeNull();
+    const handle = await service.designations.raw();
+    expect(removalObjects(handle)).toEqual(REMOVAL_TABLES);
+    const count = (sql: string) => handle.prepare<{ n: number }>(sql).get()?.n;
+    expect(count("SELECT COUNT(*) AS n FROM name WHERE designation_id = 'ofac_sdn:FX-8008'")).toBe(
+      0,
+    );
+    expect(
+      count(`SELECT COUNT(*) AS n FROM ${IDENTIFIER_TABLE} WHERE designation_id = 'uk:FX-4004'`),
+    ).toBe(0);
+    expect(schemaFacts(handle)).toEqual(CURRENT_SCHEMA);
+
+    const screen = await runToolContract(screenNameTool, { name: 'Ivan Testovich Volkov' });
+    expect(screen.structuredContent).toMatchObject({ hits: [{ sourceEntryId: 'FX-1001' }] });
+    await service.recordChangePublications(
+      [{ publicationId: 2, uploadedAt: '2023-03-21T00:00:00' }],
+      '2026-12-28T04:00:00.000Z',
+    );
+    for (const file of FIXTURE_CHANGE_FILES) await service.ingestChangeFile(file);
+    expect((await service.getRemoval('FX-1101'))?.removal.removalDate).toBe('2023-03-21');
+  });
+
+  it('gains them while another process adds them too', async () => {
+    const raw = await getScreeningService().designations.raw();
+    const store = open();
+    const other = await store.raw();
+    try {
+      other.exec('PRAGMA busy_timeout = 0');
+      const transaction = raw.transaction.bind(raw);
+      vi.spyOn(raw, 'transaction').mockImplementationOnce((run, mode) =>
+        transaction(() => {
+          // The first read fixes what this transaction sees. Then the other process gets its turn.
+          raw.prepare('SELECT 1 FROM source_harvest').get();
+          try {
+            other.exec('CREATE TABLE ofac_change_check (id INTEGER PRIMARY KEY, listed_at TEXT)');
+          } catch {
+            // It found the file locked, and in its own process would wait here.
+          }
+          return run();
+        }, mode),
+      );
+      expect(await getScreeningService().removalCoverage()).toEqual({ status: 'not_loaded' });
+      expect(removalObjects(other)).toEqual(REMOVAL_TABLES);
+    } finally {
+      await store.close();
+    }
   });
 });
 

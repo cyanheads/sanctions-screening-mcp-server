@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type ErrorContract, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import type { SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
@@ -17,6 +18,7 @@ import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
+import { FIXTURE_DESIGNATIONS } from '@/services/screening/fixtures.js';
 import {
   parseEu,
   parseOfac,
@@ -26,7 +28,8 @@ import {
 } from '@/services/screening/sanctions-ingest.js';
 import { LEI_STRICT_SCAN_BOUND } from '@/services/screening/screening-service.js';
 import { parseXml } from '@/services/screening/xml.js';
-import { DAY_1, harvested, recordRun } from '../services/_harvests.js';
+import { removedEntity, storeRemovals, TORNADO_CASH } from '../services/_change-files.js';
+import { DAY_1, harvested, recordRun, storeOnEach } from '../services/_harvests.js';
 import {
   emptyGlobalService,
   type SeededService,
@@ -1613,6 +1616,230 @@ describe('UN reference numbers on both surfaces (issue #89)', () => {
     expect(hitsOf(none)[0]).toMatchObject({ sourceEntryId: 'FX-1001' });
     expect(hitsOf(none)[0]).not.toHaveProperty('unReferenceNumber');
     expect(textOf(none)).not.toContain('UN reference');
+  });
+});
+
+describe('entries OFAC has removed, beside the hits of a name screen (issue #143)', () => {
+  let seeded: SeededService;
+  beforeEach(async () => {
+    seeded = await seededGlobalService();
+    await recordRun(seeded.service, DAY_1, 'complete', harvested(DAY_1));
+  });
+  afterEach(async () => {
+    await seeded.cleanup();
+  });
+
+  type Input = Parameters<typeof runToolContract<typeof screenNameTool>>[1];
+  interface Screened {
+    hits: { sourceEntryId: string }[];
+    notice?: string;
+    ofacRemovals?: { matchType: string; sourceEntryId: string }[];
+    ofacRemovalsTotal?: number;
+    totalAvailable: number;
+  }
+
+  async function screen(input: Input): Promise<Screened & { text: string }> {
+    const result = await runToolContract(screenNameTool, input);
+    expect(result.isError, contentOf(result)).toBeFalsy();
+    return { ...(result.structuredContent as unknown as Screened), text: contentOf(result) };
+  }
+
+  const removedIds = async (input: Input) =>
+    (await screen(input)).ofacRemovals?.map((entry) => `${entry.matchType} ${entry.sourceEntryId}`);
+
+  it('returns the removal with its date and change file on both surfaces, and no hit', async () => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [TORNADO_CASH]);
+    const result = await screen({ name: 'Tornado Cash', minScore: 1 });
+    expect(result).toMatchObject({ hits: [], totalAvailable: 0, ofacRemovalsTotal: 1 });
+    expect(result.ofacRemovals).toEqual([
+      {
+        sourceEntryId: '39796',
+        sources: ['ofac_sdn'],
+        entityType: 'organization',
+        primaryName: 'TORNADO CASH',
+        matchedName: 'TORNADO CASH',
+        matchedNameType: 'primary',
+        matchType: 'exact',
+        program: 'CYBER2, DPRK3',
+        designationDate: '2022-11-08',
+        removalDate: '2025-03-21',
+        changeFileUrl: 'https://sanctionslistservice.ofac.treas.gov/changes/632',
+      },
+    ]);
+    expect(result.text).toContain('### TORNADO CASH — exact · removed 2025-03-21\n');
+    expect(result.text).toContain('**ofacRemovalsTotal:** 1');
+  });
+
+  it('names the alias that matched, and matches no approximate name', async () => {
+    expect((await screen({ name: 'DMP Exchange' })).ofacRemovals).toMatchObject([
+      { sourceEntryId: 'FX-1101', matchedName: 'DMP Exchange', matchedNameType: 'aka' },
+    ]);
+    for (const matchMode of ['strict', 'fuzzy'] as const) {
+      const result = await screen({ name: 'Delisted Mixr Protocol', matchMode, minScore: 0.1 });
+      expect(result, matchMode).not.toHaveProperty('ofacRemovals');
+      expect(result, matchMode).not.toHaveProperty('ofacRemovalsTotal');
+      expect(result.text, matchMode).not.toContain('OFAC has removed');
+    }
+  });
+
+  it.each([
+    ['an OFAC list it was removed from', { sources: ['ofac_sdn'] }, ['exact FX-1101']],
+    ['the other OFAC list alone', { sources: ['ofac_consolidated'] }, undefined],
+    ['no OFAC list', { sources: ['eu', 'uk', 'un'] }, undefined],
+    ['an empty sources, which is every list', { sources: [] }, ['exact FX-1101']],
+    ['its own class', { entityType: 'organization' }, ['exact FX-1101']],
+    ['another class', { entityType: 'person' }, undefined],
+    ['a later page', { offset: 1 }, undefined],
+  ] as [string, Partial<Input>, string[] | undefined][])(
+    'is shown to a screen of %s as the hits would be',
+    async (_case, input, expected) => {
+      expect(await removedIds({ name: 'Delisted Mixer Protocol', ...input })).toEqual(expected);
+    },
+  );
+
+  it('holds at most limit entries, exact first and then the latest, with the total beside it', async () => {
+    await storeRemovals(seeded.service, 10, '2023-10-04', [
+      removedEntity({ id: '901', name: 'Invented Mixer' }),
+      removedEntity({ id: '902', name: 'Invented Mixer Alpha' }),
+    ]);
+    await storeRemovals(seeded.service, 11, '2024-10-04', [
+      removedEntity({ id: '903', name: 'Invented Mixer Beta' }),
+      removedEntity({ id: '904', name: 'Invented Mixer Gamma' }),
+    ]);
+    const all = ['exact 901', 'strong 903', 'strong 904', 'strong 902'];
+    for (const [limit, shown] of [
+      [25, 4],
+      [4, 4],
+      [3, 3],
+      [1, 1],
+    ] as const) {
+      const result = await screen({ name: 'Invented Mixer', limit });
+      expect(result.ofacRemovalsTotal, `limit ${limit}`).toBe(4);
+      expect(
+        result.ofacRemovals?.map((entry) => `${entry.matchType} ${entry.sourceEntryId}`),
+        `limit ${limit}`,
+      ).toEqual(all.slice(0, shown));
+      expect(result.text).toContain('**ofacRemovalsTotal:** 4');
+    }
+  });
+
+  it('shows a party OFAC lists again under a new ID as a hit and as a removal', async () => {
+    await storeRemovals(seeded.service, 872, '2026-05-20', [
+      removedEntity({ id: '54707', name: 'Ivan Testovich Volkov', type: 'Individual' }),
+    ]);
+    const result = await screen({ name: 'Ivan Testovich Volkov' });
+    expect(result.hits[0]).toMatchObject({ sourceEntryId: 'FX-1001' });
+    expect(result.ofacRemovals).toMatchObject([{ sourceEntryId: '54707' }]);
+  });
+
+  it('drops an entry from the group once an OFAC list holds its ID', async () => {
+    const [listed] = FIXTURE_DESIGNATIONS.filter(
+      ({ sourceEntryId }) => sourceEntryId === 'FX-2002',
+    );
+    if (!listed) throw new Error('the fixture lost FX-2002');
+    await seeded.service.ingestDesignations([
+      {
+        ...listed,
+        id: 'ofac_consolidated:FX-1101',
+        sourceEntryId: 'FX-1101',
+        primaryName: 'Delisted Mixer Protocol',
+      },
+    ]);
+    const result = await screen({ name: 'Delisted Mixer Protocol' });
+    expect(result.hits).toMatchObject([{ sourceEntryId: 'FX-1101' }]);
+    expect(result).not.toHaveProperty('ofacRemovals');
+    // Nor when the list that holds it was not searched.
+    expect(
+      await removedIds({ name: 'Delisted Mixer Protocol', sources: ['ofac_sdn'] }),
+    ).toBeUndefined();
+  });
+
+  it('leaves a removal out of the tools that describe current listings, which say where to look', async () => {
+    const lei = '5493001KJTIIGC8Y1R12';
+    await storeRemovals(seeded.service, 929, '2026-07-27', [
+      removedEntity({ id: '54708', name: 'Fictional Trading Company LLC' }),
+    ]);
+    expect(await removedIds({ name: 'Fictional Trading Company LLC' })).toEqual(['exact 54708']);
+    for (const result of [
+      await runToolContract(getEntityTool, { lei }),
+      await runToolContract(traceOwnershipTool, { lei, screenNodes: true }),
+    ]) {
+      const structured = JSON.stringify(result.structuredContent);
+      expect(structured).toContain('FX-2002');
+      expect(`${structured} ${contentOf(result)}`).not.toMatch(/54708|ofacRemovals|has removed/);
+    }
+    for (const { description } of [getEntityTool, traceOwnershipTool]) {
+      expect(description).toMatch(
+        /sanctions_screen_name[^.]*\. Entries OFAC has removed are not shown|Entries OFAC has removed are not shown: screen the name with sanctions_screen_name/,
+      );
+    }
+  });
+
+  it('changes nothing else in a result: the same calls with the removals stored and without', async () => {
+    await storeRemovals(seeded.service, 872, '2026-05-20', [
+      removedEntity({ id: '54707', name: 'Ivan Testovich Volkov', type: 'Individual' }),
+      removedEntity({ id: '54708', name: 'Fictional Trading Company LLC' }),
+      removedEntity({ id: '54709', name: 'Katarina Volkov Beispiel', type: 'Individual' }),
+      removedEntity({ id: '54710', name: 'Van Der Berg Shipping' }),
+      removedEntity({ id: '54711', name: 'Fictional Party' }),
+    ]);
+    // One party on every list, each matched by the same words, so that a screen has pages.
+    await storeOnEach(seeded.service);
+    const calls: Input[] = [
+      { name: 'Fictional Party' },
+      { name: 'Fictional Party', limit: 5 },
+      { name: 'Fictional Party', limit: 5, offset: 5 },
+      { name: 'Fictional Party', limit: 5, offset: 90 },
+      { name: 'Fictional Party', matchMode: 'fuzzy', limit: 4 },
+      { name: 'Ivan Testovich Volkov' },
+      { name: 'Volkov' },
+      { name: 'Volkov', limit: 1 },
+      { name: 'Volkov', limit: 1, offset: 1 },
+      { name: 'Volkov', offset: 40 },
+      { name: 'Volkov', matchMode: 'fuzzy', minScore: 0.5 },
+      { name: 'Ivan Testovich Wolkov' },
+      { name: 'Beispiel', entityType: 'person', minScore: 0.6 },
+      { name: 'Fictional Trading Company Limited' },
+      { name: 'Van Der Berg Shipping', limit: 500 },
+      { name: 'Delisted Mixer Protocol', minScore: 1 },
+      { name: 'Volkov', sources: ['eu', 'uk', 'un'] },
+    ];
+    /** The notice without what the removals add to it. */
+    const before = (notice = '') =>
+      notice
+        .replace(/ ?ofacRemovals holds entries .* reading it as delisted\./, '')
+        .replace(/ ?OFAC's removal records start on .* may not be\./, '');
+    const run = async () => {
+      const results = [];
+      for (const call of calls) {
+        const { notice, ofacRemovals, ofacRemovalsTotal, text, ...rest } = await screen(call);
+        const [hitsText] = text.split(
+          /\n?\*\*\d+ entr(?:y|ies) OFAC has removed\*\*|> Screening aid/,
+        );
+        results.push({
+          removals: ofacRemovals?.length ?? 0,
+          same: { ...rest, notice: before(notice), hitsText: hitsText?.trimEnd() },
+        });
+      }
+      return results;
+    };
+
+    const stored = await run();
+    const handle = (await seeded.service.designations.raw()) as SqliteHandle;
+    for (const table of ['ofac_removal', 'ofac_removal_name', 'ofac_removal_identifier']) {
+      handle.exec(`DELETE FROM ${table}`);
+    }
+    const without = await run();
+
+    expect(stored.map(({ removals }) => removals)).toEqual([
+      1, 1, 0, 0, 1, 1, 2, 1, 0, 0, 2, 0, 1, 0, 1, 1, 0,
+    ]);
+    expect(without.map(({ removals }) => removals)).toEqual(calls.map(() => 0));
+    expect(stored.map(({ same }) => same)).toEqual(without.map(({ same }) => same));
+    // The calls cover what a removal could have moved: pages, and the approximate search.
+    // Seventeen lists, and the party on both of OFAC's is one hit.
+    expect(stored[1]?.same).toMatchObject({ totalAvailable: 16, hasMore: true, nextOffset: 5 });
+    expect(stored.some(({ same }) => 'fuzzySources' in same)).toBe(true);
   });
 });
 

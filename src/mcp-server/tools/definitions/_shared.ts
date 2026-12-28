@@ -5,13 +5,15 @@
  * model cannot present a fuzzy hit as a verdict. The sources payload is built
  * here, once, so `sanctions_list_sources` and `sanctions://sources` serve the
  * same object and cannot drift apart as sources are added or licenses change.
+ * What is said of the entries OFAC has removed is here too: their fields, how
+ * they print, and what the records behind them cannot show.
  * @module mcp-server/tools/definitions/_shared
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { getServerConfig } from '@/config/server-config.js';
-import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
+import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { DEFAULT_SOURCE_URLS, getServerConfig } from '@/config/server-config.js';
+import { isLocalCopy } from '@/services/screening/document-ingest.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
 import {
   type SourceHarvestState,
@@ -19,6 +21,11 @@ import {
   withheldNotices,
 } from '@/services/screening/source-harvest.js';
 import {
+  entryIdCanChange,
+  isOfacSource,
+  type OfacSource,
+  type RemovalCoverage,
+  type RemovedEntry,
   SOURCE_CODES,
   SOURCE_LABELS,
   type SourceCode,
@@ -42,7 +49,7 @@ const mirrorCommand = (action: 'init' | 'refresh'): string =>
  * The `mirror_not_ready` recovery wherever the lists are read. The caller often
  * cannot run a command on the server, so each text says who has to.
  */
-export const LISTS_NOT_LOADED_RECOVERY = `The sanctions and export-control lists have never finished loading here, and only whoever runs this server can load them, with ${mirrorCommand('init')}. Set SANCTIONS_INIT_SKIP_GLEIF=1 to load the lists alone; without it the command also loads the GLEIF company data, which takes hours. Call again once sanctions_list_sources reports sanctionsReady true.`;
+export const LISTS_NOT_LOADED_RECOVERY = `The lists have never finished loading here, and only whoever runs this server can load them, with ${mirrorCommand('init')}. Set SANCTIONS_INIT_SKIP_GLEIF=1 to load the lists alone; without it the command also loads the GLEIF company data, which takes hours. Call again once sanctions_list_sources reports sanctionsReady true.`;
 
 /** The `mirror_not_ready` recovery wherever GLEIF is read. */
 export const GLEIF_NOT_LOADED_RECOVERY = `The GLEIF company data has never finished loading here, and only whoever runs this server can load it, with ${mirrorCommand('init')}, which takes hours. sanctions_screen_name and sanctions_screen_identifier do not need it. Call again once sanctions_list_sources reports leiReady true.`;
@@ -52,6 +59,9 @@ export const GLEIF_RELOAD_TEXT = `a full GLEIF load, which takes hours and which
 
 /** What loads GLEIF reporting exceptions a mirror was never given. */
 export const EXCEPTIONS_LOAD_TEXT = `Whoever runs this server loads them with ${mirrorCommand('refresh')}, or with mirror init if that command asks for it.`;
+
+/** What is missing while OFAC's removal records are not loaded, and what loads them. */
+export const REMOVALS_NOT_LOADED_TEXT = `an entry that OFAC listed and later removed looks the same as one it never listed. Whoever runs this server can load them with ${mirrorCommand('refresh')}.`;
 
 /**
  * The most characters and words `sanctions_screen_name` and
@@ -81,37 +91,243 @@ export const HARVEST_NOTICE_TEXT =
 /** {@link HARVEST_NOTICE_TEXT}, where the result shows fields an earlier release may not have read. */
 export const HARVEST_AND_PARSER_NOTICE_TEXT = `${HARVEST_NOTICE_TEXT} A list last harvested by an earlier version of this server is named with the fields its entries may be missing.`;
 
-/**
- * Said wherever an entry ID is described or asked for. What the ID is derived
- * from is not published; that one can change on an edit is all that is known.
- */
-export const CSL_ENTRY_ID_TEXT =
-  'An entry ID on the six CSL lists (bis_* and state_*) can change when the record is edited.';
+/** The lists a screen or a browse covers, by what they restrict. */
+export const LISTS_TEXT =
+  'OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export controls, EU Regulation 833/2014, UFLPA, Section 1260H, FinCEN special measures, and development-bank debarments';
 
-/** The `designation_not_found` hint on a CSL list, whose old IDs read as unknown ones. */
-const CSL_NOT_FOUND_HINT =
+/** What a `program` field holds, which on some lists is no program. */
+export const PROGRAM_TEXT =
+  'What the list published the entry under: a sanctions program or regime, or a measure, section, country, or debarring body. On fincen_sm it is the published stage of the rulemaking, not whether the measure is in effect. Absent when unpublished.';
+
+/** Said wherever an entry ID is described or asked for: {@link entryIdCanChange}, in words. */
+export const ENTRY_ID_TEXT =
+  'On every list but ofac_*, eu, uk, and un, an entry ID can change when the record is edited.';
+
+/** The `designation_not_found` hint where {@link entryIdCanChange}: an old ID reads as an unknown one. */
+const CHANGED_ID_HINT =
   'An entry ID on this list can change when the record is edited, so a miss does not show a delisting. Screen the name again with sanctions_screen_name, which returns the sourceEntryId each hit is stored under.';
 
 /**
- * The `designation_not_found` failure of `sanctions_get_designation` and its
- * resource: a message that says when the list searched is not current, and, for
- * a CSL list, a hint in place of the declared recovery. Neither lets a miss read
- * as a delisting where the mirror cannot show one. Entries a list kept qualify
- * a match, not a miss, so they go unmentioned here.
+ * An entry OFAC has removed, as every surface that returns one describes it. A screen
+ * adds how the entry matched. OFAC marks a deleted duplicate as it marks a delisting,
+ * so every text here says that an entry was removed, never a party.
  */
-export function designationNotFound(
+export const RemovedEntrySchema = z.object({
+  sourceEntryId: z
+    .string()
+    .describe(
+      "OFAC's entry ID for the removed entry. A party that OFAC lists again can have a new one.",
+    ),
+  sources: z
+    .array(z.enum(['ofac_sdn', 'ofac_consolidated']))
+    .describe(
+      'The searched OFAC lists the entry was removed from. ofac_consolidated is any OFAC list other than the SDN List.',
+    ),
+  entityType: z
+    .enum(['person', 'organization', 'vessel', 'aircraft', 'unknown'])
+    .describe('Entity classification as published by OFAC.'),
+  primaryName: z.string().describe('Primary name of the entry when it was removed.'),
+  program: z
+    .string()
+    .optional()
+    .describe(
+      'The sanctions programs the entry was listed under when it was removed, several joined with ", ".',
+    ),
+  designationDate: z
+    .string()
+    .optional()
+    .describe('When OFAC put the entry on the list, YYYY-MM-DD.'),
+  removalDate: z
+    .string()
+    .describe(
+      "The date of the OFAC publication that removed the entry, YYYY-MM-DD. It is OFAC's publication date, not a legal effective date.",
+    ),
+  changeFileUrl: z
+    .string()
+    .describe('The OFAC change file that removed the entry: the official record to check.'),
+});
+
+type RemovedEntryOutput = z.infer<typeof RemovedEntrySchema>;
+
+/** What the description of `ofacRemovals` says on every screen, after which entries match and before when it is absent. */
+export const REMOVAL_GROUP_TEXT =
+  "They are not listed now and are not counted in hits. A removal is not a clearance: OFAC also removes duplicate entries and lists some parties again, so the party can be listed under another entry ID or on another list. Covers OFAC removals published since 26 September 2022 only; no other list's removals are recorded.";
+
+/** What a screen's `notice` says of the removals behind it: {@link removalNotices}, in words. */
+export const REMOVAL_NOTICE_TEXT =
+  "When an OFAC list was searched, it also says how to read ofacRemovals, and when OFAC's removal records are not loaded, not all read, or older than the lists.";
+
+/** What a result owes a caller about the records its removals come from, when they cannot show every one. */
+function removalCoverageNotices(coverage: RemovalCoverage): string[] {
+  if (coverage.status === 'not_loaded') {
+    return [`OFAC's removal records are not loaded here, so ${REMOVALS_NOT_LOADED_TEXT}`];
+  }
+  const { behind, filesListed, filesUnread, lastCheckedAt } = coverage;
+  return [
+    ...(filesUnread > 0
+      ? [
+          `${filesUnread.toLocaleString('en-US')} of ${filesListed.toLocaleString('en-US')} OFAC change files ${filesUnread === 1 ? 'has' : 'have'} not been read yet, so some OFAC removals may not be shown.`,
+        ]
+      : []),
+    ...(behind
+      ? [
+          `OFAC's removal records were last checked ${lastCheckedAt.slice(0, 10)}, so a removal published since then is not shown.`,
+        ]
+      : []),
+  ];
+}
+
+/**
+ * What a screen over an OFAC list says of OFAC's removals, after its other notices:
+ * how to read the group when it holds one, what the records cannot show, and, when
+ * no listed entry `matched` exactly, which removals were never looked for. `removals`
+ * is undefined where none were: on a later page, or with no records loaded.
+ */
+export function removalNotices(
+  coverage: RemovalCoverage,
+  screened: 'identifier' | 'name',
+  { matched, removals }: { matched: boolean; removals: number | undefined },
+): string[] {
+  const limits = removalCoverageNotices(coverage);
+  if (removals) {
+    return [
+      "ofacRemovals holds entries that OFAC has removed from its lists; hits does not count them. A removal is not a clearance. OFAC also removes duplicate entries, and lists some parties again under a new entry ID, so check hits and screen the party's other names before reading it as delisted.",
+      ...limits,
+    ];
+  }
+  if (coverage.status === 'not_loaded' || removals === undefined || matched) return limits;
+  const start = `OFAC's removal records start on ${coverage.coversFrom}`;
+  return [
+    ...limits,
+    screened === 'name'
+      ? `${start} and are never searched for approximate matches, so an entry removed before then is not shown, and one under another spelling may not be.`
+      : `${start}, so an entry removed before then is not shown.`,
+  ];
+}
+
+/**
+ * The entries OFAC has removed as `format()` shows them, below the hits and apart from
+ * them. `matchOf` says how one matched, as Markdown the caller has escaped, and the
+ * match type its heading carries, if it has one.
+ */
+export function removalLines<Removal extends RemovedEntryOutput>(
+  removals: readonly Removal[],
+  matchOf: (removal: Removal) => { evidence: string; type?: string },
+): string[] {
+  const esc = escapeMarkdownInline;
+  return [
+    `**${removals.length} ${removals.length === 1 ? 'entry' : 'entries'} OFAC has removed** — not listed now, and not counted as a match:\n`,
+    ...removals.flatMap((removal) => {
+      const { evidence, type } = matchOf(removal);
+      const from = removal.sources.map((code) => `${SOURCE_LABELS[code]} (\`${code}\`)`).join(', ');
+      return [
+        `### ${esc(removal.primaryName)} — ${type ? `${type} · ` : ''}removed ${esc(removal.removalDate)}`,
+        `**Removed from:** ${from} | **Entry ID:** ${esc(removal.sourceEntryId)} | **Type:** ${removal.entityType}`,
+        evidence,
+        ...(removal.program ? [`**Program:** ${esc(removal.program)}`] : []),
+        ...(removal.designationDate ? [`**Designated:** ${esc(removal.designationDate)}`] : []),
+        `**Change file:** ${markdownLink(removal.changeFileUrl, removal.changeFileUrl)}`,
+        '',
+      ];
+    }),
+  ];
+}
+
+const inWords = new Intl.ListFormat('en', { type: 'conjunction' });
+
+/** `designation_not_found` data: a hint that replaces the declared recovery, and the removal that explains the miss. */
+interface NotFoundData extends Record<string, unknown> {
+  recovery?: { hint: string };
+  removal?: RemovedEntry & { sameNameEntries?: { source: SourceCode; sourceEntryId: string }[] };
+}
+
+/**
+ * Why an OFAC list does not hold `entryId`, as far as the mirror knows: OFAC removed
+ * the entry, or has it on its other list, or neither. Only an OFAC list can say, since
+ * no other list's removals are recorded.
+ */
+async function ofacMiss(
+  svc: ScreeningService,
+  source: OfacSource,
+  entryId: string,
+): Promise<{ data: NotFoundData; says: string[] }> {
+  // Before the lookups, so a refresh that ends in between leaves a sentence too many, not one too few.
+  const coverage = await svc.removalCoverage();
+  const removed = await svc.getRemoval(entryId);
+  if (removed) {
+    const { removal, sameName } = removed;
+    const { changeFileUrl, designationDate, entityType, primaryName, program } = removal;
+    const details = [
+      primaryName,
+      `type ${entityType}`,
+      ...(program ? [`program ${program}`] : []),
+      ...(designationDate ? [`designated ${designationDate}`] : []),
+    ].join(', ');
+    const listed = sameName.map((entry) => `${entry.source} ${entry.sourceEntryId}`);
+    return {
+      data: {
+        recovery: {
+          hint: `A removal is not a clearance: OFAC also removes duplicate entries and lists some parties again, so the party can be listed under another entry ID. Screen its names with sanctions_screen_name, and check the removal in ${changeFileUrl}.`,
+        },
+        removal: { ...removal, ...(sameName.length > 0 ? { sameNameEntries: sameName } : {}) },
+      },
+      says: [
+        `OFAC removed entry ${removal.sourceEntryId} (${details}) from ${inWords.format(removal.sources)} on ${removal.removalDate}.`,
+        ...(listed.length > 0
+          ? [
+              `OFAC now lists the same name under ${inWords.format(listed)}, ${listed.length === 1 ? 'which' : 'each of which'} can be the same party or a namesake.`,
+            ]
+          : []),
+      ],
+    };
+  }
+  const other = source === 'ofac_sdn' ? 'ofac_consolidated' : 'ofac_sdn';
+  const elsewhere = await svc.resolveDesignation(other, entryId);
+  if (elsewhere.kind === 'found') {
+    return {
+      data: { recovery: { hint: `Call again with source ${other}.` } },
+      says: [`Entry ${elsewhere.designation.sourceEntryId} is on ${other}, not on ${source}.`],
+    };
+  }
+  return {
+    data: {},
+    says: [
+      ...(coverage.status === 'loaded'
+        ? [`OFAC's removal records, which start on ${coverage.coversFrom}, hold no such entry.`]
+        : []),
+      ...removalCoverageNotices(coverage),
+    ],
+  };
+}
+
+/**
+ * The `designation_not_found` failure of `sanctions_get_designation` and its
+ * resource: a message that says what became of an OFAC entry ({@link ofacMiss}) and
+ * when the list searched is not current, and a hint in place of the declared recovery
+ * where the miss calls for another step. None of it lets a miss read as a delisting
+ * where the mirror cannot show one. Entries a list kept qualify a match, not a miss,
+ * so they go unmentioned here.
+ */
+export async function designationNotFound(
+  svc: ScreeningService,
   source: SourceCode,
   entryId: string,
   states: readonly SourceHarvestState[],
-): { data: { recovery?: { hint: string } }; message: string } {
+): Promise<{ data: NotFoundData; message: string }> {
   const harvest = standingNotices(states);
-  const csl = CSL_SOURCE_CODES.some((code) => code === source);
+  const { data, says } = isOfacSource(source)
+    ? await ofacMiss(svc, source, entryId)
+    : {
+        data: entryIdCanChange(source) ? { recovery: { hint: CHANGED_ID_HINT } } : {},
+        says: [],
+      };
   return {
-    data: csl ? { recovery: { hint: CSL_NOT_FOUND_HINT } } : {},
+    data,
     message: [
       `No ${source} designation with entry ID, reference number, or UN reference number "${entryId}".`,
+      ...says,
       ...harvest,
-      ...(harvest.length > 0 ? ['This miss does not show a delisting.'] : []),
+      ...(harvest.length > 0 && !data.removal ? ['This miss does not show a delisting.'] : []),
     ].join(' '),
   };
 }
@@ -120,7 +336,7 @@ export function designationNotFound(
 export const SOURCE_LICENSES: Record<SourceCode, string> = {
   ofac_sdn: 'US Government public domain',
   ofac_consolidated: 'US Government public domain',
-  eu: 'EU consolidated list — freely redistributable',
+  eu: 'Reuse permitted with acknowledgement of the source: © European Union',
   uk: 'Open Government Licence v3.0 (attribution required)',
   un: 'Freely redistributable',
   bis_el: 'US Government public domain; ITA terms: https://developer.trade.gov/terms-of-service',
@@ -129,6 +345,14 @@ export const SOURCE_LICENSES: Record<SourceCode, string> = {
   bis_meu: 'US Government public domain; ITA terms: https://developer.trade.gov/terms-of-service',
   state_dtc: 'US Government public domain; ITA terms: https://developer.trade.gov/terms-of-service',
   state_acn: 'US Government public domain; ITA terms: https://developer.trade.gov/terms-of-service',
+  eu_833:
+    'CC BY 4.0: © European Union, https://eur-lex.europa.eu. This server divided the annexes into entries. Only the Official Journal of the European Union is authentic',
+  ca: 'Open Government Licence – Canada: Contains information licensed under the Open Government Licence – Canada.',
+  dhs_uflpa: 'US Government public domain',
+  dod_1260h: 'US Government public domain',
+  fincen_sm: 'US Government public domain',
+  mdb_debarred:
+    'CC BY 4.0: Inter-American Development Bank, et al. (2026). Dataset of Sanctioned firms and individuals. IDB Open Data. https://doi.org/10.60966/7pfpgt0f. This server divided some titles into names and numbers',
 };
 
 /** GLEIF golden copy is CC0 — cited but no attribution required. */
@@ -140,10 +364,13 @@ const GLEIF_SOURCE_LABEL = 'GLEIF LEI (Level 1 entities + Level 2 ownership)';
 /**
  * The upstream URL each sanctions source is harvested from. Read from config
  * rather than a static table so an operator's own mirror endpoint is what gets
- * reported, not always the public default.
+ * reported, not always the public default. A local copy's path says nothing to a
+ * caller, so the publisher's address stands in for it.
  */
 export function sourceUrls(): Record<SourceCode, string> {
   const cfg = getServerConfig();
+  const orPublished = (configured: string, published: string) =>
+    isLocalCopy(configured) ? published : configured;
   return {
     ofac_sdn: cfg.ofacSdnUrl,
     ofac_consolidated: cfg.ofacConsolidatedUrl,
@@ -156,6 +383,12 @@ export function sourceUrls(): Record<SourceCode, string> {
     bis_meu: cfg.cslUrl,
     state_dtc: cfg.cslUrl,
     state_acn: cfg.cslUrl,
+    eu_833: orPublished(cfg.euPublicationsBaseUrl, DEFAULT_SOURCE_URLS.euPublicationsBase),
+    ca: orPublished(cfg.caSanctionsUrl, DEFAULT_SOURCE_URLS.caSanctions),
+    dhs_uflpa: orPublished(cfg.dhsUflpaUrl, DEFAULT_SOURCE_URLS.dhsUflpa),
+    dod_1260h: orPublished(cfg.dod1260hUrl, DEFAULT_SOURCE_URLS.dod1260h),
+    fincen_sm: orPublished(cfg.fincenSmUrl, DEFAULT_SOURCE_URLS.fincenSm),
+    mdb_debarred: orPublished(cfg.mdbDebarredUrl, DEFAULT_SOURCE_URLS.mdbDebarred),
   };
 }
 
@@ -169,15 +402,26 @@ export type SourcesPayload = z.infer<typeof SourcesPayloadSchema>;
  * whether the last full GLEIF load wrote entity status and successors. A
  * sanctions row carries its list's last recorded harvest and document date
  * only once one is recorded, and `lastRefresh` appears only while a refresh is
- * running or after one failed. Every URL is the configured one, reported as is.
+ * running or after one failed. `ofacRemovals` dates and counts its record only once
+ * some of it is loaded. Every URL is the configured one, reported as is.
  */
 export async function buildSourcesPayload(svc: ScreeningService): Promise<SourcesPayload> {
-  const [counts, sanctions, lei, alternateNamesIndexed, entityStatusLoaded] = await Promise.all([
+  const [
+    counts,
+    sanctions,
+    lei,
+    alternateNamesIndexed,
+    entityStatusLoaded,
+    removals,
+    removalCount,
+  ] = await Promise.all([
     svc.sourceCounts(),
     svc.sanctionsReadiness(),
     svc.leiReadiness(),
     svc.leiNamesIndexed(),
     svc.leiEntityStatusLoaded(),
+    svc.removalCoverage(),
+    svc.removalCount(),
   ]);
   const urlFor = sourceUrls();
   const unloaded = counts.filter(({ recordCount }) => recordCount === 0).map(({ code }) => code);
@@ -233,6 +477,20 @@ export async function buildSourcesPayload(svc: ScreeningService): Promise<Source
         license: GLEIF_LICENSE,
       },
     ],
+    ofacRemovals: {
+      loaded: removals.status === 'loaded',
+      recordCount: removalCount,
+      ...(removals.status === 'loaded'
+        ? {
+            coversFrom: removals.coversFrom,
+            coversThrough: removals.coversThrough,
+            lastCheckedAt: removals.lastCheckedAt,
+            unreadFiles: removals.filesUnread,
+          }
+        : {}),
+      url: getServerConfig().ofacChangesUrl,
+      license: SOURCE_LICENSES.ofac_sdn,
+    },
   };
 }
 
@@ -263,7 +521,7 @@ export const ValiditySchema = z
   .string()
   .optional()
   .describe(
-    "The list's own mark on an identifier it knows to be bad: Fraudulent (OFAC); knownExpired, knownFalse, reportedLost, or revokedByIssuer (EU, several joined with '; '); or unknown (ValidityID N), an OFAC mark its file does not define. Absent when the list marks nothing. Only the OFAC and EU lists publish marks. Expiry dates are not read: an unmarked document can still have expired.",
+    "The list's own mark on an identifier it knows to be bad: Fraudulent (OFAC); Not valid (a removed OFAC entry); knownExpired, knownFalse, reportedLost, or revokedByIssuer (EU, several joined with '; '); or unknown (ValidityID N), an OFAC mark its file does not define. Absent when the list marks nothing. Only the OFAC and EU lists publish marks. Expiry dates are not read: an unmarked document can still have expired.",
   );
 
 /** A designation's identifier, as its list publishes it, that the cross-reference matched. */

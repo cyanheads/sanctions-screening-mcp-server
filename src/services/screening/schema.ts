@@ -48,6 +48,18 @@ export const IDENTIFIER_STAMP_TABLE = 'designation_identifier_stamp';
 export const SOURCE_HARVEST_TABLE = 'source_harvest';
 /** OFAC `<ProfileRelationship>` edges, keyed by `(source, relationship_id)` and indexed both ways. */
 export const DESIGNATION_RELATIONSHIP_TABLE = 'designation_relationship';
+/** Entries OFAC has removed from its lists, one row per entry and OFAC feed, keyed as `designation` keys it. */
+export const OFAC_REMOVAL_TABLE = 'ofac_removal';
+/** Per-name index of the removed entries, projected from `ofac_removal.payload`. */
+export const OFAC_REMOVAL_NAME_TABLE = 'ofac_removal_name';
+/** FTS5 external-content index over `ofac_removal_name.normalized`, in the shape of `name_fts`. */
+export const OFAC_REMOVAL_NAME_FTS_TABLE = 'ofac_removal_name_fts';
+/** Per-identifier index of the removed entries, projected from `ofac_removal.payload`. */
+export const OFAC_REMOVAL_IDENTIFIER_TABLE = 'ofac_removal_identifier';
+/** One row per change file OFAC's archive lists, and whether it has been read. */
+export const OFAC_CHANGE_FILE_TABLE = 'ofac_change_file';
+/** One row: when the archive's history was last read in full. */
+export const OFAC_CHANGE_CHECK_TABLE = 'ofac_change_check';
 /** Primary table name for the GLEIF Level 1 mirror. */
 export const LEI_ENTITY_TABLE = 'lei_entity';
 /** The `lei_entity.status` index releases through 0.4.0 declared; the GLEIF spec's v2 migration drops it. */
@@ -229,6 +241,13 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * `designation_identifier.number_key` holds the key of the number alone where a
  * list prints a label inside the value (`INN: 7831000122`). It and `validity`
  * are nullable, so an earlier release, which writes neither, can still insert.
+ *
+ * The `ofac_removal` tables hold the entries OFAC has removed, apart from
+ * `designation` and `name` because every release reads those as current listings.
+ * Their name and identifier indexes keep the column names of the ones above, so one
+ * query text serves both. `ofac_change_file` is the load's own checkpoint: a null
+ * `read_at` is a file still to be read, and `failed_at` puts one that could not be
+ * read behind those not yet tried.
  */
 export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
   handle.exec(`
@@ -333,6 +352,70 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       ON ${DESIGNATION_RELATIONSHIP_TABLE}(source, from_entry_id);
     CREATE INDEX IF NOT EXISTS idx_designation_relationship_to
       ON ${DESIGNATION_RELATIONSHIP_TABLE}(source, to_entry_id);
+
+    CREATE TABLE IF NOT EXISTS ${OFAC_REMOVAL_TABLE} (
+      id               TEXT PRIMARY KEY NOT NULL,
+      source           TEXT NOT NULL,
+      source_entry_id  TEXT NOT NULL,
+      entity_type      TEXT NOT NULL,
+      primary_name     TEXT NOT NULL,
+      program          TEXT,
+      designation_date TEXT,
+      removal_date     TEXT NOT NULL,
+      publication_id   INTEGER NOT NULL,
+      payload          TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ofac_removal_entry ON ${OFAC_REMOVAL_TABLE}(source_entry_id);
+
+    CREATE TABLE IF NOT EXISTS ${OFAC_REMOVAL_NAME_TABLE} (
+      designation_id TEXT NOT NULL,
+      name           TEXT NOT NULL,
+      normalized     TEXT NOT NULL,
+      name_type      TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ofac_removal_name_designation
+      ON ${OFAC_REMOVAL_NAME_TABLE}(designation_id);
+    CREATE VIRTUAL TABLE IF NOT EXISTS ${OFAC_REMOVAL_NAME_FTS_TABLE}
+      USING fts5(normalized, content='${OFAC_REMOVAL_NAME_TABLE}', content_rowid='rowid',
+                 tokenize = 'unicode61 remove_diacritics 2');
+    CREATE TRIGGER IF NOT EXISTS ${OFAC_REMOVAL_NAME_TABLE}_ai
+      AFTER INSERT ON ${OFAC_REMOVAL_NAME_TABLE} BEGIN
+      INSERT INTO ${OFAC_REMOVAL_NAME_FTS_TABLE}(rowid, normalized) VALUES (new.rowid, new.normalized);
+    END;
+    CREATE TRIGGER IF NOT EXISTS ${OFAC_REMOVAL_NAME_TABLE}_ad
+      AFTER DELETE ON ${OFAC_REMOVAL_NAME_TABLE} BEGIN
+      INSERT INTO ${OFAC_REMOVAL_NAME_FTS_TABLE}(${OFAC_REMOVAL_NAME_FTS_TABLE}, rowid, normalized)
+        VALUES ('delete', old.rowid, old.normalized);
+    END;
+
+    CREATE TABLE IF NOT EXISTS ${OFAC_REMOVAL_IDENTIFIER_TABLE} (
+      designation_id TEXT NOT NULL,
+      category       TEXT NOT NULL,
+      key            TEXT NOT NULL,
+      number_key     TEXT,
+      type           TEXT NOT NULL,
+      value          TEXT NOT NULL,
+      country        TEXT,
+      validity       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_ofac_removal_identifier_key
+      ON ${OFAC_REMOVAL_IDENTIFIER_TABLE}(key, category);
+    CREATE INDEX IF NOT EXISTS idx_ofac_removal_identifier_number_key
+      ON ${OFAC_REMOVAL_IDENTIFIER_TABLE}(number_key, category) WHERE number_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_ofac_removal_identifier_designation
+      ON ${OFAC_REMOVAL_IDENTIFIER_TABLE}(designation_id);
+
+    CREATE TABLE IF NOT EXISTS ${OFAC_CHANGE_FILE_TABLE} (
+      publication_id INTEGER PRIMARY KEY,
+      uploaded_at    TEXT NOT NULL,
+      published_date TEXT,
+      read_at        TEXT,
+      failed_at      TEXT
+    );
+    CREATE TABLE IF NOT EXISTS ${OFAC_CHANGE_CHECK_TABLE} (
+      id        INTEGER PRIMARY KEY CHECK (id = 1),
+      listed_at TEXT NOT NULL
+    );
   `);
   // Added in place, not by a rebuild: the harvest dates in this table are recorded nowhere else.
   for (const column of missingHarvestColumns(handle)) {
@@ -358,10 +441,11 @@ function missingHarvestColumns(handle: SqliteHandle): string[] {
  * hold the write lock before it reads.
  */
 export function designationAuxSchemaIncomplete(handle: SqliteHandle): boolean {
-  const relationships = handle
-    .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
-    .get(DESIGNATION_RELATIONSHIP_TABLE);
-  return !relationships || missingHarvestColumns(handle).length > 0;
+  const table = handle.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+  const missing = [DESIGNATION_RELATIONSHIP_TABLE, OFAC_REMOVAL_TABLE].some(
+    (name) => !table.get(name),
+  );
+  return missing || missingHarvestColumns(handle).length > 0;
 }
 
 /**

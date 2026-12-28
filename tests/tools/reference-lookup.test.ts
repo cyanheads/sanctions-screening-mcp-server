@@ -22,10 +22,11 @@ import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-design
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
-import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import { parseEu, parseUk, parseUn } from '@/services/screening/sanctions-ingest.js';
 import type { NormalizedDesignation, SourceCode } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
+import { removedEntity, storeRemovals, TORNADO_CASH } from '../services/_change-files.js';
+import { DAY_1, harvested, recordRun } from '../services/_harvests.js';
 import { type SeededService, seededGlobalService } from '../services/_helpers.js';
 import { lookupDesignations } from '../services/_lookup-corpus.js';
 
@@ -282,6 +283,21 @@ function storedBeforeTheColumn(): NormalizedDesignation[] {
   return unLinkDesignations().map(({ unReferenceNumber: _dropped, ...d }) => d);
 }
 
+/** An invented person with nothing published but a name and `refs`. */
+const bare = (
+  source: SourceCode,
+  sourceEntryId: string,
+  refs: { referenceNumber?: string; unReferenceNumber?: string } = {},
+): NormalizedDesignation => ({
+  id: `${source}:${sourceEntryId}`,
+  source,
+  sourceEntryId,
+  entityType: 'person',
+  primaryName: `Holder ${sourceEntryId}`,
+  ...refs,
+  payload: { aliases: [], identifiers: [], addresses: [], datesOfBirth: [], nationalities: [] },
+});
+
 /** The failure a tool call returns on the wire, the declared recovery filled in. */
 async function wireError(source: SourceCode, entryId: string) {
   const result = await runToolContract(getDesignationTool, { source, entryId });
@@ -453,20 +469,6 @@ describe('a UN reference number regardless of zero padding', () => {
   });
 
   /** A bare designation of `source` with the given entry ID and references. */
-  const bare = (
-    source: SourceCode,
-    sourceEntryId: string,
-    refs: { referenceNumber?: string; unReferenceNumber?: string },
-  ): NormalizedDesignation => ({
-    id: `${source}:${sourceEntryId}`,
-    source,
-    sourceEntryId,
-    entityType: 'person',
-    primaryName: `Holder ${sourceEntryId}`,
-    ...refs,
-    payload: { aliases: [], identifiers: [], addresses: [], datesOfBirth: [], nationalities: [] },
-  });
-
   /** Two designations per list whose UN references differ only in padding. */
   const paddingTwins = () => [
     bare('uk', 'ZZ0007', { unReferenceNumber: 'QDi.43' }),
@@ -602,7 +604,20 @@ describe('designation_not_found recovery on every source', () => {
     },
   );
 
-  it.each(CSL_SOURCE_CODES)(
+  it.each([
+    'bis_el',
+    'bis_dpl',
+    'bis_uvl',
+    'bis_meu',
+    'state_dtc',
+    'state_acn',
+    'eu_833',
+    'ca',
+    'dhs_uflpa',
+    'dod_1260h',
+    'fincen_sm',
+    'mdb_debarred',
+  ] as const)(
     'says a %s entry ID can change on an edit, so a miss is no delisting',
     async (source) => {
       const hint =
@@ -616,7 +631,7 @@ describe('designation_not_found recovery on every source', () => {
     },
   );
 
-  it('keeps the declared hint on every list that is not a CSL one', async () => {
+  it('keeps the declared hint on every list whose entry IDs last', async () => {
     for (const source of ['ofac_sdn', 'ofac_consolidated', 'eu', 'uk', 'un'] as const) {
       const { error } = await wireError(source, 'NO-SUCH-ENTRY');
       expect(error.data, source).toMatchObject({ recovery: { hint: TOOL_RECOVERY } });
@@ -639,6 +654,156 @@ describe('designation_not_found recovery on every source', () => {
       ([, schema]) => !JSON.stringify(z.toJSONSchema(schema as z.ZodType)).includes(clause),
     );
     expect(missing.map(([name]) => name)).toEqual([]);
+  });
+});
+
+describe('an entry ID that OFAC has removed, or lists elsewhere (issue #143)', () => {
+  const miss = (source: SourceCode, entryId: string) =>
+    `No ${source} designation with entry ID, reference number, or UN reference number "${entryId}".`;
+  const REMOVED_HINT =
+    'A removal is not a clearance: OFAC also removes duplicate entries and lists some parties again, so the party can be listed under another entry ID. Screen its names with sanctions_screen_name, and check the removal in https://sanctionslistservice.ofac.treas.gov/changes/632.';
+  const TORNADO_REMOVAL = {
+    sourceEntryId: '39796',
+    sources: ['ofac_sdn'],
+    entityType: 'organization',
+    primaryName: 'TORNADO CASH',
+    program: 'CYBER2, DPRK3',
+    designationDate: '2022-11-08',
+    removalDate: '2025-03-21',
+    changeFileUrl: 'https://sanctionslistservice.ofac.treas.gov/changes/632',
+  };
+
+  interface Miss {
+    data: { reason?: string; recovery?: { hint: string }; removal?: unknown };
+    message: string;
+  }
+
+  /** The failure of a lookup, having checked that the tool and the resource fail with the same one. */
+  async function lookUp(source: SourceCode, entryId: string): Promise<Miss & { text: string }> {
+    const wire = await wireError(source, entryId);
+    const { data, message } = wire.error as unknown as Miss;
+    const read = (await readResource(source, entryId).catch((error: unknown) => error)) as Miss;
+    expect(data.reason).toBe('designation_not_found');
+    expect(read).toMatchObject({ message, data: { reason: 'designation_not_found' } });
+    expect(read.data.removal).toEqual(data.removal);
+    // The resource's declared hint is filled in on the wire; one written for this miss is on the throw.
+    if (read.data.recovery) expect(read.data.recovery).toEqual(data.recovery);
+    expect(wire.text.replaceAll('\\', '')).toContain(message);
+    return { data, message, text: wire.text.replaceAll('\\', '') };
+  }
+
+  const listAs = (source: SourceCode, sourceEntryId: string, primaryName: string) =>
+    seeded.service.ingestDesignations([
+      { ...bare(source, sourceEntryId), entityType: 'organization', primaryName },
+    ]);
+
+  // Every list current, so that nothing a list's own state adds joins the messages.
+  beforeEach(async () => {
+    await seeded.service.ingestDesignations([bare('bis_el', 'HELD-1')]);
+    await recordRun(seeded.service, DAY_1, 'complete', harvested(DAY_1));
+  });
+
+  it.each([
+    ['ofac_sdn', '39796'],
+    ['ofac_sdn', ' 39796 '],
+    // Asked under the list it was never on: the message names the one it was removed from.
+    ['ofac_consolidated', '39796'],
+  ] as const)('gives the removal of %s %j', async (source, entryId) => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [TORNADO_CASH]);
+    const { data, message, text: shown } = await lookUp(source, entryId);
+    expect(message).toBe(
+      `${miss(source, entryId)} OFAC removed entry 39796 (TORNADO CASH, type organization, program CYBER2, DPRK3, designated 2022-11-08) from ofac_sdn on 2025-03-21.`,
+    );
+    expect(data).toMatchObject({ recovery: { hint: REMOVED_HINT } });
+    expect(data.removal).toEqual(TORNADO_REMOVAL);
+    for (const value of Object.values(TORNADO_REMOVAL).flat()) expect(shown).toContain(value);
+  });
+
+  it('names the entries OFAC lists under the same name now', async () => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [TORNADO_CASH]);
+    await listAs('ofac_sdn', '7006', 'Tornado Cash');
+    const once = await lookUp('ofac_sdn', '39796');
+    expect(once.message).toMatch(
+      / on 2025-03-21\. OFAC now lists the same name under ofac_sdn 7006, which can be the same party or a namesake\.$/,
+    );
+    expect(once.data.removal).toEqual({
+      ...TORNADO_REMOVAL,
+      sameNameEntries: [{ source: 'ofac_sdn', sourceEntryId: '7006' }],
+    });
+
+    await listAs('ofac_consolidated', '7006', 'TORNADO CASH');
+    await listAs('ofac_sdn', '812', 'TORNADO CASH');
+    expect((await lookUp('ofac_sdn', '39796')).message).toMatch(
+      / OFAC now lists the same name under ofac_sdn 812, ofac_sdn 7006, and ofac_consolidated 7006, each of which can be the same party or a namesake\.$/,
+    );
+  });
+
+  it('names both lists, and leaves out what the record lacks', async () => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [
+      removedEntity({
+        id: '90210',
+        name: 'Invented Holdings',
+        type: 'Something new',
+        lists: [{ label: 'SDN List' }, { label: 'Non-SDN Menu-Based Sanctions List' }],
+        programs: [],
+      }),
+    ]);
+    const { data, message } = await lookUp('ofac_sdn', '90210');
+    expect(message).toBe(
+      `${miss('ofac_sdn', '90210')} OFAC removed entry 90210 (Invented Holdings, type unknown) from ofac_sdn and ofac_consolidated on 2025-03-21.`,
+    );
+    expect(data.removal).toEqual({
+      sourceEntryId: '90210',
+      sources: ['ofac_sdn', 'ofac_consolidated'],
+      entityType: 'unknown',
+      primaryName: 'Invented Holdings',
+      removalDate: '2025-03-21',
+      changeFileUrl: 'https://sanctionslistservice.ofac.treas.gov/changes/632',
+    });
+  });
+
+  it.each([
+    ['ofac_sdn', '18722', 'ofac_consolidated', '18722'],
+    ['ofac_consolidated', 'fx-1001', 'ofac_sdn', 'FX-1001'],
+  ] as const)('sends %s %s to the other OFAC list', async (source, entryId, holder, stored) => {
+    const { data, message, text: shown } = await lookUp(source, entryId);
+    const hint = `Call again with source ${holder}.`;
+    expect(message).toBe(
+      `${miss(source, entryId)} Entry ${stored} is on ${holder}, not on ${source}.`,
+    );
+    expect(data).toMatchObject({ recovery: { hint } });
+    expect(data).not.toHaveProperty('removal');
+    expect(shown).toContain(hint);
+    // The hint's hop.
+    await expect(getDesignation(holder, entryId)).resolves.toMatchObject({ sourceEntryId: stored });
+  });
+
+  it('opens an entry OFAC lists again under its old ID, and sends the other list to it', async () => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [TORNADO_CASH]);
+    await listAs('ofac_sdn', '39796', 'TORNADO CASH');
+    await expect(getDesignation('ofac_sdn', '39796')).resolves.toMatchObject({
+      sourceEntryId: '39796',
+    });
+    expect((await lookUp('ofac_consolidated', '39796')).message).toBe(
+      `${miss('ofac_consolidated', '39796')} Entry 39796 is on ofac_sdn, not on ofac_consolidated.`,
+    );
+  });
+
+  it('says how far back the records go when they hold no such entry', async () => {
+    const { data, message } = await lookUp('ofac_sdn', 'NO-SUCH-ENTRY');
+    expect(message).toBe(
+      `${miss('ofac_sdn', 'NO-SUCH-ENTRY')} OFAC's removal records, which start on 2023-03-21, hold no such entry.`,
+    );
+    expect(data).not.toHaveProperty('removal');
+  });
+
+  it('leaves the other lists’ errors as they were, whatever OFAC removed under that ID', async () => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [TORNADO_CASH]);
+    for (const source of ['eu', 'uk', 'un', 'bis_el'] as const) {
+      const { data, message } = await lookUp(source, '39796');
+      expect(message).toBe(miss(source, '39796'));
+      expect(data).not.toHaveProperty('removal');
+    }
   });
 });
 

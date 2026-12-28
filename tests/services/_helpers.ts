@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
 import {
+  FIXTURE_CHANGE_FILES,
   FIXTURE_DESIGNATIONS,
   FIXTURE_LEI_ENTITIES,
   FIXTURE_LEI_RELATIONSHIPS,
@@ -42,6 +43,7 @@ export async function seededService(): Promise<SeededService> {
 
   const service = buildScreeningService();
   await service.seedFixtures({
+    changeFiles: FIXTURE_CHANGE_FILES,
     designations: FIXTURE_DESIGNATIONS,
     leiEntities: FIXTURE_LEI_ENTITIES,
     leiRelationships: FIXTURE_LEI_RELATIONSHIPS,
@@ -95,6 +97,7 @@ export async function seededGlobalService(): Promise<SeededService> {
 
   const service = getScreeningService();
   await service.seedFixtures({
+    changeFiles: FIXTURE_CHANGE_FILES,
     designations: FIXTURE_DESIGNATIONS,
     leiEntities: FIXTURE_LEI_ENTITIES,
     leiRelationships: FIXTURE_LEI_RELATIONSHIPS,

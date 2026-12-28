@@ -38,6 +38,10 @@
  * attribute-name prefixes (GLEIF's `xml:lang` → `lang`) — harmless here: the
  * sanctions ingesters read only unprefixed attribute names (`@_FixedRef`,
  * `@_wholeName`, …), so their reads are untouched, and no ingester reads `xml:lang`.
+ *
+ * {@link parseXml} groups an element's children by name, which loses the order they
+ * stood in. A Federal Register notice is prose, where a paragraph is about the one
+ * before it, so {@link parseXmlInOrder} keeps that order instead.
  * @module services/screening/xml
  */
 
@@ -120,4 +124,37 @@ const parser = new XMLParser({
  */
 export function parseXml<T = Record<string, unknown>>(xml: string): T {
   return parser.parse(xml) as T;
+}
+
+/** An element of a document read in order: its name, and the text and elements it holds. */
+export interface OrderedElement {
+  children: readonly (OrderedElement | string)[];
+  name: string;
+}
+
+const orderedParser = new XMLParser({
+  preserveOrder: true,
+  ignoreAttributes: true,
+  processEntities: false,
+  tagValueProcessor: (_tagName: string, value: string) => decodeXmlEntities(value),
+  removeNSPrefix: true,
+  parseTagValue: false,
+  // The space between a word and the element after it is part of the text.
+  trimValues: false,
+});
+
+/** A node as fast-xml-parser gives it in order: one key, `#text` or the element's name. */
+type RawNode = Record<string, RawNode[] | string>;
+
+/**
+ * Parse an XML document string keeping every element and text in document order,
+ * white space included. Attributes are not read. The result stands for the document
+ * itself, its children the prolog and the root element.
+ */
+export function parseXmlInOrder(xml: string): OrderedElement {
+  const read = (node: RawNode): OrderedElement | string => {
+    const [name, held] = Object.entries(node)[0] as [string, RawNode[] | string];
+    return typeof held === 'string' ? held : { name, children: held.map(read) };
+  };
+  return { name: '#document', children: (orderedParser.parse(xml) as RawNode[]).map(read) };
 }

@@ -1,7 +1,7 @@
 /**
  * @fileoverview Common normalized schema for sanctions designations and GLEIF
  * legal-entity records, plus the matching-engine vocabulary. Every upstream
- * source (OFAC, EU, UK, UN, BIS/State CSL, GLEIF) collapses onto these shapes so the matching
+ * source (sanctions, export-control, and other restricted-party lists, and GLEIF) collapses onto these shapes so the matching
  * engine and tools never see a source-specific structure.
  * @module services/screening/types
  */
@@ -22,6 +22,12 @@ export const SOURCE_CODES = [
   'bis_meu',
   'state_dtc',
   'state_acn',
+  'eu_833',
+  'ca',
+  'dhs_uflpa',
+  'dod_1260h',
+  'fincen_sm',
+  'mdb_debarred',
 ] as const;
 
 /** Human-facing label per source, used in provenance and `sanctions_list_sources`. */
@@ -37,11 +43,64 @@ export const SOURCE_LABELS: Record<SourceCode, string> = {
   bis_meu: 'Military End User (MEU) List - Bureau of Industry and Security',
   state_dtc: 'ITAR Debarred (DTC) - State Department',
   state_acn: 'Nonproliferation Sanctions (ACN) - State Department',
+  eu_833:
+    'EU Regulation 833/2014: export, port, transaction, capital-market, and broadcasting restrictions, not asset freezes',
+  ca: 'Consolidated Canadian Autonomous Sanctions List',
+  dhs_uflpa:
+    'UFLPA Entity List - Department of Homeland Security (import restriction, not an asset freeze)',
+  dod_1260h:
+    'Section 1260H Chinese Military Companies - Department of Defense (procurement restriction, not an asset freeze)',
+  fincen_sm:
+    'Special Measures, Final and Proposed - FinCEN (limits on US financial institutions, not an asset freeze)',
+  mdb_debarred:
+    'Development bank debarments (IDB, World Bank, ADB, EBRD, AfDB): barred from bank-financed contracts, not sanctions',
 };
 
+/** The two direct OFAC feeds: the SDN List, and every other OFAC list. */
+export type OfacSource = Extract<SourceCode, 'ofac_sdn' | 'ofac_consolidated'>;
+
 /** True for the two direct OFAC feeds (`ofac_sdn` and `ofac_consolidated`). */
-export function isOfacSource(source: SourceCode): source is 'ofac_sdn' | 'ofac_consolidated' {
+export function isOfacSource(source: SourceCode): source is OfacSource {
   return source === 'ofac_sdn' || source === 'ofac_consolidated';
+}
+
+/**
+ * The lists a first load can do without: once every other list is stored the
+ * server answers, and each result over one of these with no entry says that it was
+ * not searched. Their publishers keep them as pages, notices, and files whose
+ * layout has changed before, which only a new release of this server can follow, so
+ * one of them must not keep a new installation from screening the rest.
+ */
+const NOT_NEEDED_TO_SCREEN: ReadonlySet<SourceCode> = new Set([
+  'eu_833',
+  'ca',
+  'dhs_uflpa',
+  'dod_1260h',
+  'fincen_sm',
+  'mdb_debarred',
+]);
+
+/** True for a list that has to be stored once before anything is screened. */
+export function neededToScreen(source: SourceCode): boolean {
+  return !NOT_NEEDED_TO_SCREEN.has(source);
+}
+
+/** The lists that publish an entry ID of their own and keep it when they edit the entry. */
+const LASTING_ID_SOURCES: ReadonlySet<SourceCode> = new Set([
+  'ofac_sdn',
+  'ofac_consolidated',
+  'eu',
+  'uk',
+  'un',
+]);
+
+/**
+ * True for a list whose entry can get a new ID when its publisher edits it: the
+ * Consolidated Screening List derives its IDs from the record, and the lists that
+ * publish none are keyed by what an entry publishes (see `document-ingest`).
+ */
+export function entryIdCanChange(source: SourceCode): boolean {
+  return !LASTING_ID_SOURCES.has(source);
 }
 
 /** Coarse entity classification shared across all sources. */
@@ -129,7 +188,7 @@ export interface DesignationPayload {
   /** Per-record last-updated date (`YYYY-MM-DD`; UKSL `<LastUpdated>`, the latest UN `<LAST_DAY_UPDATED>`), when published. */
   lastUpdated?: string;
   nationalities: string[];
-  /** Published parent companies (UKSL `<EntityDetails><Entity><ParentCompanies><ParentCompany>`), when non-empty. */
+  /** Published parent companies (UKSL `<ParentCompany>`, the parent a 1260H notice names), when non-empty. */
   parentCompanies?: string[];
   /**
    * Free-form remarks published by the source, when present. On the EU list, the
@@ -139,7 +198,7 @@ export interface DesignationPayload {
   remarks?: string;
   /** Official statement of reasons (UKSL `<UKStatementofReasons>`), when published. */
   statementOfReasons?: string;
-  /** Published subsidiaries (UKSL `<EntityDetails><Entity><Subsidiaries><Subsidiary>`), when non-empty. */
+  /** Published subsidiaries (UKSL `<Subsidiary>`, those a 1260H notice names), when non-empty. */
   subsidiaries?: string[];
 }
 
@@ -215,6 +274,95 @@ export interface NormalizedDesignation {
    */
   unReferenceNumber?: string;
 }
+
+/**
+ * One entry OFAC removed from its lists, as the change file that removed it
+ * published it. It keeps what a search reads and what a result shows: never an
+ * address, a birth date, or a nationality. OFAC marks a deleted duplicate exactly
+ * as it marks a delisting, so this says that an entry is gone, not that its party
+ * was cleared.
+ */
+export interface OfacRemoval {
+  aliases: NameRecord[];
+  /** When OFAC first put the entry on one of `source`'s lists, `YYYY-MM-DD`. */
+  designationDate?: string;
+  entityType: EntityType;
+  /** `{source}:{sourceEntryId}`, the key the entry had in `designation`. */
+  id: string;
+  identifiers: IdentifierRecord[];
+  primaryName: string;
+  program?: string;
+  /** OFAC's date on the change file, `YYYY-MM-DD`. */
+  removalDate: string;
+  source: OfacSource;
+  sourceEntryId: string;
+}
+
+/** One OFAC change file, read to its end. */
+export interface OfacChangeFile {
+  publicationId: number;
+  /** The date the file carries, `YYYY-MM-DD`: every removal in it has this date. */
+  publishedDate: string;
+  /** Removed entries dropped for want of an ID, a usable name, or a list. */
+  rejected: number;
+  /** One record per entry and list group, so an entry on both of OFAC's feeds has two. */
+  removals: OfacRemoval[];
+  /** Entries taken off one OFAC list that OFAC still lists: counted, never stored. */
+  removedFromOneList: number;
+}
+
+/** One change file as the archive's history lists it. */
+export interface OfacPublication {
+  publicationId: number;
+  /** When OFAC uploaded the file, as published. It can be a year after the date in the file. */
+  uploadedAt: string;
+}
+
+/** A removed entry as a lookup returns it, its records on the two OFAC feeds made one. */
+export interface RemovedEntry {
+  /** The change file that removed it, in OFAC's archive. */
+  changeFileUrl: string;
+  designationDate?: string;
+  entityType: EntityType;
+  primaryName: string;
+  program?: string;
+  removalDate: string;
+  sourceEntryId: string;
+  /** Of the lists searched, those it was removed from. */
+  sources: OfacSource[];
+}
+
+/** A removed entry reached by name. */
+export interface RemovedNameMatch extends RemovedEntry {
+  matchedName: string;
+  matchedNameType: NameType;
+  matchType: Exclude<MatchType, 'approximate'>;
+}
+
+/** A removed entry reached by an identifier it published. */
+export interface RemovedIdentifierMatch extends RemovedEntry {
+  matchedIdentifiers: IdentifierRecord[];
+}
+
+/**
+ * How much of OFAC's change-file archive the mirror has read. `not_loaded` means
+ * that no file has been read, so a removed entry looks the same as one OFAC never
+ * listed.
+ */
+export type RemovalCoverage =
+  | { status: 'not_loaded' }
+  | {
+      /** An OFAC list was harvested after the archive was last checked, so a newer removal can be missing. */
+      behind: boolean;
+      /** The earliest and latest dates of the files read, `YYYY-MM-DD`. */
+      coversFrom: string;
+      coversThrough: string;
+      filesListed: number;
+      filesUnread: number;
+      /** When the archive's history was last read (UTC ISO 8601). */
+      lastCheckedAt: string;
+      status: 'loaded';
+    };
 
 /** The type the name index gives an entity's legal name. */
 export const LEGAL_NAME_TYPE = 'LEGAL_NAME';

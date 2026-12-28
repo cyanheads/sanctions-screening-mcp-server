@@ -69,7 +69,7 @@ export interface UnplacedEntries {
 /** Result of a paged designation listing. */
 export interface ListDesignationsResult {
   designations: ListedDesignation[];
-  /** Where the program asked for stands among the published ones; present when a listing by program is empty. */
+  /** Where the program asked for stands among the published ones; present on every listing by program. */
   program?: ProgramReading;
   /** Total matching designations across all pages (OFAC copies collapsed). */
   totalAvailable: number;
@@ -92,8 +92,8 @@ interface ThinRow {
  * and the fields of the returned page after, so listing the whole corpus stays
  * fast; folds an OFAC party's two records into one ({@link groupOfacCopies},
  * {@link completeOfacSources}); and orders by {@link compareDesignationIdentity},
- * or newest designation first within a date window. When nothing matches a
- * program, the result says where that program stands among the published ones.
+ * or newest designation first within a date window. A listing by program also says
+ * where that program stands among the published ones.
  *
  * `opts.sources` names each selected list once, and `sourceFilter` is the SQL
  * predicate restricting `d` to them: ` AND …`, or empty for every list.
@@ -159,9 +159,7 @@ export function listDesignations(
     designations: readPage(handle, page),
     totalAvailable: parties.length,
     unplaced,
-    ...(asked && parties.length === 0
-      ? { program: compareProgram(asked, readListPrograms(handle, sourceFilter)) }
-      : {}),
+    ...(asked ? { program: compareProgram(asked, readListPrograms(handle, sourceFilter)) } : {}),
   };
 }
 

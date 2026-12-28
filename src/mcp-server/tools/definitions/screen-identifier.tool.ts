@@ -19,14 +19,21 @@ import {
 import { labelledNumber } from '@/services/screening/labelled-number.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
 import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
-import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
+import { isOfacSource, SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
   alsoListedText,
-  CSL_ENTRY_ID_TEXT,
+  ENTRY_ID_TEXT,
   HARVEST_AND_PARSER_NOTICE_TEXT,
   HitSourcesSchema,
   identifierValueText,
   LISTS_NOT_LOADED_RECOVERY,
+  LISTS_TEXT,
+  PROGRAM_TEXT,
+  REMOVAL_GROUP_TEXT,
+  REMOVAL_NOTICE_TEXT,
+  RemovedEntrySchema,
+  removalLines,
+  removalNotices,
   renderNotice,
   SCREENING_CAVEAT,
   ValiditySchema,
@@ -56,17 +63,14 @@ const HitSchema = z
     sourceEntryId: z
       .string()
       .describe(
-        `The list's own entry ID — pass to sanctions_get_designation for the full record. ${CSL_ENTRY_ID_TEXT}`,
+        `The list's own entry ID — pass to sanctions_get_designation for the full record. ${ENTRY_ID_TEXT}`,
       ),
     sources: HitSourcesSchema,
     primaryName: z.string().describe('Primary published name of the designated entity.'),
     entityType: z
       .enum(['person', 'organization', 'vessel', 'aircraft', 'unknown'])
       .describe('Entity classification as published by the source.'),
-    program: z
-      .string()
-      .optional()
-      .describe('Sanctioning program / regime, when published by the source.'),
+    program: z.string().optional().describe(PROGRAM_TEXT),
     matchedIdentifiers: z
       .array(MatchedIdentifierSchema)
       .describe(
@@ -74,6 +78,12 @@ const HitSchema = z
       ),
   })
   .describe('One designation that publishes a matching identifier — a candidate to verify.');
+
+const RemovedIdentifierSchema = RemovedEntrySchema.extend({
+  matchedIdentifiers: z
+    .array(MatchedIdentifierSchema)
+    .describe('Every identifier of the removed entry that matched, as OFAC published it.'),
+}).describe('One removed entry that published a matching identifier.');
 
 /**
  * What an empty result owes a caller about the words in the value: a label that
@@ -95,8 +105,7 @@ function labelHint(value: string, type: IdentifierCategory | 'any'): string {
 
 export const screenIdentifierTool = tool('sanctions_screen_identifier', {
   title: 'sanctions-screening-mcp-server: screen identifier',
-  description:
-    'Look up a number or code (an IMO number, SWIFT/BIC code, wallet address, passport, national ID, tax or registration number, or any other identifier a list publishes) against the loaded sanctions and export-control lists: OFAC SDN and Consolidated, EU, UK, UN, and six BIS and State Department lists. The match is exact, with no partial matches and no score. Spaces, dashes, letter case, and . / , : # ( ) + are ignored, except that a wallet address keeps its case where its format is case-sensitive. A label beside the number is set aside, whether you or the list wrote it (INN: 7831000122), an IMO number matches with or without its prefix, and a SWIFT/BIC branch code matches its bank. Returns every designation that publishes the identifier; open one with sanctions_get_designation. A number is unique only within its own registry, so compare the label and country before treating a hit as the same party. An identifier that a list prints only in remarks, or in one field with other numbers, is not found, so screen the name too. Check sanctions_list_sources for coverage. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.',
+  description: `Look up a number or code (an IMO number, SWIFT/BIC code, wallet address, passport, national ID, tax or registration number, or any other identifier a list publishes) against every loaded list: ${LISTS_TEXT}. The match is exact, with no partial matches and no score. Spaces, dashes, letter case, and . / , : # ( ) + are ignored, except that a wallet address keeps its case where its format is case-sensitive. A label beside the number is set aside, whether you or the list wrote it (INN: 7831000122), an IMO number matches with or without its prefix, and a SWIFT/BIC branch code matches its bank. Returns every designation that publishes the identifier; open one with sanctions_get_designation. Entries that OFAC has removed from its lists and that published it come back in ofacRemovals, apart from the hits; a removal is not a clearance. A number is unique only within its own registry, so compare the label and country before treating a hit as the same party. An identifier that a list prints only in remarks, or in one field with other numbers, is not found, so screen the name too. Check sanctions_list_sources for coverage. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { identifier: 'value', query: 'value', source: 'sources' },
   input: z.object({
@@ -123,6 +132,12 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
       .describe(
         'Designations that publish a matching identifier, one per designation (an OFAC party on both OFAC lists counts once), ordered by source list then entry ID. All of them come at once: even the most widely shared identifiers belong to about a dozen designations.',
       ),
+    ofacRemovals: z
+      .array(RemovedIdentifierSchema)
+      .optional()
+      .describe(
+        `Entries that OFAC has removed from its lists and that published this identifier. ${REMOVAL_GROUP_TEXT} The latest removal first, and all of them at once. Absent when none matched, when no OFAC list was searched, and when these records are not loaded, which notice says.`,
+      ),
     caveat: z
       .string()
       .describe(
@@ -135,7 +150,7 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
       .string()
       .optional()
       .describe(
-        `Guidance when no designation matched — what to try next, and what an empty result does NOT mean. ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
+        `Guidance when no designation matched — what to try next, and what an empty result does NOT mean. ${HARVEST_AND_PARSER_NOTICE_TEXT} ${REMOVAL_NOTICE_TEXT}`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -170,7 +185,11 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
 
     const sources = input.sources && input.sources.length > 0 ? input.sources : [...SOURCE_CODES];
     const harvestStates = await svc.harvestStates(sources);
-    const hits = await svc.screenIdentifier({ value: input.value, type: input.type, sources });
+    const removalCoverage = sources.some(isOfacSource) ? await svc.removalCoverage() : undefined;
+    const lookup = { value: input.value, type: input.type, sources };
+    const hits = await svc.screenIdentifier(lookup);
+    const removals =
+      removalCoverage?.status === 'loaded' ? await svc.screenRemovedIdentifier(lookup) : undefined;
     ctx.enrich.total(hits.length);
     const notices: string[] = [];
     if (hits.length === 0) {
@@ -185,6 +204,12 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
     notices.push(
       ...harvestNotices(harvestStates),
       ...earlierParserNotices(harvestStates, 'identifiers'),
+      ...(removalCoverage
+        ? removalNotices(removalCoverage, 'identifier', {
+            matched: hits.length > 0,
+            removals: removals?.length,
+          })
+        : []),
     );
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
@@ -199,6 +224,7 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
         ...(h.program ? { program: h.program } : {}),
         matchedIdentifiers: h.matchedIdentifiers,
       })),
+      ...(removals?.length ? { ofacRemovals: removals } : {}),
       caveat: SCREENING_CAVEAT,
     };
   },
@@ -229,6 +255,15 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
         }
         lines.push('');
       }
+    }
+    if (result.ofacRemovals) {
+      // The heading of an empty result has no blank line after it, which a paragraph needs.
+      if (result.hits.length === 0) lines.push('');
+      lines.push(
+        ...removalLines(result.ofacRemovals, ({ matchedIdentifiers }) => ({
+          evidence: `**Matched identifiers:** ${escapeMarkdownInline(matchedIdentifiers.map((i) => `${i.type}: ${identifierValueText(i)}`).join('; '))}`,
+        })),
+      );
     }
     lines.push(`> ${result.caveat}`);
     return [{ type: 'text', text: lines.join('\n') }];

@@ -5,7 +5,9 @@
  * dropped rather than repaired: the mirror's primary key is
  * `${source}:${sourceEntryId}`, so a minted identifier is never an update — each
  * harvest would store the entity under a new key and remove the last one, and
- * no id handed to a caller would survive the next refresh. A placeholder name is
+ * no id handed to a caller would survive the next refresh. A list that publishes
+ * no entry ID at all is keyed by what each entry publishes, which is the same on
+ * every harvest until the publisher edits it (see `document-ingest`). A placeholder name is
  * worse still, since a screening hit must never carry a synthesized identity.
  *
  * A silent drop is its own failure mode: a source that started publishing
@@ -104,4 +106,30 @@ export function isoDocumentDate(text: string | undefined): string | undefined {
   if ((hour ?? 0) > 23 || (minute ?? 0) > 59 || (second ?? 0) > 59) return;
   if ((offsetHour ?? 0) > 23 || (offsetMinute ?? 0) > 59) return;
   return value;
+}
+
+const MONTHS = [
+  'january',
+  'february',
+  'march',
+  'april',
+  'may',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december',
+];
+
+/**
+ * A day a page writes out, as `YYYY-MM-DD`: its year, its month as a number or as
+ * the full English name, and its day. Undefined for a day that does not exist.
+ */
+export function calendarDate(year: string, month: string, day: string): string | undefined {
+  const named = MONTHS.indexOf(month.toLowerCase()) + 1;
+  return isoDocumentDate(
+    `${year}-${named > 0 ? String(named).padStart(2, '0') : month.padStart(2, '0')}-${day.padStart(2, '0')}`,
+  );
 }

@@ -3,7 +3,8 @@
  * result. Lists the sanctions watchlists and GLEIF datasets currently loaded in
  * the local mirror, each with its record count, source URL, license, and — per
  * sanctions list — its last harvest and the publisher's document date, plus the
- * mirror's readiness + as-of timestamp and a refresh that is running or failed.
+ * mirror's readiness + as-of timestamp and a refresh that is running or failed,
+ * and how much of the record of entries OFAC has removed is loaded.
  * Lets an agent judge staleness before trusting (or distrusting) a screen. The
  * payload comes from the shared `buildSourcesPayload()`, which
  * `sanctions://sources` serves unchanged.
@@ -14,7 +15,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getScreeningService } from '@/services/screening/screening-service.js';
 import { SOURCE_CODES } from '@/services/screening/types.js';
-import { buildSourcesPayload, EXCEPTIONS_LOAD_TEXT, GLEIF_RELOAD_TEXT } from './_shared.js';
+import {
+  buildSourcesPayload,
+  EXCEPTIONS_LOAD_TEXT,
+  GLEIF_RELOAD_TEXT,
+  LISTS_TEXT,
+  REMOVALS_NOT_LOADED_TEXT,
+} from './_shared.js';
 
 /** A refresh as `lastRefresh` carries it: running, or failed. */
 const LastRefreshSchema = z
@@ -43,7 +50,7 @@ const LastRefreshSchema = z
           .array(z.enum(SOURCE_CODES))
           .optional()
           .describe(
-            "The lists whose harvest failed in that refresh, in list order; each keeps its previous lastHarvestedAt and publishedAt. Empty when the run recorded its lists' outcomes and none failed: it stopped for another reason (cancelled or out of time). Absent when no list's outcome is recorded for that run — one an earlier server version made, one that stopped before any list finished, or one whose index rebuild failed — so which lists failed is unknown.",
+            "The lists whose harvest failed in that refresh, in list order; each keeps any earlier lastHarvestedAt and publishedAt. Empty when the run recorded its lists' outcomes and none failed: it stopped for another reason (cancelled or out of time). Absent when no list's outcome is recorded for that run — one an earlier server version made, one that stopped before any list finished, or one whose index rebuild failed — so which lists failed is unknown.",
           ),
       })
       .describe('A sanctions refresh that failed.'),
@@ -56,8 +63,8 @@ const LastRefreshSchema = z
 /** One payload `lastRefresh`. */
 type LastRefresh = NonNullable<z.infer<typeof LastRefreshSchema>>;
 
-/** The `format()` line for a running or failed refresh. */
-function lastRefreshLine(refresh: LastRefresh): string {
+/** The `format()` line for a running or failed refresh. `asOf` is the payload's `sanctionsAsOf`. */
+function lastRefreshLine(refresh: LastRefresh, asOf: string | undefined): string {
   const started = refresh.startedAt ? `, started ${refresh.startedAt}` : '';
   switch (refresh.status) {
     case 'in_progress':
@@ -69,8 +76,8 @@ function lastRefreshLine(refresh: LastRefresh): string {
           ? "no list's outcome is recorded for this run, so which lists failed is unknown."
           : failed.length === 0
             ? "no list's harvest failed: the run stopped before it finished (cancelled or out of time), and a list whose last harvest is earlier than that start was not refreshed by it."
-            : `the harvest failed for ${failed.map((code) => `\`${code}\``).join(', ')}; each keeps its previous harvest below.`;
-      return `**Last sanctions refresh:** error${started} — ${which} sanctionsAsOf stays at the last refresh in which every list harvested.`;
+            : `the harvest failed for ${failed.map((code) => `\`${code}\``).join(', ')}; each keeps any earlier harvest below.`;
+      return `**Last sanctions refresh:** error${started} — ${which} ${asOf ? 'sanctionsAsOf stays at the last refresh in which every list harvested.' : 'No refresh has harvested every list yet, so there is no sanctionsAsOf.'}`;
     }
     default: {
       const unreachable: never = refresh;
@@ -92,12 +99,14 @@ export const SourcesPayloadSchema = z.object({
     ),
   sanctionsReady: z
     .boolean()
-    .describe('True once the sanctions mirror has completed at least one full sync.'),
+    .describe(
+      'True once the lists can be screened: a refresh has loaded every list, or every one but eu_833, ca, dhs_uflpa, dod_1260h, fincen_sm, or mdb_debarred. coverageNotice names a list that holds no records.',
+    ),
   sanctionsAsOf: z
     .string()
     .optional()
     .describe(
-      "ISO 8601 timestamp of the last completed sanctions sync — the last refresh in which every list harvested — when available. A list that harvested in a later, partly failed refresh carries a later lastHarvestedAt; neither is a publisher's date.",
+      "ISO 8601 timestamp of the last completed sanctions sync — the last refresh in which every list harvested. Absent until one has, even when sanctionsReady is true. A list that harvested in a later, partly failed refresh carries a later lastHarvestedAt; neither is a publisher's date.",
     ),
   lastRefresh: LastRefreshSchema,
   leiReady: z
@@ -147,34 +156,67 @@ export const SourcesPayloadSchema = z.object({
             .string()
             .optional()
             .describe(
-              "When this list's last successful harvest completed (UTC ISO 8601; sanctions lists only). Absent until this server records a successful harvest of the list — so on a mirror an earlier server version wrote, until its next refresh — which means unknown, not stale. sanctionsAsOf is the mirror-wide value, not this list's.",
+              "When this list's last successful harvest completed (UTC ISO 8601; every source but gleif). Absent until this server records a successful harvest of the list — so on a mirror an earlier server version wrote, until its next refresh — which means unknown, not stale. sanctionsAsOf is the mirror-wide value, not this list's.",
             ),
           publishedAt: z
             .string()
             .optional()
             .describe(
-              "The date the publisher put on the document that harvest read, ISO 8601 at the precision and offset published (a date-only value stays YYYY-MM-DD): OFAC DateOfIssue, EU generationDate, UK DateGenerated, UN dateGenerated, and each CSL list's source_last_updated. It dates the document, not the last change to the list's content: some publishers move it when nothing in the list changed (the UN file is regenerated daily). Absent with lastHarvestedAt, or when the document carried no date this server reads.",
+              "The date the publisher put on the document that harvest read, ISO 8601 at the precision and offset published (a date-only value stays YYYY-MM-DD): OFAC DateOfIssue, EU generationDate, UK DateGenerated, UN dateGenerated, each CSL list's source_last_updated, the date of the consolidated text of eu_833, the page date of dhs_uflpa, and the latest notice read for dod_1260h. It dates the document, not the last change to the list's content: some publishers move it when nothing in the list changed (the UN file is regenerated daily), and amendments to eu_833 after its date are missing until the next text. Absent with lastHarvestedAt, or when the document carried no date this server reads.",
             ),
           url: z
             .string()
             .describe(
-              'Upstream URL the mirror harvests this source from, as configured — for gleif, the golden-copy API base.',
+              'Upstream URL the mirror harvests this source from, as configured — for gleif, the golden-copy API base. Where the operator keeps a local copy, the address of the publisher.',
             ),
           license: z.string().describe('Redistribution license / terms for this source.'),
         })
         .describe(
-          "One supported source with current mirrored count, provenance, and license, and for a sanctions list its last harvest and that document's date. A list with no records is not loaded.",
+          "One supported source with current mirrored count, provenance, and license, and for a screened list its last harvest and that document's date. A list with no records is not loaded.",
         ),
     )
     .describe(
-      'All supported sources, sanctions lists then the GLEIF dataset. coverageNotice names those with nothing loaded or with withheld removals.',
+      "All supported sources, the screened lists then the GLEIF dataset. coverageNotice names those with nothing loaded or with withheld removals. A miss says nothing of what a list leaves out: restrictions on many lists, eu_833 and the OFAC, EU, and UK sanctions among them, also reach companies that a listed party owns, named there or not; eu_833 leaves out parties that the regulation names only in an article, such as the Russian Direct Investment Fund; ca holds the listings under Canada's two autonomous sanctions acts, not its listed terrorist entities or its United Nations measures; mdb_debarred leaves out other banks' debarments of a year or less, those the IDB does not enforce, and every other bank, and keeps an entry whose end date has passed; fincen_sm leaves out rescinded measures, affiliates named only in an order, and measures against a country or a class of transactions.",
+    ),
+  ofacRemovals: z
+    .object({
+      loaded: z.boolean().describe('Whether any OFAC change file has been read.'),
+      recordCount: z
+        .number()
+        .describe('Removed entries that a screen can return: those that no OFAC list holds now.'),
+      coversFrom: z
+        .string()
+        .optional()
+        .describe(
+          'Date of the earliest change file read, YYYY-MM-DD: an entry removed before then is not here. Absent when loaded is false.',
+        ),
+      coversThrough: z
+        .string()
+        .optional()
+        .describe('Date of the latest change file read, YYYY-MM-DD. Absent when loaded is false.'),
+      lastCheckedAt: z
+        .string()
+        .optional()
+        .describe(
+          "When OFAC's archive was last checked for new change files (UTC ISO 8601). When it is earlier than an OFAC list's lastHarvestedAt, a newer removal can be missing. Absent when loaded is false.",
+        ),
+      unreadFiles: z
+        .number()
+        .optional()
+        .describe(
+          'Change files in the archive that have not been read yet, so their removals are missing. Absent when loaded is false.',
+        ),
+      url: z.string().describe("Base URL of OFAC's change-file archive, as configured."),
+      license: z.string().describe('Redistribution license / terms for the change files.'),
+    })
+    .describe(
+      "The record of entries OFAC has removed, read from OFAC's change files. loaded false means a removed entry looks the same as one never listed.",
     ),
 });
 
 export const listSourcesTool = tool('sanctions_list_sources', {
   title: 'sanctions-screening-mcp-server: list sources',
-  description:
-    "Report which sanctions and export-control lists (OFAC SDN and Consolidated, EU, UK, UN, BIS Entity, Denied Persons, Unverified, and Military End User, State ITAR Debarred and Nonproliferation) and which GLEIF company data are loaded, how many records each holds, and how current it is. Call it before treating an empty result as meaningful, and for the dates to cite with any result. lastHarvestedAt is when this server last read a list; publishedAt is the date the publisher put on that document, which does not show when the list last changed. coverageNotice names lists with nothing loaded or with withheld removals, and lastRefresh a refresh that is running or failed, with the lists that failed. Also gives each source's URL and license. Attribution: UK data is under the Open Government Licence v3.0; BIS and State CSL data is supplied by the International Trade Administration under its published terms. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.",
+  description: `Report which lists (${LISTS_TEXT}) and which GLEIF company data are loaded, how many records each holds, and how current it is. Call it before treating an empty result as meaningful, and for the dates to cite with any result. lastHarvestedAt is when this server last read a list; publishedAt is the date the publisher put on that document, which does not show when the list last changed. coverageNotice names lists with nothing loaded or with withheld removals, and lastRefresh a refresh that is running or failed, with the lists that failed. ofacRemovals says whether the entries OFAC has removed are loaded, and the dates they cover. Also gives each source's URL and license. Attribution: each license says how to credit its source; UK data is under the Open Government Licence v3.0; BIS and State CSL data is supplied by the International Trade Administration under its published terms. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({}),
   output: SourcesPayloadSchema,
@@ -194,7 +236,7 @@ export const listSourcesTool = tool('sanctions_list_sources', {
     lines.push(
       `**Sanctions mirror:** ${r.sanctionsReady ? 'ready' : 'NOT ready'}${r.sanctionsAsOf ? ` (as of ${r.sanctionsAsOf})` : ''}`,
     );
-    if (r.lastRefresh) lines.push(lastRefreshLine(r.lastRefresh));
+    if (r.lastRefresh) lines.push(lastRefreshLine(r.lastRefresh, r.sanctionsAsOf));
     const listRows = r.sources.filter((s) => s.code !== 'gleif');
     const unrecorded = listRows.filter((s) => s.lastHarvestedAt === undefined);
     if (unrecorded.length > 0) {
@@ -249,6 +291,16 @@ export const listSourcesTool = tool('sanctions_list_sources', {
       lines.push(`**Source:** ${markdownLink(s.url, s.url)}`);
       lines.push('');
     }
+    const removals = r.ofacRemovals;
+    lines.push(
+      '### Entries OFAC has removed',
+      `**Records:** ${removals.recordCount} | **License:** ${removals.license}`,
+      removals.loaded
+        ? `**Covers:** ${removals.coversFrom} to ${removals.coversThrough} | **Last checked:** ${removals.lastCheckedAt} | **Unread change files:** ${removals.unreadFiles}`
+        : `**Not loaded**${r.sanctionsReady ? ` — ${REMOVALS_NOT_LOADED_TEXT}` : ''}`,
+      `**Source:** ${markdownLink(removals.url, removals.url)}`,
+      '',
+    );
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

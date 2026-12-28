@@ -11,8 +11,8 @@
 import { resource, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
-  CSL_ENTRY_ID_TEXT,
   designationNotFound,
+  ENTRY_ID_TEXT,
   LISTS_NOT_LOADED_RECOVERY,
   SCREENING_CAVEAT,
 } from '@/mcp-server/tools/definitions/_shared.js';
@@ -44,7 +44,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
   name: 'sanctions-screening-mcp-server: designation',
   title: 'sanctions-screening-mcp-server: designation',
   description:
-    "The full record of one designation, by source list and entry ID, the list's published reference number, or, on uk and eu, the UN reference number it implements. It holds what sanctions_get_designation returns, except that an OFAC record's links to other designations come all at once, not in pages. On each link, direction says which side this entry is on: from, this entry is the subject of type (this entry, type, linked entry); to, the linked entry is the subject (linked entry, type, this entry). notice, when present, says that the list's latest refresh did not complete, that no harvest of it is recorded, that it kept entries its latest document leaves out, or that an earlier version of this server harvested it, with the fields its entries may be missing. Values are as published, but not every published field is read, so a missing field does not show that the source omitted it. A screening aid, not a determination.",
+    "The full record of one designation, by source list and entry ID, the list's published reference number, or, on uk and eu, the UN reference number it implements. It holds what sanctions_get_designation returns, except that an OFAC record's links to other designations come all at once, not in pages. On each link, direction says which side this entry is on: from, this entry is the subject of type (this entry, type, linked entry); to, the linked entry is the subject (linked entry, type, this entry). notice, when present, says that the list's latest refresh did not complete, that no harvest of it is recorded, that it kept entries its latest document leaves out, or that an earlier version of this server harvested it, with the fields its entries may be missing. An entry OFAC has removed is not found; when its removal is on record here, the error gives the date and OFAC's change file. Values are as published, but not every published field is read, so a missing field does not show that the source omitted it. A screening aid, not a determination.",
   mimeType: 'application/json',
   // A designation only changes when its source list republishes, which this
   // server picks up on the daily refresh cron. Scoped private, not public: the
@@ -57,14 +57,14 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       .string()
       .min(1)
       .describe(
-        `The source list's own entry ID, the reference number the list publishes for the entry, or, on uk and eu, the UN reference number the entry implements, percent-encoded as a URI segment. Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028). ${CSL_ENTRY_ID_TEXT}`,
+        `The source list's own entry ID, the reference number the list publishes for the entry, or, on uk and eu, the UN reference number the entry implements, percent-encoded as a URI segment. Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028). ${ENTRY_ID_TEXT}`,
       ),
   }),
   errors: [
     {
       reason: 'designation_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No designation in the given source has that entry ID, reference number, or UN reference number (in any zero padding) in the mirror.',
+      when: 'No designation in the given source has that entry ID, reference number, or UN reference number (in any zero padding) in the mirror. An entry OFAC has removed fails this way too, with data.removal when its removal is on record here.',
       recovery:
         'Use sanctions_screen_name to discover valid source/entryId pairs first; for a UN reference number on a source other than un, read it with source un to get the party to screen.',
     },
@@ -108,7 +108,8 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       );
     }
     if (lookup.kind === 'not_found') {
-      const { message, data } = designationNotFound(
+      const { message, data } = await designationNotFound(
+        svc,
         params.source,
         entryId ?? params.entryId,
         harvestStates,

@@ -1,12 +1,13 @@
 /**
  * @fileoverview What the sanctions mirror's name and identifier indexes are both
- * built with: the bounded walk over the stored designations they are projected
- * from, and the stamp naming the sync run whose data a build holds.
+ * built with: the walks over the stored designations and OFAC removals they are
+ * projected from, and the stamp naming the sync run whose data a build holds.
  * @module services/screening/index-build
  */
 
 import type { SqliteHandle, SyncState } from '@cyanheads/mcp-ts-core/mirror';
-import type { DesignationPayload } from '@/services/screening/types.js';
+import { OFAC_REMOVAL_TABLE } from '@/services/screening/schema.js';
+import type { DesignationPayload, OfacRemoval } from '@/services/screening/types.js';
 
 /**
  * Rows read per keyset slice by the index rebuilds and the other whole-table
@@ -42,6 +43,23 @@ export function walkDesignations(
     for (const row of rows) visit(row, JSON.parse(row.payload) as DesignationPayload);
     cursor = rows[rows.length - 1]?.id ?? cursor;
   }
+}
+
+/** What `ofac_removal.payload` holds: the parts of a removed entry its two indexes are projected from. */
+export type RemovalPayload = Pick<OfacRemoval, 'aliases' | 'identifiers'>;
+
+/**
+ * Visit every stored OFAC removal with its parsed payload. The archive holds a few
+ * thousand, so they are read at once. Synchronous; the caller owns the transaction.
+ */
+export function walkRemovals(
+  handle: SqliteHandle,
+  visit: (row: DesignationPayloadRow, payload: RemovalPayload) => void,
+): void {
+  const rows = handle
+    .prepare<DesignationPayloadRow>(`SELECT id, primary_name, payload FROM ${OFAC_REMOVAL_TABLE}`)
+    .all();
+  for (const row of rows) visit(row, JSON.parse(row.payload) as RemovalPayload);
 }
 
 /**

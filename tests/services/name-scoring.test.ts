@@ -16,14 +16,15 @@ import { jaroWinkler } from '@/services/screening/text-matching.js';
 
 interface Options {
   common?: string[];
+  initials?: boolean;
   minScore?: number;
   owner?: NameOwner;
   sound?: boolean;
 }
 const match = (query: string, name: string, options: Options = {}) => {
-  const { common = [], minScore = 0.85, owner = 'entity', sound = true } = options;
+  const { common = [], initials, minScore = 0.85, owner = 'entity', sound = true } = options;
   return matchName(
-    prepareName(readName(query, owner), new Set(common)),
+    prepareName(readName(query, owner), new Set(common), initials),
     prepareName(readName(name, owner)),
     minScore,
     sound ? soundKeys() : undefined,
@@ -148,6 +149,36 @@ describe('letters', () => {
     });
   });
 
+  it('find no company by the word they join to when they are a person’s initials', () => {
+    const initials = true;
+    expect(match('E.P. Ruohimbere', 'EP-GOL')).toBeDefined();
+    expect(match('E.P. Ruohimbere', 'EP-GOL', { initials })).toBeUndefined();
+    expect(match('B P Kwinana', 'BP Holdings', { initials })).toBeUndefined();
+    // Beside a word both names hold, they still count as typed.
+    expect(match('E.P. Ruohimbere', 'EP Ruohimbere Estate', { initials })).toMatchObject({
+      covered: 3,
+      rankWords: 1,
+    });
+    // Another word of the query that a name writes in dots is no letter of the query's.
+    expect(match('E.P. Ruohimbere BP', 'B.P. Ruohimbere', { initials })).toMatchObject({
+      covered: 2,
+      rankWords: 2,
+    });
+  });
+
+  it('are all a company holds of the query beside words few names hold', () => {
+    const common = ['trading'];
+    expect(match('A.N. Tupolev', 'AN Holdings', { common })).toMatchObject({ lettersAlone: true });
+    // A word by spelling, by sound, or beside the letters is more than they are.
+    expect(match('A.N. Tupolev', 'Tupolev', { common })).toMatchObject({ lettersAlone: false });
+    expect(match('A.N. Gaddafi', 'AN Qadhafi', { common })).toMatchObject({ lettersAlone: false });
+    expect(match('A.N. Tupolev', 'AN Tupolev', { common })).toMatchObject({ lettersAlone: false });
+    // Beside a common word an acronym says more, and typed joined it is a word like any other.
+    expect(match('B.P. Trading', 'BP Holdings', { common })).toMatchObject({ lettersAlone: false });
+    expect(match('BP Tupolev', 'B.P. Holdings', { common })).toMatchObject({ lettersAlone: false });
+    expect(match('B.P.', 'BP Holdings', { common })).toMatchObject({ lettersAlone: false });
+  });
+
   it('complete a name whose article is cut to one: A-Emmeh and Al-Aemeh', () => {
     expect(match('Samen Al A-Emmeh Group', 'Samen Al-Aemeh Group')).toMatchObject({
       complete: true,
@@ -240,6 +271,74 @@ describe('common words', () => {
   it('says nothing of a query without one, or of nothing else', () => {
     expect(match('Fidesys Volna', 'Fidesys', { common })).toMatchObject({ rareWords: 0 });
     expect(match('Oil Trading Group', 'Oil Group', { common })).toMatchObject({ rareWords: 0 });
+  });
+
+  it.each([
+    // One rare word that is the whole listed name, forms aside.
+    ['Alrosa International Trading', 'Alrosa', 1, true],
+    ['Alrosa International Trading', 'PJSC Alrosa', 1, true],
+    // One common word is, beside a form both names have.
+    ['Group PAO Singapore', 'PJSC Group', 1, true],
+    ['Group PAO Singapore', 'Group', 0, false],
+    ['Group PAO Singapore', 'Group LLC', 0, false],
+    // Two words or more, common or rare, in the query's order or out of it.
+    ['Oil Trading Singapore', 'Oil Trading', 2, true],
+    ['Oil Trading Singapore', 'Trading Oil Ltd', 2, false],
+    ['Alrosa International Trading Group', 'Alrosa Trading', 2, false],
+    ['Alrosa International Trading Singapore', 'Alrosa International Trading', 3, true],
+    // One spelled loosely, beside one spelled exactly; never both, nor one alone.
+    ['Alrossa International Trading', 'Alrosa International', 2, false],
+    ['Alrossa Internationl Trading', 'Alrosa International', 0, false],
+    ['Alrossa International Trading', 'Alrosa', 0, false],
+    // A name with another word of its own is not held in full.
+    ['Alrosa International Trading', 'Pacific International Trading', 0, false],
+  ])('%j holds %j in full by %i words, in order: %s', (query, name, fullNameWords, inOrder) => {
+    expect(match(query, name, { common })).toMatchObject({
+      fullNameWords,
+      fullNameInOrder: inOrder,
+    });
+  });
+
+  it('does not take a common word for the rare one it is loosely alike to', () => {
+    // `oa` is 0.85 alike to `omar` and pairs with it, though `omar` is the word the name has.
+    expect(match('OA Omar', 'Omar', { common: ['omar'] })).toMatchObject({ fullNameWords: 0 });
+    expect(match('Omar OA', 'OA', { common: ['omar'] })).toMatchObject({ fullNameWords: 1 });
+  });
+
+  it('reads a name in full, and its order, through a romanization', () => {
+    const cyrillic = { common: ['банк'] };
+    expect(match('Алроса Инвест Банк', 'Alrosa Invest', cyrillic)).toMatchObject({
+      fullNameInOrder: true,
+      fullNameWords: 2,
+    });
+    expect(match('Алроса Банк Инвест', 'Alrosa Invest', cyrillic)).toMatchObject({
+      fullNameInOrder: false,
+      fullNameWords: 2,
+    });
+  });
+
+  it('counts pairs from three up, one of them exact, whatever else the name holds', () => {
+    const pairs = (query: string, name: string) =>
+      match(query, name, { common, minScore: 0.85 })?.spelledPairs;
+    expect(pairs('Oil Trading Group Singapore', 'Oil Trading Group Baltic')).toBe(3);
+    expect(pairs('Oil Trading Singapore', 'Baltic Oil Trading')).toBe(0);
+    expect(pairs('Oil Trading Groupe Singapore', 'Baltic Oil Trading Group')).toBe(3);
+    // Three loose pairs.
+    expect(pairs('Alrossa Internationl Tradings', 'Alrosa International Trading House')).toBe(0);
+  });
+
+  it('measures neither in a query of rare words alone, or of common ones', () => {
+    for (const [query, name] of [
+      ['Alrosa Volna Baltic Kvant', 'Alrosa Volna Baltic'],
+      ['Oil Trading Group International', 'Oil Trading Group'],
+    ] as const) {
+      expect(match(query, name, { common }), query).toMatchObject({
+        fullNameInOrder: false,
+        fullNameWords: 0,
+        rareWords: 0,
+        spelledPairs: 0,
+      });
+    }
   });
 });
 

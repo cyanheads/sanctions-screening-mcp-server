@@ -270,12 +270,18 @@ describe('per-list fuzzy completion on both surfaces (#59)', () => {
         'bis_meu',
         'state_dtc',
         'state_acn',
+        'eu_833',
+        'ca',
+        'dhs_uflpa',
+        'dod_1260h',
+        'fincen_sm',
+        'mdb_debarred',
       ],
       totalAvailable: 3,
       totalAvailableBasis: 'lower_bound',
     });
     expect(text).toContain(
-      '**fuzzySources:** ofac_sdn, ofac_consolidated, uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, state_acn',
+      '**fuzzySources:** ofac_sdn, ofac_consolidated, uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, state_acn, eu_833, ca, dhs_uflpa, dod_1260h, fincen_sm, mdb_debarred',
     );
     expect(text).toContain('### Putin Vladimir Vladimirovich — approximate');
   });
@@ -445,11 +451,14 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
     ),
   });
   const EU_DATE = '2026-10-23T17:05:43.888+02:00';
-  /** The document date each dated list reports; OFAC's legacy files and the CSL fixture carry none. */
+  /** The document date each dated list reports; OFAC's legacy files, the CSL fixture, and three small documents carry none. */
   const DOCUMENT_DATES: Partial<Record<SourceCode, string>> = {
     eu: EU_DATE,
     uk: '2026-11-17',
     un: '2026-11-19T00:00:03.388Z',
+    eu_833: '2024-06-25',
+    dhs_uflpa: '2026-10-28',
+    dod_1260h: '2026-06-10',
   };
 
   /**
@@ -565,7 +574,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
       eu: '2026-11-20T09:00:00.000+01:00',
       fail: { url: DEFAULT_SOURCE_URLS.ukSanctions },
     });
-    expect(failed?.message).toMatch(/Sanctions harvest failed for uk \(1 of 11 sources\)/);
+    expect(failed?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17 sources\)/);
 
     const after = await listSources();
     expect(after.payload.lastRefresh).toStrictEqual({
@@ -583,7 +592,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
     }
     expect(rowOf(after.payload, 'eu')?.publishedAt).toBe('2026-11-20T09:00:00.000+01:00');
     expect(after.text).toContain(
-      `**Last sanctions refresh:** error, started ${T1} — the harvest failed for \`uk\`; each keeps its previous harvest below. sanctionsAsOf stays at the last refresh in which every list harvested.\n`,
+      `**Last sanctions refresh:** error, started ${T1} — the harvest failed for \`uk\`; each keeps any earlier harvest below. sanctionsAsOf stays at the last refresh in which every list harvested.\n`,
     );
 
     expect(await syncAt(global.service, T2, 'refresh')).toBeUndefined();
@@ -631,7 +640,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
     expect(during.text).not.toContain('which lists failed is unknown');
 
     release();
-    expect((await run)?.message).toMatch(/Sanctions harvest failed for uk \(1 of 11 sources\)/);
+    expect((await run)?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17 sources\)/);
     const after = await listSources();
     expect(after.payload.lastRefresh).toStrictEqual({
       status: 'error',
@@ -673,7 +682,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
       status: 'error',
       mode: 'refresh',
       startedAt: T1,
-      error: 'Sanctions harvest failed for uk (1 of 11 sources)',
+      error: 'Sanctions harvest failed for uk (1 of 17 sources)',
     });
     // This release's server starting on that mirror.
     global = await restartGlobalService(global);

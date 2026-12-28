@@ -15,6 +15,8 @@ import { parseUk } from '@/services/screening/sanctions-ingest.js';
 import { IDENTIFIER_TABLE } from '@/services/screening/schema.js';
 import type { NormalizedDesignation } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
+import { removedEntity, storeRemovals, TORNADO_CASH } from '../services/_change-files.js';
+import { DAY_1, harvested, recordRun } from '../services/_harvests.js';
 import {
   emptyGlobalService,
   holdRebuild,
@@ -43,6 +45,7 @@ interface Screened {
   hits: Hit[];
   ids: string[];
   notice?: string;
+  ofacRemovals?: Pick<Hit, 'matchedIdentifiers' | 'sourceEntryId'>[];
   text: string;
   totalCount: number;
 }
@@ -55,6 +58,7 @@ async function screen(input: Record<string, unknown>): Promise<Screened> {
     caveat: string;
     hits: Hit[];
     notice?: string;
+    ofacRemovals?: NonNullable<Screened['ofacRemovals']>;
     totalCount: number;
   };
   return {
@@ -403,6 +407,154 @@ describe('sanctions_screen_identifier (seeded)', () => {
       );
     },
   );
+});
+
+describe('entries OFAC has removed, beside the hits of an identifier screen (issue #143)', () => {
+  const WALLET = '0x12D66f87A04A9E220743712cE6d9bB1B5616B8Fc';
+  let seeded: SeededService;
+  beforeEach(async () => {
+    seeded = await seededGlobalService();
+    await seeded.service.ingestDesignations(lookupDesignations());
+    await recordRun(seeded.service, DAY_1, 'complete', harvested(DAY_1));
+  });
+  afterEach(async () => {
+    await seeded.cleanup();
+  });
+
+  it('returns the removal that published the wallet, on both surfaces, and no hit', async () => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [TORNADO_CASH]);
+    for (const value of [WALLET, WALLET.toLowerCase()]) {
+      const result = await screen({ value });
+      expect(result).toMatchObject({ hits: [], totalCount: 0 });
+      expect(result.ofacRemovals).toEqual([
+        {
+          sourceEntryId: '39796',
+          sources: ['ofac_sdn'],
+          entityType: 'organization',
+          primaryName: 'TORNADO CASH',
+          program: 'CYBER2, DPRK3',
+          designationDate: '2022-11-08',
+          removalDate: '2025-03-21',
+          changeFileUrl: 'https://sanctionslistservice.ofac.treas.gov/changes/632',
+          matchedIdentifiers: [{ type: 'Digital Currency Address - ETH', value: WALLET }],
+        },
+      ]);
+      expect(result.text).toContain('### TORNADO CASH — removed 2025-03-21\n');
+      expect(result.text).toContain(
+        `**Matched identifiers:** Digital Currency Address - ETH: ${WALLET}\n`,
+      );
+    }
+  });
+
+  it.each([
+    ['its category', { type: 'digital_currency_address' }, true],
+    ['another category', { type: 'passport' }, false],
+    ['the list it was removed from', { sources: ['ofac_sdn'] }, true],
+    ['the other OFAC list alone', { sources: ['ofac_consolidated'] }, false],
+    ['no OFAC list', { sources: ['eu', 'uk'] }, false],
+  ] as const)('is shown to a screen of %s as a hit would be', async (_case, input, shown) => {
+    await storeRemovals(seeded.service, 632, '2025-03-21', [TORNADO_CASH]);
+    const result = await screen({ value: WALLET, ...input });
+    expect(result.ofacRemovals?.map(({ sourceEntryId }) => sourceEntryId)).toEqual(
+      shown ? ['39796'] : undefined,
+    );
+  });
+
+  it('keeps OFAC’s label and its mark on a number that is not valid', async () => {
+    await storeRemovals(seeded.service, 700, '2025-06-30', [
+      removedEntity({
+        id: '90210',
+        name: 'T-INV1',
+        type: 'Aircraft',
+        documents: [
+          { type: 'Registration ID', number: 'INV-550', country: 'Testland', valid: false },
+        ],
+        features: [{ type: 'Aircraft Manufacturer’s Serial Number (MSN)', value: 'INV 550' }],
+      }),
+    ]);
+    const result = await screen({ value: 'inv550' });
+    expect(result.ofacRemovals?.[0]?.matchedIdentifiers).toEqual([
+      { type: 'Registration ID', value: 'INV-550', country: 'Testland', validity: 'Not valid' },
+      { type: 'Aircraft Manufacturer’s Serial Number (MSN)', value: 'INV 550' },
+    ]);
+    expect(result.text).toContain(
+      '**Matched identifiers:** Registration ID: INV-550 (Testland; validity: Not valid); Aircraft Manufacturer’s Serial Number (MSN): INV 550\n',
+    );
+  });
+
+  it('returns every removal that shared the number, the latest first', async () => {
+    const holder = (id: string) =>
+      removedEntity({
+        id,
+        name: `Holder ${id}`,
+        documents: [{ type: 'Tax ID No.', number: 'SHARED-77' }],
+      });
+    await storeRemovals(seeded.service, 10, '2023-10-04', ['30', '4'].map(holder));
+    await storeRemovals(
+      seeded.service,
+      11,
+      '2024-10-04',
+      Array.from({ length: 30 }, (_, at) => holder(String(100 + at))),
+    );
+    const { ofacRemovals } = await screen({ value: 'shared 77' });
+    expect(ofacRemovals?.map(({ sourceEntryId }) => sourceEntryId)).toEqual([
+      ...Array.from({ length: 30 }, (_, at) => String(100 + at)),
+      '4',
+      '30',
+    ]);
+  });
+
+  it('changes nothing else in a result: the same calls with the removals stored and without', async () => {
+    await storeRemovals(seeded.service, 872, '2026-05-20', [
+      removedEntity({
+        id: '54707',
+        name: 'Former Holder',
+        documents: [
+          { type: 'Passport', number: 'L191609' },
+          { type: 'SWIFT/BIC', number: 'DCBKKPPY' },
+          { type: 'Vessel Registration Identification', number: 'IMO 7406784' },
+        ],
+      }),
+    ]);
+    const calls = [
+      { value: 'L191609' },
+      { value: 'L191609', type: 'passport', sources: ['ofac_sdn', 'uk'] },
+      { value: 'DCBKKPPY' },
+      { value: 'IMO 7406784' },
+      { value: 'TEST-DMP-1' },
+      { value: 'ZZ99887766' },
+    ];
+    const before = (notice = '') =>
+      notice
+        .replace(/ ?ofacRemovals holds entries .* reading it as delisted\./, '')
+        .replace(/ ?OFAC's removal records start on .* is not shown\./, '');
+    const run = async () => {
+      const results = [];
+      for (const call of calls) {
+        const { notice, ofacRemovals, text, ...rest } = await screen(call);
+        const [hitsText] = text.split(
+          /\n?\*\*\d+ entr(?:y|ies) OFAC has removed\*\*|> Screening aid/,
+        );
+        results.push({
+          removals: ofacRemovals?.length ?? 0,
+          same: { ...rest, notice: before(notice), hitsText: hitsText?.trimEnd() },
+        });
+      }
+      return results;
+    };
+
+    const stored = await run();
+    const handle = await seeded.service.designations.raw();
+    for (const table of ['ofac_removal', 'ofac_removal_name', 'ofac_removal_identifier']) {
+      handle.prepare(`DELETE FROM ${table}`).run();
+    }
+    const without = await run();
+
+    expect(stored.map(({ removals }) => removals)).toEqual([1, 1, 1, 1, 1, 0]);
+    expect(without.map(({ removals }) => removals)).toEqual(calls.map(() => 0));
+    expect(stored.map(({ same }) => same)).toEqual(without.map(({ same }) => same));
+    expect(stored[0]?.same.ids).toEqual(['ofac_sdn:7203', 'eu:927', 'uk:AQD0239']);
+  });
 });
 
 describe('sanctions_screen_identifier over a synced mirror', () => {

@@ -43,6 +43,7 @@ import {
   selectedSources,
 } from '@/services/screening/designation-parties.js';
 import {
+  type IdentifierTable,
   identifierIndexStale,
   matchingRows,
   prepareIdentifierInsert,
@@ -83,6 +84,22 @@ import {
   soundKeys,
 } from '@/services/screening/name-scoring.js';
 import {
+  compareRemovals,
+  countRemovals,
+  markUnreadable,
+  NOT_LISTED_NOW,
+  newestUpload,
+  readRemovalCoverage,
+  readRemovals,
+  rebuildRemovalNames,
+  recordPublications,
+  removalsOfEntry,
+  sameNameEntries,
+  storeChangeFile,
+  toRemovedEntry,
+  unreadPublications,
+} from '@/services/screening/ofac-removal-store.js';
+import {
   createSanctionsSync,
   type DeferredColumns,
   type DeferredDesignationFields,
@@ -116,6 +133,10 @@ import {
   NAME_INDEX_STAMP_TABLE,
   NAME_SUPPLEMENT_FTS_TABLE,
   NAME_TABLE,
+  OFAC_REMOVAL_IDENTIFIER_TABLE,
+  OFAC_REMOVAL_NAME_FTS_TABLE,
+  OFAC_REMOVAL_NAME_TABLE,
+  OFAC_REMOVAL_TABLE,
 } from '@/services/screening/schema.js';
 import {
   readHarvestStates,
@@ -150,11 +171,23 @@ import type {
   NormalizedLeiEntity,
   NormalizedLeiRelationship,
   NormalizedReportingException,
+  OfacChangeFile,
+  OfacPublication,
+  RemovalCoverage,
+  RemovedEntry,
+  RemovedIdentifierMatch,
+  RemovedNameMatch,
   ReportingExceptionChange,
   ScreeningHit,
   SourceCode,
 } from '@/services/screening/types.js';
-import { LEGAL_NAME_TYPE, SOURCE_CODES, UNKNOWN_NAME_TYPE } from '@/services/screening/types.js';
+import {
+  isOfacSource,
+  LEGAL_NAME_TYPE,
+  neededToScreen,
+  SOURCE_CODES,
+  UNKNOWN_NAME_TYPE,
+} from '@/services/screening/types.js';
 
 /** A loaded source's provenance + freshness, surfaced by `sanctions_list_sources`. */
 export interface SourceStatus {
@@ -239,7 +272,8 @@ export interface ScreenNameResult {
    * strict found nothing on or reached only by reading letters as a legal form
    * (`S.A.` as `SA`), plus the UK and UN lists for a query holding a letter
    * outside the Latin script, whose candidates are kept only when they give every
-   * own word of the query a word of its own — and, for a query with a
+   * own word of the query a word of its own, except on a list a screen needs when
+   * no such list settled — and, for a query with a
    * romanization, every other list strict found something on, whose names are
    * kept only when one of their forms holds a whole romanized word for each
    * native word.
@@ -379,6 +413,34 @@ const NAME_JOIN_COLUMNS = `n.designation_id, n.name, n.normalized, n.name_type,
        d.source, d.source_entry_id, d.entity_type, d.primary_name,
        d.program, d.designation_date, d.reference_number, d.un_reference_number`;
 
+/** The tables one exact search reads: the listed designations, or the entries OFAC has removed. */
+interface Corpus {
+  entries: string;
+  identifiers: IdentifierTable;
+  /** {@link NAME_JOIN_COLUMNS}, or what stands in for them. */
+  nameColumns: string;
+  nameFts: string;
+  names: string;
+}
+
+const LISTED: Corpus = {
+  entries: DESIGNATION_TABLE,
+  identifiers: IDENTIFIER_TABLE,
+  nameColumns: NAME_JOIN_COLUMNS,
+  nameFts: NAME_FTS_TABLE,
+  names: NAME_TABLE,
+};
+
+const REMOVED: Corpus = {
+  entries: OFAC_REMOVAL_TABLE,
+  identifiers: OFAC_REMOVAL_IDENTIFIER_TABLE,
+  nameColumns: `n.designation_id, n.name, n.normalized, n.name_type,
+       d.source, d.source_entry_id, d.entity_type, d.primary_name,
+       d.program, d.designation_date, NULL AS reference_number, NULL AS un_reference_number`,
+  nameFts: OFAC_REMOVAL_NAME_FTS_TABLE,
+  names: OFAC_REMOVAL_NAME_TABLE,
+};
+
 /** Internal row shape from the `designation_identifier` join used by the identifier lookup. */
 interface IdentifierJoinRow {
   country: string | null;
@@ -433,6 +495,14 @@ interface LeiNameRow {
  * query for an unlisted name returns a fifth more for nothing found.
  */
 const COMMON_WORD_NAMES = 200;
+
+/**
+ * How many listed companies have to hold a word before two letters beside it read as an
+ * acronym. One company or ship is an entry on several lists: the ship KELLY GRACE, on three,
+ * made the initials of an `E.P. Kelly` the `EP-` of 148 aircraft. `trading` is in 801 entries
+ * and `holdings` in 89, while of 200 common English surnames 6 are in ten or more.
+ */
+const COMPANY_WORD_ENTRIES = 10;
 
 /** The same share of the GLEIF names, counted from its entities, on a mirror large enough. */
 const COMMON_LEI_WORD_SHARE = 1 / 500;
@@ -721,9 +791,15 @@ export class ScreeningService {
     return this.designationMirror.runSync({ mode, signal });
   }
 
-  /** True once the sanctions mirror has ever completed a full sync. */
-  sanctionsReady(): Promise<boolean> {
-    return this.designationMirror.ready();
+  /**
+   * True once a refresh has harvested every list, or each one that is
+   * {@link neededToScreen} has a harvest on record. A run records its harvests with
+   * its index rebuild, so a first load that is still running is not ready.
+   */
+  async sanctionsReady(): Promise<boolean> {
+    if (await this.designationMirror.ready()) return true;
+    const { sources } = await this.sanctionsFreshness();
+    return sources.every(({ code, lastHarvestedAt }) => lastHarvestedAt || !neededToScreen(code));
   }
 
   /** True once the GLEIF mirror has ever completed a full sync. */
@@ -1257,9 +1333,11 @@ export class ScreeningService {
    * Load a synthetic fixture into both mirrors, build the exact-name index as the
    * mirror commands do, and mark them ready, reporting exceptions and entity status
    * recorded as loaded. For tests and a quick local smoke run — NOT the real corpus, which
-   * loads via `mirror init`.
+   * loads via `mirror init`. Without `changeFiles` the mirror reads as one that has loaded
+   * no OFAC removals.
    */
   async seedFixtures(fixtures: {
+    changeFiles?: readonly OfacChangeFile[];
     designations: NormalizedDesignation[];
     leiEntities: NormalizedLeiEntity[];
     leiRelationships: NormalizedLeiRelationship[];
@@ -1272,6 +1350,16 @@ export class ScreeningService {
     await this.indexLeiExactNames();
     await this.indexLeiFuzzyNames();
     await this.markSanctionsReady(fixtures.designations.length);
+    if (fixtures.changeFiles) {
+      await this.recordChangePublications(
+        fixtures.changeFiles.map(({ publicationId, publishedDate }) => ({
+          publicationId,
+          uploadedAt: `${publishedDate}T00:00:00`,
+        })),
+        new Date().toISOString(),
+      );
+      for (const file of fixtures.changeFiles) await this.ingestChangeFile(file);
+    }
     await this.markLeiReady(
       fixtures.leiEntities.length,
       { repex: new Date().toISOString() },
@@ -1304,17 +1392,11 @@ export class ScreeningService {
 
     const selected = selectedSources(opts.sources);
     const sourceFilter = this.sourceFilterClause(selected);
-    // entityType is enum-constrained at the tool boundary; escape at the SQL sink
-    // anyway so the service stays injection-safe for any future caller that
-    // reaches it without re-validating (matches the jurisdiction handling below).
-    const typeFilter =
-      opts.entityType === 'any'
-        ? ''
-        : ` AND d.entity_type IN ('${this.escapeLiteral(opts.entityType)}', 'unknown')`;
+    const typeFilter = this.typeFilterClause(opts.entityType);
 
     // Step 1+2: exact-normalized, then strict all-tokens-present (FTS5 AND), a
     // legal form matching any spelling of the same form.
-    const { hits: strictHits, settledSources } = this.runStrict(handle, {
+    const { hits: strictHits, settledSources } = this.runStrict(handle, LISTED, {
       normalizedQuery,
       query: opts.query,
       sourceFilter,
@@ -1351,6 +1433,14 @@ export class ScreeningService {
     // form leave the pass whole: `Tupolev AS` meets `Tupolev, a. s.`, and the Tupolev
     // listed as a public joint stock company holds no word for `as`.
     const completion = opts.matchMode === 'strict' && settledSources.size > 0;
+    // A settled list completes a list that a screen needs (see neededToScreen) only when
+    // it is one of them. `Myanma Gems Enterprise (MGE)`, which Canada prints, must not hide
+    // the `Myanma Gems Enterprise` of OFAC and the EU: what the needed lists answer never
+    // depends on whether another is loaded.
+    const neededSettled = [...settledSources].some(neededToScreen);
+    const completed = new Set(
+      completion ? fuzzySources.filter((code) => neededSettled || !neededToScreen(code)) : [],
+    );
 
     // The lists a strict hit settled still hold the records published only in
     // transliteration, which strict, reading the name in its own script, never
@@ -1367,21 +1457,24 @@ export class ScreeningService {
 
     // Step 3/3b: fuzzy (Jaro-Winkler) + phonetic over the candidate pool.
     const minScore = opts.minScore ?? this.config.fuzzyMinScore;
+    // Prepared once, and only for a pass that runs: it reads the name index.
+    let screened: Record<NameOwner, PreparedName> | undefined;
+    const queries = () => (screened ??= this.readScreened(handle, opts));
     const fuzzy =
       fuzzySources.length > 0
         ? this.runFuzzy(handle, {
-            rawQuery: opts.query,
+            queries: queries(),
             queryTokens,
             sources: fuzzySources,
             typeFilter,
             minScore,
-            fullCoverage: completion,
+            completed,
           })
         : undefined;
     const romanizedHits =
       romanizedSources.length > 0
         ? this.runRomanizedRead(handle, {
-            rawQuery: opts.query,
+            queries: queries(),
             queryTokens,
             sources: romanizedSources,
             typeFilter,
@@ -1439,8 +1532,18 @@ export class ScreeningService {
     return ` AND d.source IN (${list})`;
   }
 
+  /** The SQL predicate restricting a read to one entity type, records that publish none included. */
+  private typeFilterClause(entityType: EntityType | 'any'): string {
+    // entityType is enum-constrained at the tool boundary; escape at the SQL sink
+    // anyway so the service stays injection-safe for any future caller that
+    // reaches it without re-validating (matches the jurisdiction handling below).
+    return entityType === 'any'
+      ? ''
+      : ` AND d.entity_type IN ('${this.escapeLiteral(entityType)}', 'unknown')`;
+  }
+
   /**
-   * Strict pass: every name holding every query token, exact (normalized
+   * Strict pass over `corpus`: every name holding every query token, exact (normalized
    * equality) or strong, and every name one of whose legal-form readings
    * ({@link readName}) holds every token of one of the query's, strong —
    * a legal form present in any spelling of the same form. Unbounded — the most
@@ -1455,6 +1558,7 @@ export class ScreeningService {
    */
   private runStrict(
     handle: SqliteHandle,
+    corpus: Corpus,
     args: {
       normalizedQuery: string;
       query: string;
@@ -1470,11 +1574,11 @@ export class ScreeningService {
 
     // FTS over the name index; join back to name + designation.
     const namesMatching = handle.prepare<NameJoinRow>(
-      `SELECT ${NAME_JOIN_COLUMNS}
-       FROM ${NAME_FTS_TABLE} f
-       JOIN ${NAME_TABLE} n ON n.rowid = f.rowid
-       JOIN designation d ON d.id = n.designation_id
-       WHERE ${NAME_FTS_TABLE} MATCH ?${args.sourceFilter}${args.typeFilter}`,
+      `SELECT ${corpus.nameColumns}
+       FROM ${corpus.nameFts} f
+       JOIN ${corpus.names} n ON n.rowid = f.rowid
+       JOIN ${corpus.entries} d ON d.id = n.designation_id
+       WHERE ${corpus.nameFts} MATCH ?${args.sourceFilter}${args.typeFilter}`,
     );
 
     // Classify each name the query's own tokens reach as exact (normalized
@@ -1563,22 +1667,22 @@ export class ScreeningService {
    * on the query, the list, and the type filter alone, never on table order or on
    * which other lists were selected.
    *
-   * {@link matchName} admits and measures each candidate. With `fullCoverage`, one
-   * is kept only when every own word of the query has a word of its own in the
-   * name (`NameMatch.complete`): the same name, spelled otherwise.
+   * {@link matchName} admits and measures each candidate. One from a list in
+   * `completed` is kept only when every own word of the query has a word of its own
+   * in the name (`NameMatch.complete`): the same name, spelled otherwise.
    */
   private runFuzzy(
     handle: SqliteHandle,
     args: {
-      rawQuery: string;
-      fullCoverage: boolean;
+      completed: ReadonlySet<SourceCode>;
+      queries: Record<NameOwner, PreparedName>;
       minScore: number;
       queryTokens: string[];
       sources: SourceCode[];
       typeFilter: string;
     },
   ): FuzzyPass<Ranked<ScreeningHit>> {
-    const queries = readQuery(args.rawQuery, (word) => this.isCommon(handle, word));
+    const { queries } = args;
     const { published, romanized, beside, joined } = blockingWords(queries, args.queryTokens);
     const blockingKeys = [
       ...nameBlocks(published, joined),
@@ -1666,7 +1770,7 @@ export class ScreeningService {
     const byDesignation = new Map<string, Ranked<ScreeningHit>>();
     for (const row of rows) {
       const match = this.matchRow(queries, row, args.minScore, soundKey);
-      if (!match || (args.fullCoverage && !match.complete)) continue;
+      if (!match || (args.completed.has(row.source as SourceCode) && !match.complete)) continue;
       keepBest(byDesignation, row.designation_id, {
         match: this.approximateHit(row, match, args.queryTokens.length),
         name: match,
@@ -1689,7 +1793,7 @@ export class ScreeningService {
   private runRomanizedRead(
     handle: SqliteHandle,
     args: {
-      rawQuery: string;
+      queries: Record<NameOwner, PreparedName>;
       minScore: number;
       queryTokens: string[];
       sources: SourceCode[];
@@ -1697,7 +1801,7 @@ export class ScreeningService {
       typeFilter: string;
     },
   ): Ranked<ScreeningHit>[] {
-    const queries = readQuery(args.rawQuery, (word) => this.isCommon(handle, word));
+    const { queries } = args;
     // The parentheses hold every word to the one column, each form of a name joined.
     const rows = handle
       .prepare<NameJoinRow & { rowid: number }>(
@@ -1727,17 +1831,52 @@ export class ScreeningService {
     return [...byDesignation.values()];
   }
 
-  /** Whether many listed names hold `word`, as published or romanized ({@link COMMON_WORD_NAMES}). */
-  private isCommon(handle: SqliteHandle, { latin, text }: NamePart): boolean {
-    return holdMany(
-      handle,
-      NAME_SUPPLEMENT_FTS_TABLE,
-      `comparison_normalized : (${[...new Set([text, latin])]
-        .filter(Boolean)
-        .map((word) => `"${word}"`)
-        .join(' OR ')})`,
-      COMMON_WORD_NAMES,
+  /**
+   * The screened name, prepared for the approximate passes. A type filter says how it
+   * reads two letters written apart: a person's initials, or the acronym of anything
+   * else. Without one, the rest of the name does ({@link writesInitials}).
+   */
+  private readScreened(
+    handle: SqliteHandle,
+    { entityType, query }: ScreenNameOptions,
+  ): Record<NameOwner, PreparedName> {
+    return readQuery(
+      query,
+      (word) => this.isCommon(handle, word),
+      (readings) =>
+        entityType === 'any' || entityType === 'unknown'
+          ? writesInitials(readings, (word) => this.isCompanyWord(handle, word))
+          : entityType === 'person',
     );
+  }
+
+  /** Whether many listed names hold `word`, as published or romanized ({@link COMMON_WORD_NAMES}). */
+  private isCommon(handle: SqliteHandle, word: NamePart): boolean {
+    return holdMany(handle, NAME_SUPPLEMENT_FTS_TABLE, heldAs(word), COMMON_WORD_NAMES);
+  }
+
+  /**
+   * Whether {@link COMPANY_WORD_ENTRIES} or more listed companies, vessels, and aircraft
+   * hold `word`, and more of them than people, as published or romanized. An entry counts
+   * once, however many of its names hold the word, since the EU publishes one company's
+   * name in many languages. An entry without a type counts for neither.
+   */
+  private isCompanyWord(handle: SqliteHandle, word: NamePart): boolean {
+    const held = handle
+      .prepare<{ companies: number | null; people: number | null }>(
+        `SELECT SUM(entity_type NOT IN ('person', 'unknown')) AS companies,
+                SUM(entity_type = 'person') AS people
+         FROM designation
+         WHERE id IN (
+           SELECT n.designation_id
+           FROM ${NAME_SUPPLEMENT_FTS_TABLE} f
+           CROSS JOIN ${NAME_TABLE} n ON n.rowid = f.rowid
+           WHERE ${NAME_SUPPLEMENT_FTS_TABLE} MATCH ?
+         )`,
+      )
+      .get(heldAs(word));
+    const companies = held?.companies ?? 0;
+    return companies >= COMPANY_WORD_ENTRIES && companies > (held?.people ?? 0);
   }
 
   /** The best match of a listed name, read as each kind of name it may be. */
@@ -1747,10 +1886,12 @@ export class ScreeningService {
     minScore: number,
     soundKey: SoundKey,
   ): NameMatch | undefined {
+    const readings = ownersOf(row.entity_type).map((owner) =>
+      readName(row.name, owner, row.normalized),
+    );
     let best: NameMatch | undefined;
-    for (const owner of ownersOf(row.entity_type)) {
-      const name = prepareName(readName(row.name, owner, row.normalized));
-      const match = matchName(queries[owner], name, minScore, soundKey);
+    for (const reading of readings.some(namesCompany) ? readings.slice(0, 1) : readings) {
+      const match = matchName(queries[reading.owner], prepareName(reading), minScore, soundKey);
       if (match && (!best || compareNameMatch(match, best) < 0)) best = match;
     }
     return best;
@@ -2001,23 +2142,48 @@ export class ScreeningService {
    * the rebuild its run ends with drops its identifier rows.
    */
   async screenIdentifier(opts: ScreenIdentifierOptions): Promise<IdentifierHit[]> {
-    const probes = identifierProbes(opts.value, opts.type);
-    if (probes.length === 0) return [];
     const handle = await this.designationHandle();
     const selected = selectedSources(opts.sources);
-    const matching = matchingRows(probes);
+    const byDesignation = this.matchIdentifier(
+      handle,
+      LISTED,
+      opts,
+      this.sourceFilterClause(selected),
+    );
+    // Each OFAC file is refreshed on its own, so one record can publish an
+    // identifier, or a mark on one, that the other does not hold yet.
+    const parties = groupOfacCopies(
+      [...byDesignation.values()].sort(compareDesignationIdentity),
+      absorbIdentifiers,
+    );
+    return completeOfacSources(handle, parties, selected);
+  }
+
+  /**
+   * The entries of `corpus` that publish an identifier equal to the value, by their
+   * record ID, each with every identifier of its own that matched.
+   */
+  private matchIdentifier(
+    handle: SqliteHandle,
+    corpus: Corpus,
+    { type, value }: ScreenIdentifierOptions,
+    filter: string,
+  ): Map<string, IdentifierHit> {
+    const byDesignation = new Map<string, IdentifierHit>();
+    const probes = identifierProbes(value, type);
+    if (probes.length === 0) return byDesignation;
+    const matching = matchingRows(probes, corpus.identifiers);
     const rows = handle
       .prepare<IdentifierJoinRow>(
         `SELECT i.designation_id, i.type, i.value, i.country, i.validity,
                 d.source, d.source_entry_id, d.entity_type, d.primary_name, d.program
-         FROM ${IDENTIFIER_TABLE} i
-         JOIN designation d ON d.id = i.designation_id
-         WHERE i.rowid IN (${matching.sql})${this.sourceFilterClause(selected)}
+         FROM ${corpus.identifiers} i
+         JOIN ${corpus.entries} d ON d.id = i.designation_id
+         WHERE i.rowid IN (${matching.sql})${filter}
          ORDER BY i.rowid`,
       )
       .all(...matching.params);
 
-    const byDesignation = new Map<string, IdentifierHit>();
     for (const row of rows) {
       const matched: IdentifierRecord = {
         type: row.type,
@@ -2040,16 +2206,137 @@ export class ScreeningService {
         sources: [row.source as SourceCode],
       });
     }
-    // Each OFAC file is refreshed on its own, so one record can publish an
-    // identifier, or a mark on one, that the other does not hold yet.
-    const parties = groupOfacCopies(
-      [...byDesignation.values()].sort(compareDesignationIdentity),
-      (kept, other) => ({
-        ...kept,
-        matchedIdentifiers: mergeIdentifiers(kept.matchedIdentifiers, other.matchedIdentifiers),
-      }),
+    return byDesignation;
+  }
+
+  // ─── Entries OFAC has removed ──────────────────────────────────────────────
+
+  /** The latest upload time of any change file known here; undefined when none is known. */
+  async newestChangeUpload(): Promise<string | undefined> {
+    return newestUpload(await this.designationHandle());
+  }
+
+  /** Add the change files OFAC's archive lists, those not yet known as unread — see {@link recordPublications}. */
+  async recordChangePublications(
+    publications: readonly OfacPublication[],
+    listedAt: string,
+  ): Promise<void> {
+    recordPublications(await this.designationHandle(), publications, listedAt);
+  }
+
+  /** The change files still to be read, in the order to read them — see {@link unreadPublications}. */
+  async unreadChangeFiles(): Promise<number[]> {
+    return unreadPublications(await this.designationHandle());
+  }
+
+  /** Record that a change file could not be read. It stays unread, and is tried again last. */
+  async markChangeFileUnreadable(publicationId: number): Promise<void> {
+    markUnreadable(await this.designationHandle(), publicationId, new Date().toISOString());
+  }
+
+  /** Store a change file's removals and mark the file read, all or nothing — see {@link storeChangeFile}. */
+  async ingestChangeFile(file: OfacChangeFile): Promise<void> {
+    storeChangeFile(await this.designationHandle(), file, new Date().toISOString());
+  }
+
+  /** How much of OFAC's change archive has been read, for what a result says of its removals. */
+  async removalCoverage(): Promise<RemovalCoverage> {
+    return readRemovalCoverage(await this.designationHandle());
+  }
+
+  /** How many entry IDs OFAC has removed and does not list now. */
+  async removalCount(): Promise<number> {
+    return countRemovals(await this.designationHandle());
+  }
+
+  /**
+   * The entries removed from the selected OFAC lists whose name the strict pass
+   * matches ({@link runStrict}): `exact` or `strong`, never by similarity. Exact
+   * first, then the latest removal, then entry ID; `total` counts them before
+   * `limit`. Empty when no OFAC list is selected. An empty result says nothing until
+   * {@link removalCoverage} is read beside it.
+   */
+  async screenRemovedName(opts: {
+    entityType: EntityType | 'any';
+    limit: number;
+    query: string;
+    sources: SourceCode[];
+  }): Promise<{ matches: RemovedNameMatch[]; total: number }> {
+    const lists = selectedSources(opts.sources).filter(isOfacSource);
+    if (lists.length === 0) return { matches: [], total: 0 };
+    const handle = await this.designationHandle();
+    const { hits } = this.runStrict(handle, REMOVED, {
+      normalizedQuery: fold(opts.query),
+      query: opts.query,
+      sourceFilter: this.removalFilterClause(lists),
+      typeFilter: this.typeFilterClause(opts.entityType),
+    });
+    const removals = readRemovals(
+      handle,
+      hits.map((hit) => hit.designationId),
     );
-    return completeOfacSources(handle, parties, selected);
+    const matched = hits.flatMap(({ designationId, matchedName, matchedNameType, matchType }) => {
+      const removal = removals.get(designationId);
+      return removal ? [{ ...removal, matchedName, matchedNameType, matchType }] : [];
+    });
+    const ranked = groupOfacCopies(
+      matched.sort(
+        (a, b) => matchRank(b.matchType) - matchRank(a.matchType) || compareRemovals(a, b),
+      ),
+    );
+    return {
+      matches: ranked.slice(0, opts.limit).map((match) => ({
+        ...toRemovedEntry(match, this.config.ofacChangesUrl),
+        matchedName: match.matchedName,
+        matchedNameType: match.matchedNameType,
+        matchType: match.matchType === 'exact' ? 'exact' : 'strong',
+      })),
+      total: ranked.length,
+    };
+  }
+
+  /**
+   * The entries removed from the selected OFAC lists that published an identifier
+   * equal to `value`, keyed as {@link screenIdentifier} keys it. Latest removal first,
+   * then entry ID. Empty when no OFAC list is selected; read
+   * {@link removalCoverage} beside it, as for {@link screenRemovedName}.
+   */
+  async screenRemovedIdentifier(opts: ScreenIdentifierOptions): Promise<RemovedIdentifierMatch[]> {
+    const lists = selectedSources(opts.sources).filter(isOfacSource);
+    if (lists.length === 0) return [];
+    const handle = await this.designationHandle();
+    const hits = this.matchIdentifier(handle, REMOVED, opts, this.removalFilterClause(lists));
+    const matched = [...readRemovals(handle, [...hits.keys()]).values()].map((removal) => ({
+      ...removal,
+      matchedIdentifiers: hits.get(removal.id)?.matchedIdentifiers ?? [],
+    }));
+    return groupOfacCopies(matched.sort(compareRemovals), absorbIdentifiers).map((match) => ({
+      ...toRemovedEntry(match, this.config.ofacChangesUrl),
+      matchedIdentifiers: match.matchedIdentifiers,
+    }));
+  }
+
+  /**
+   * The removal of one OFAC entry ID, whichever OFAC list it was on, and the listed
+   * OFAC entries that now have the same primary name and type ({@link sameNameEntries}).
+   * Null when no removal of it is stored, or when an OFAC list holds the ID now.
+   */
+  async getRemoval(entryId: string): Promise<{
+    removal: RemovedEntry;
+    sameName: { source: SourceCode; sourceEntryId: string }[];
+  } | null> {
+    const handle = await this.designationHandle();
+    const [removal] = groupOfacCopies(removalsOfEntry(handle, entryId.trim()));
+    if (!removal) return null;
+    return {
+      removal: toRemovedEntry(removal, this.config.ofacChangesUrl),
+      sameName: sameNameEntries(handle, removal),
+    };
+  }
+
+  /** The predicate for a read of removals from `lists`: no entry ID an OFAC list holds now. */
+  private removalFilterClause(lists: readonly SourceCode[]): string {
+    return `${this.sourceFilterClause(lists)} AND ${NOT_LISTED_NOW}`;
   }
 
   // ─── Designation listing ───────────────────────────────────────────────────
@@ -2134,14 +2421,15 @@ export class ScreeningService {
     const wantFuzzy = queryTokens.length > 0 && (opts.matchMode === 'fuzzy' || strict.length === 0);
     let fuzzy: FuzzyPass<LeiMatch> | undefined;
     if (wantFuzzy) {
-      // Only the name index can tell how many names hold a word.
+      // Only the name index can tell how many names hold a word. Without it none is known to
+      // be rare, so none outweighs another or an acronym beside it.
       const entities = indexed ? ((await this.leiMirror.store.readState()).total ?? 0) : 0;
       const scoring = {
         queryTokens,
         minScore: opts.minScore ?? this.config.fuzzyMinScore,
         queries: readQuery(
           opts.query,
-          (word) => indexed && isCommonLeiWord(handle, word, entities),
+          (word) => !indexed || isCommonLeiWord(handle, word, entities),
         ),
       };
       fuzzy = indexed
@@ -2568,6 +2856,7 @@ export class ScreeningService {
     const status = await this.designationMirror.status();
     return {
       ...this.toReadiness(status),
+      ready: await this.sanctionsReady(),
       ...readSanctionsFreshness(await this.designationHandle(), status),
     };
   }
@@ -2679,7 +2968,7 @@ function signatureKey(signature: string): string {
   return `signatures : "${signature}"`;
 }
 
-/** How a record's names are read. The CSL lists type no party, so an `unknown` name is read both ways. */
+/** How a record's names are read. Some lists type no party, so an `unknown` name is read both ways, as a company's first. */
 const ownersOf = (entityType: string): readonly NameOwner[] =>
   entityType === 'person'
     ? ['person']
@@ -2687,30 +2976,72 @@ const ownersOf = (entityType: string): readonly NameOwner[] =>
       ? ['entity', 'person']
       : ['entity'];
 
+/**
+ * Whether a reading of a name shows it to be a company's: read as a person's it still
+ * has a form, which could not be initials (`Ltd`), or read as a company's it ends in one.
+ * Initials stand before a surname (`A.S. Yakovlev`), a form after a name (`Novax S.A.`).
+ */
+const namesCompany = ({ forms, owner, parts }: NameReading): boolean =>
+  owner === 'person' ? forms.size > 0 : parts.at(-1)?.kind === 'form';
+
 /** Whether more than `limit` rows of an FTS table match `expression`; reads no further than one more. */
 const holdMany = (handle: SqliteHandle, table: string, expression: string, limit: number) =>
   handle
     .prepare(`SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT 1 OFFSET ?`)
     .get(expression, limit) != null;
 
-/** A query prepared to be held to each kind of name, `isCommon` telling the words many listed names hold. */
+/** The `MATCH` expression for the lists' names that hold `word`, as published or romanized. */
+const heldAs = ({ latin, text }: NamePart): string =>
+  `comparison_normalized : (${[...new Set([text, latin])]
+    .filter(Boolean)
+    .map((word) => `"${word}"`)
+    .join(' OR ')})`;
+
+/**
+ * A query prepared to be held to each kind of name, `isCommon` telling the words many
+ * listed names hold, and `areInitials` whether two letters it writes apart are a
+ * person's rather than an acronym.
+ */
 function readQuery(
   query: string,
   isCommon: (word: NamePart) => boolean,
+  areInitials: (readings: Record<NameOwner, NameReading>) => boolean = () => false,
 ): Record<NameOwner, PreparedName> {
   const memo = new Map<string, boolean>();
-  const prepare = (owner: NameOwner) => {
-    const reading = readName(query, owner);
+  const readings = { person: readName(query, 'person'), entity: readName(query, 'entity') };
+  const initials = areInitials(readings);
+  const prepare = (reading: NameReading) => {
     const words = reading.own.filter(({ kind }) => kind === 'word');
-    // One word has no other to weigh less than.
-    if (words.length < 2) return prepareName(reading);
+    // One word has nothing to weigh less than, unless an acronym stands beside it.
+    if (words.length < 2 && !reading.own.some(isPair)) {
+      return prepareName(reading, undefined, initials);
+    }
     for (const word of words) if (!memo.has(word.text)) memo.set(word.text, isCommon(word));
     return prepareName(
       reading,
       new Set(words.map(({ text }) => text).filter((text) => memo.get(text))),
+      initials,
     );
   };
-  return { person: prepare('person'), entity: prepare('entity') };
+  return { person: prepare(readings.person), entity: prepare(readings.entity) };
+}
+
+/** Whether a part is two letters written apart that spell no form: `B.P.`. In a person's name each is a part of its own. */
+const isPair = ({ kind, tokenCount }: NamePart): boolean => kind === 'letter' && tokenCount === 2;
+
+/**
+ * Whether two letters a query writes apart are a person's initials. They are, unless the
+ * rest of it is a company's name: it has a form that could not itself be initials, or a
+ * word that many companies hold and fewer people. With no other word, they are an acronym.
+ */
+function writesInitials(
+  { entity, person }: Record<NameOwner, NameReading>,
+  isCompanyWord: (word: NamePart) => boolean,
+): boolean {
+  // Read as a person's, `S.A.` and `AS` are letters, so a form it still has is a company's.
+  if (!entity.own.some(isPair) || person.forms.size > 0) return false;
+  const words = entity.own.filter(({ kind }) => kind === 'word');
+  return !new Map(words.map((word) => [word.text, word])).values().some(isCompanyWord);
 }
 
 /**
@@ -2729,9 +3060,9 @@ function blockingWords(
   const published = own.length > 0 ? [...new Set(own.map(({ text }) => text))] : [...queryTokens];
   return {
     published,
-    joined: queries.entity.reading.parts
-      .filter((part) => part.kind === 'letter' && part.tokenCount === 2)
-      .map((part) => part.text),
+    joined: queries.entity.initials
+      ? []
+      : queries.entity.reading.parts.filter(isPair).map((part) => part.text),
     romanized: [...new Set(own.map(({ latin }) => latin))].filter((text) => text !== ''),
     beside: queryTokens.filter((token) => !published.includes(token)),
   };
@@ -3017,6 +3348,17 @@ function unReferencePaddings(key: string): string[] {
   return forms.filter((form) => form !== digits).map((form) => `${prefix}${form}`);
 }
 
+/** Fold the identifiers that matched on an OFAC entry's other record into the kept one's. */
+function absorbIdentifiers<T extends { matchedIdentifiers: IdentifierRecord[] }>(
+  kept: T,
+  other: T,
+): T {
+  return {
+    ...kept,
+    matchedIdentifiers: mergeIdentifiers(kept.matchedIdentifiers, other.matchedIdentifiers),
+  };
+}
+
 /** Read corroborating details from the retained source record of each paged hit. */
 function withScreeningDetails(handle: SqliteHandle, hits: ScreeningHit[]): ScreeningHit[] {
   if (hits.length === 0) return hits;
@@ -3082,8 +3424,9 @@ function writeNames(
 /**
  * Rebuild the name index from scratch — dropped and recreated in the current
  * shape, so whatever shape or rows it held before — from every stored
- * designation, and record `stamp` as the run it was built after. The caller owns
- * the transaction.
+ * designation, and record `stamp` as the run it was built after. The names of
+ * OFAC's removed entries are indexed again with it, so one stamp speaks for the
+ * folding of both. The caller owns the transaction.
  */
 function rebuildNameIndex(handle: SqliteHandle, stamp: string): void {
   dropNameIndex(handle);
@@ -3092,6 +3435,7 @@ function rebuildNameIndex(handle: SqliteHandle, stamp: string): void {
   walkDesignations(handle, (row, payload) =>
     writeNames(insert, row.id, row.primary_name, payload.aliases),
   );
+  rebuildRemovalNames(handle);
   writeNameIndexStamp(handle, stamp);
 }
 
@@ -3141,16 +3485,19 @@ function compareFuzzyRank(a: Ranked<unknown>, b: Ranked<unknown>): number {
 }
 
 /**
- * A place can be the only rare word. Favor a supported name before rarity,
- * but leave a lone common word (such as General in General Shoigu) and
- * coincidental pairs of loose spellings to the usual rarity and score order.
+ * The first four keys say something only of a query that mixes common and rare words.
+ * Its rare word can be a place beside the name, so a listed name the query holds in full
+ * goes first, then one that shares three of its words. Two common words are weaker
+ * evidence than a rare one, and a lone one (`General` in `General Shoigu`) than either.
  */
 function compareNameMatch(a: NameMatch, b: NameMatch): number {
   return (
-    b.mixedSpellingPairs - a.mixedSpellingPairs ||
-    Number(b.mixedNameInFull) - Number(a.mixedNameInFull) ||
+    b.fullNameWords - a.fullNameWords ||
+    b.spelledPairs - a.spelledPairs ||
     b.rareWords - a.rareWords ||
+    Number(b.fullNameInOrder) - Number(a.fullNameInOrder) ||
     b.score - a.score ||
+    Number(a.lettersAlone) - Number(b.lettersAlone) ||
     b.rankWords - a.rankWords ||
     b.covered - a.covered ||
     a.phonetic - b.phonetic

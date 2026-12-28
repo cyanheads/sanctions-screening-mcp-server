@@ -97,10 +97,21 @@ describe('vetCounterpartyPrompt', () => {
     expect(text).not.toContain('byteTargetExceeded');
     expect(text).toContain('sanctionsScreen.hasMore');
     expect(text).toContain('so a hit it adds was not necessarily cut off');
-    expect(text).toContain('across every loaded sanctions and export-control list');
+    expect(text).toContain('across every loaded list: leave sources unset');
     expect(text).toContain('official agency lists and Federal Register publications');
     expect(text).toContain('not proof of when the list last changed');
     expect(text).toContain('not endorsed or certified by the International Trade Administration');
+  });
+
+  it('keeps removed entries and lists that are not sanctions lists apart in the summary (#143)', async () => {
+    const messages = await vetCounterpartyPrompt.generate({ name: 'Acme Corp' });
+    const text = messages[0]!.content.type === 'text' ? messages[0]!.content.text : '';
+    expect(text).toContain('ofacRemovals holds entries OFAC has removed from its lists');
+    expect(text).toContain('never as current entries and never as a clearance');
+    for (const code of ['eu_833', 'dhs_uflpa', 'dod_1260h', 'fincen_sm', 'mdb_debarred']) {
+      expect(text).toContain(code);
+    }
+    expect(text).toContain('never call a party found only there sanctioned');
   });
 
   it('describes the jurisdiction argument as a country that includes its subdivisions (#36)', () => {

@@ -1,12 +1,13 @@
 /**
  * @fileoverview `isoDocumentDate` — the shared reader for each source's own
  * publication date (#88): which ISO 8601 values it keeps verbatim, which it reads
- * as nothing, and its cost on worst-case input.
+ * as nothing, and its cost on worst-case input. And `calendarDate`, for a day a
+ * page writes out in words or numbers.
  * @module tests/services/ingest-validation.test
  */
 
 import { describe, expect, it } from 'vitest';
-import { isoDocumentDate } from '@/services/screening/ingest-validation.js';
+import { calendarDate, isoDocumentDate } from '@/services/screening/ingest-validation.js';
 import { expectLinearTime } from './_linear-time.js';
 
 describe('isoDocumentDate', () => {
@@ -51,6 +52,26 @@ describe('isoDocumentDate', () => {
 
   it('reads nothing from no value', () => {
     expect(isoDocumentDate(undefined)).toBeUndefined();
+  });
+});
+
+describe('calendarDate', () => {
+  it.each([
+    ['a numeric day', ['2026', '10', '28'], '2026-10-28'],
+    ['a day and month without a leading zero', ['2024', '6', '3'], '2024-06-03'],
+    ['a month written out', ['2023', 'December', '11'], '2023-12-11'],
+    ['a month in capitals', ['2023', 'MAY', '1'], '2023-05-01'],
+  ] as const)('reads %s', (_label, [year, month, day], expected) => {
+    expect(calendarDate(year, month, day)).toBe(expected);
+  });
+
+  it.each([
+    ['31 June', ['2024', '6', '31']],
+    ['month 13', ['2024', '13', '1']],
+    ['a word that is no month', ['2024', 'Juno', '1']],
+    ['a two-digit year', ['24', '6', '3']],
+  ] as const)('reads nothing from %s', (_label, [year, month, day]) => {
+    expect(calendarDate(year, month, day)).toBeUndefined();
   });
 });
 

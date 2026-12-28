@@ -21,13 +21,12 @@ import { DEFAULT_SOURCE_URLS } from '@/config/server-config.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
-import type { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import { NAME_TABLE } from '@/services/screening/schema.js';
 import type { SourceCode } from '@/services/screening/types.js';
 import { cslDocument } from '../services/_csl-fixture.js';
+import { DOCUMENT_BODIES } from '../services/_documents/all.js';
 import { emptyGlobalService, type SeededService } from '../services/_helpers.js';
-
-type XmlSource = Exclude<SourceCode, (typeof CSL_SOURCE_CODES)[number]>;
+import type { XmlSource } from '../services/_lookup-corpus.js';
 
 // ─── Feeds ─────────────────────────────────────────────────────────────────────
 
@@ -113,6 +112,7 @@ function feeds(overrides: Partial<Record<SourceCode, Feed>> = {}): Map<string, F
     out.set(URLS[source], overrides[source] ?? document(source, BASELINE[source]));
   }
   out.set(DEFAULT_SOURCE_URLS.csl, cslDocument());
+  for (const [url, body] of DOCUMENT_BODIES) out.set(url, body);
   return out;
 }
 
@@ -201,6 +201,12 @@ const BASELINE_COUNTS = {
   bis_meu: 1,
   state_dtc: 1,
   state_acn: 1,
+  eu_833: 5,
+  ca: 2,
+  dhs_uflpa: 3,
+  dod_1260h: 1,
+  fincen_sm: 1,
+  mdb_debarred: 1,
 };
 
 const ctxFor = <const E extends readonly ErrorContract[] | undefined>(errors: E) =>
@@ -257,7 +263,7 @@ describe('refresh removes designations a source stopped publishing', () => {
     // Only the delisted row went: the source's other row and every other source stay.
     expect(await counts()).toEqual({ ...BASELINE_COUNTS, un: 1 });
     expect((await getDesignation('un', 'UN-1')).primaryName).toBe('Hazel Crane');
-    expect((await harness.service.sanctionsReadiness()).total).toBe(14);
+    expect((await harness.service.sanctionsReadiness()).total).toBe(27);
   });
 
   it('never surfaces a pruned designation, even before the name index is rebuilt', async () => {
@@ -422,7 +428,7 @@ describe('a failing source does not stop the sources after it', () => {
     );
     await expect(
       harness.service.syncSanctions('refresh', new AbortController().signal),
-    ).rejects.toThrow(/Sanctions harvest failed for eu \(1 of 11 sources\)[\s\S]*eu: .*404/);
+    ).rejects.toThrow(/Sanctions harvest failed for eu \(1 of 17 sources\)[\s\S]*eu: .*404/);
 
     // The sources after the failure were requested and refreshed.
     expect(requested).toEqual([
@@ -432,6 +438,7 @@ describe('a failing source does not stop the sources after it', () => {
       URLS.uk,
       URLS.un,
       DEFAULT_SOURCE_URLS.csl,
+      ...DOCUMENT_BODIES.keys(),
     ]);
     expect(await storedIds()).not.toContain('un:UN-2');
     // The failed source kept every row and pruned nothing.
@@ -488,7 +495,7 @@ describe('a failing source does not stop the sources after it', () => {
         await harness.service.syncSanctions('refresh', new AbortController().signal);
       })(),
     ).rejects.toThrow(
-      /failed for ofac_sdn, un \(2 of 11 sources\)[\s\S]*ofac_sdn: .*404[\s\S]*; un: .*404/,
+      /failed for ofac_sdn, un \(2 of 17 sources\)[\s\S]*ofac_sdn: .*404[\s\S]*; un: .*404/,
     );
 
     // UK, between the two failures, refreshed and pruned; the failed sources kept everything.

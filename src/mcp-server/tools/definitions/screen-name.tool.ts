@@ -15,15 +15,22 @@ import { clampPageLimit, pageLimitSchema } from '@/mcp-server/normalize-inputs.j
 import { getScreeningService } from '@/services/screening/screening-service.js';
 import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
 import { fold, tokenize } from '@/services/screening/text-matching.js';
-import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
+import { isOfacSource, SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
   alsoListedText,
-  CSL_ENTRY_ID_TEXT,
+  ENTRY_ID_TEXT,
   HARVEST_NOTICE_TEXT,
   HitSourcesSchema,
   LISTS_NOT_LOADED_RECOVERY,
+  LISTS_TEXT,
   MAX_NAME_CHARS,
   MAX_NAME_WORDS,
+  PROGRAM_TEXT,
+  REMOVAL_GROUP_TEXT,
+  REMOVAL_NOTICE_TEXT,
+  RemovedEntrySchema,
+  removalLines,
+  removalNotices,
   renderNotice,
   SCREENING_CAVEAT,
 } from './_shared.js';
@@ -40,7 +47,7 @@ const HitSchema = z
     sourceEntryId: z
       .string()
       .describe(
-        `The list's own entry ID — pass to sanctions_get_designation for the full record. ${CSL_ENTRY_ID_TEXT}`,
+        `The list's own entry ID — pass to sanctions_get_designation for the full record. ${ENTRY_ID_TEXT}`,
       ),
     sources: HitSourcesSchema,
     referenceNumber: z
@@ -97,10 +104,7 @@ const HitSchema = z
       .describe(
         'How many of the query words the matched name accounts for: a count, never part of score. Absent for exact and strong hits.',
       ),
-    program: z
-      .string()
-      .optional()
-      .describe('Sanctioning program / regime, when published by the source.'),
+    program: z.string().optional().describe(PROGRAM_TEXT),
     designationDate: z
       .string()
       .optional()
@@ -134,10 +138,23 @@ const HitSchema = z
   })
   .describe('One potential match — a candidate to verify, never a determination.');
 
+const RemovedNameSchema = RemovedEntrySchema.extend({
+  matchedName: z
+    .string()
+    .describe('The specific name or alias of the removed entry that matched the query.'),
+  matchedNameType: z
+    .enum(['primary', 'aka', 'fka', 'low-quality-aka'])
+    .describe('Provenance of the matched name: primary, a.k.a., f.k.a., or a low-quality a.k.a.'),
+  matchType: z
+    .enum(['exact', 'strong'])
+    .describe(
+      'exact: the same name. strong: the name holds every word of the query and may hold more, so it can be another party. As for hits.',
+    ),
+}).describe('One removed entry that matched by name.');
+
 export const screenNameTool = tool('sanctions_screen_name', {
   title: 'sanctions-screening-mcp-server: screen name',
-  description:
-    'Screen a name (person, company, vessel, or aircraft) against the loaded sanctions and export-control lists: OFAC SDN and Consolidated, EU, UK, UN, and six BIS and State Department lists, with every alias they publish. Each hit gives the list, the program, the designation date, and the listed name that matched. Strict mode (default) finds the same name (exact) and names holding every word of it (strong), with spellings of one legal form equal (Ltd and Limited). It then searches the lists that did not settle for approximate matches, scored by spelling: each list with no strict hit, or with hits only through the letters of a legal form (S.A. as SA), and the UK and UN lists for any name with a letter outside the Latin script. When some list did settle, only names accounting for every word of the query except legal forms and articles are kept, by spelling, sound, or initial. A name in the Russian alphabet is also compared in Latin letters. fuzzySources names the lists searched for approximate matches. Fuzzy mode searches every selected list that way. Pass one name per call, without titles or job descriptions, since a strict match needs every word. Results are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.',
+  description: `Screen a name (person, company, vessel, or aircraft) against every loaded list, with every alias they publish: ${LISTS_TEXT}. They restrict different things, so name the list with a hit. Each hit gives the list, the program, the designation date, and the listed name that matched. Strict mode (default) finds the same name (exact) and names holding every word of it (strong), with spellings of one legal form equal (Ltd and Limited). It then searches the lists that did not settle for approximate matches, scored by spelling: each list with no strict hit, or with hits only through the letters of a legal form (S.A. as SA), and the UK and UN lists for any name with a letter outside the Latin script. When an OFAC, EU, UK, UN, BIS, or State Department list did settle, only names accounting for every word of the query except legal forms and articles are kept, by spelling, sound, or initial; a hit on another list alone leaves those lists searched in full. A name in the Russian alphabet is also compared in Latin letters. fuzzySources names the lists searched for approximate matches. Fuzzy mode searches every selected list that way. Entries that OFAC has removed from its lists come back in ofacRemovals, apart from the hits, when they hold the same name or every word of it; a removal is not a clearance. Pass one name per call, without titles or job descriptions, since a strict match needs every word. Results are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { mode: 'matchMode', query: 'name', source: 'sources' },
   input: z.object({
@@ -151,7 +168,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .enum(['any', 'person', 'organization', 'vessel', 'aircraft'])
       .default('any')
       .describe(
-        'Restrict to one entity class, or "any" (default) to screen across all. A class filter excludes records whose known type differs; unknown types remain eligible.',
+        'Restrict to one entity class, or "any" (default) to screen across all. A class filter excludes records whose known type differs; unknown types remain eligible. It also decides how two letters written apart are read. person: as initials, which find no company by those letters. organization, vessel, or aircraft: as an acronym (B.P. finds BP). any: as an acronym only when the name has a legal form such as Ltd, a word that at least ten listed companies have, and fewer people (B.P. Trading), or no other word; otherwise as initials, so set organization for a company typed this way.',
       ),
     matchMode: z
       .enum(['strict', 'fuzzy'])
@@ -189,7 +206,13 @@ export const screenNameTool = tool('sanctions_screen_name', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Potential matches: exact, then strong, then approximate. When common and rare words mix, approximate hits rank by spelling pairs (at least two with one exact), then a full name in order (two paired words or one plus a shared form), then rare words matched, even at a lower score. Next come score, name words matched by spelling or sound, queryTokenCoverage, then fewer tokens matched by sound alone. List and entry ID break remaining ties without implying relevance.',
+        'Potential matches: exact, then strong, then approximate. When common and rare words mix, four things rank approximate hits before the score: a listed name the query holds in full (two or more words, or one that is rare or beside a shared legal form), more words first; three or more words matched, more first; more rare words matched; and a full name whose words stand together and in order in the query. Next come score, name words matched by spelling or sound, queryTokenCoverage, then fewer tokens matched by sound alone. At the same score, a name that shares only a two-letter acronym comes last, unless the query has a common word. List and entry ID break remaining ties without implying relevance.',
+      ),
+    ofacRemovals: z
+      .array(RemovedNameSchema)
+      .optional()
+      .describe(
+        `Entries that OFAC has removed from its lists and that match exactly: the same name or one holding every word of it, never an approximate match. ${REMOVAL_GROUP_TEXT} Exact before strong, then the latest removal first. Absent when none matched, on later pages, when no OFAC list was searched, and when these records are not loaded, which notice says.`,
       ),
     caveat: z
       .string()
@@ -228,11 +251,17 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .number()
       .optional()
       .describe('The offset to request next. Present only when hasMore is true.'),
+    ofacRemovalsTotal: z
+      .number()
+      .optional()
+      .describe(
+        'How many removed OFAC entries matched. ofacRemovals holds at most limit of them; a more specific name narrows it. Present with ofacRemovals.',
+      ),
     notice: z
       .string()
       .optional()
       .describe(
-        `Guidance when no candidate matched — how to broaden, and what an empty result does NOT mean — when the requested offset sits past the end of the result set, when the fuzzy pass reached its candidate bound and a more distinctive word would narrow it, or when limit was clamped. ${HARVEST_NOTICE_TEXT} uk or un is also named when the page holds a hit from it and an earlier version of this server harvested it, since its entries may be missing name marks.`,
+        `Guidance when no candidate matched — how to broaden, and what an empty result does NOT mean — when the requested offset sits past the end of the result set, when the fuzzy pass reached its candidate bound and a more distinctive word would narrow it, or when limit was clamped. ${HARVEST_NOTICE_TEXT} uk or un is also named when the page holds a hit from it and an earlier version of this server harvested it, since its entries may be missing name marks. ${REMOVAL_NOTICE_TEXT}`,
       ),
   },
   enrichmentTrailer: {
@@ -282,6 +311,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
 
     const sources = input.sources && input.sources.length > 0 ? input.sources : [...SOURCE_CODES];
     const harvestStates = await svc.harvestStates(sources);
+    const removalCoverage = sources.some(isOfacSource) ? await svc.removalCoverage() : undefined;
     const result = await svc.screenName(
       {
         query: input.name,
@@ -295,6 +325,17 @@ export const screenNameTool = tool('sanctions_screen_name', {
       },
       ctx,
     );
+    // Beside the hits and never among them: offset does not page through the group, so
+    // it is on the first page alone.
+    const removed =
+      removalCoverage?.status === 'loaded' && input.offset === 0
+        ? await svc.screenRemovedName({
+            query: input.name,
+            entityType: input.entityType,
+            sources,
+            limit,
+          })
+        : undefined;
 
     const hasMore = input.offset + result.hits.length < result.totalAvailable;
     ctx.enrich({
@@ -305,6 +346,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       totalAvailableBasis: result.totalAvailableBasis,
       hasMore,
       ...(hasMore ? { nextOffset: input.offset + result.hits.length } : {}),
+      ...(removed?.total ? { ofacRemovalsTotal: removed.total } : {}),
     });
     ctx.enrich.total(result.hits.length);
     // An empty page has two very different causes; conflating them would either
@@ -336,6 +378,12 @@ export const screenNameTool = tool('sanctions_screen_name', {
         harvestStates.filter((state) => shown.has(state.code)),
         'names',
       ),
+      ...(removalCoverage
+        ? removalNotices(removalCoverage, 'name', {
+            matched: result.hits.some((hit) => hit.matchType !== 'approximate'),
+            removals: removed?.total,
+          })
+        : []),
     );
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
@@ -360,6 +408,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
         ...(h.nationalities?.length ? { nationalities: h.nationalities } : {}),
         ...(h.addressCountries?.length ? { addressCountries: h.addressCountries } : {}),
       })),
+      ...(removed?.total ? { ofacRemovals: removed.matches } : {}),
       caveat: SCREENING_CAVEAT,
     };
   },
@@ -411,6 +460,16 @@ export const screenNameTool = tool('sanctions_screen_name', {
         }
         lines.push('');
       }
+    }
+    if (result.ofacRemovals) {
+      // The heading of an empty result has no blank line after it, which a paragraph needs.
+      if (result.hits.length === 0) lines.push('');
+      lines.push(
+        ...removalLines(result.ofacRemovals, ({ matchedName, matchedNameType, matchType }) => ({
+          type: matchType,
+          evidence: `**Matched on:** "${escapeMarkdownInline(matchedName)}" (${matchedNameType})`,
+        })),
+      );
     }
     lines.push(`> ${result.caveat}`);
     return [{ type: 'text', text: lines.join('\n') }];

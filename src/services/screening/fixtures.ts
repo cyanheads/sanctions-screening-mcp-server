@@ -1,8 +1,8 @@
 /**
  * @fileoverview Small synthetic fixture mirror — a handful of designations (one
- * per source, with aliases and transliteration-class variants) plus a couple of
- * GLEIF entities, an ownership relationship, and an entity that files reporting
- * exceptions instead of naming its parents. Lets `bun run test` exercise the
+ * per source, with aliases and transliteration-class variants), an entry OFAC has
+ * removed, plus a couple of GLEIF entities, an ownership relationship, and an entity
+ * that files reporting exceptions instead of naming its parents. Lets `bun run test` exercise the
  * matching engine, the tools, and ownership tracing WITHOUT downloading the real
  * multi-source corpus (which loads out-of-band via `mirror init`). The names
  * here are invented for testing — they are NOT real sanctions designations.
@@ -14,6 +14,7 @@ import type {
   NormalizedLeiEntity,
   NormalizedLeiRelationship,
   NormalizedReportingException,
+  OfacChangeFile,
 } from '@/services/screening/types.js';
 
 /** Invented designations spanning all five sources, with aliases for fuzzy tests. */
@@ -254,6 +255,41 @@ export const FIXTURE_DESIGNATIONS: NormalizedDesignation[] = [
       nationalities: [],
       remarks: 'Synthetic spacing/concatenation recall test entry — not a real organization.',
     },
+  },
+];
+
+/**
+ * One invented change file, holding one invented entry removed from the SDN List, so
+ * a seeded mirror reads as one that has loaded OFAC's removals. The archive numbers
+ * no publication 2, and the date is early enough that a real load into the same
+ * mirror still lists the archive from its first year.
+ */
+export const FIXTURE_CHANGE_FILES: OfacChangeFile[] = [
+  {
+    publicationId: 2,
+    publishedDate: '2023-03-21',
+    rejected: 0,
+    removedFromOneList: 0,
+    removals: [
+      {
+        id: 'ofac_sdn:FX-1101',
+        source: 'ofac_sdn',
+        sourceEntryId: 'FX-1101',
+        entityType: 'organization',
+        primaryName: 'Delisted Mixer Protocol',
+        program: 'TEST-CYBER, TEST-PROGRAM',
+        designationDate: '2022-08-08',
+        removalDate: '2023-03-21',
+        aliases: [{ name: 'DMP Exchange', nameType: 'aka' }],
+        identifiers: [
+          {
+            type: 'Digital Currency Address - ETH',
+            value: '0xFeDcBa9876543210fEdCbA9876543210FeDcBa98',
+          },
+          { type: 'Registration Number', value: 'TEST-DMP-1', country: 'Testland' },
+        ],
+      },
+    ],
   },
 ];
 

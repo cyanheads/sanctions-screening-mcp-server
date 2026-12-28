@@ -46,6 +46,7 @@ describe('programFilter', () => {
       CAATSA,
       'countering america’s adversaries through sanctions act caatsa section 231',
     ],
+    ['dhs_uflpa', 'Section 2(d)(2)(B)(i); Section 2(d)(2)(B)(ii)', 'Section 2(d)(2)(B)(ii)'],
     ['uk', 'Regulations 2019, Part 2; Schedule 1', 'regulations 2019 part 2 schedule 1'],
     ['uk', 'The Côte d’Ivoire Regulations', "the cote d'ivoire regulations"],
     ['un', 'Taliban', 'TALIBAN'],

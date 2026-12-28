@@ -40,6 +40,14 @@ import {
 } from '@/services/screening/scheduled-refresh-process.js';
 import { LEI_NAME_NORMALIZED_INDEX, NAME_TABLE } from '@/services/screening/schema.js';
 import {
+  getScreeningService,
+  initScreeningService,
+  resetScreeningService,
+} from '@/services/screening/screening-service.js';
+import { archiveBodies, changeFileXml, TORNADO_CASH } from '../services/_change-files.js';
+import { cslDocument } from '../services/_csl-fixture.js';
+import { DOCUMENT_BODIES, DOCUMENT_FEEDS, documentEnv } from '../services/_documents/all.js';
+import {
   deltaFiles,
   type GleifStandIn,
   leiFile,
@@ -71,9 +79,19 @@ const FEEDS = {
     'UN_SC_URL',
     '<?xml version="1.0"?><CONSOLIDATED_LIST><INDIVIDUALS><INDIVIDUAL><DATAID>UN-1</DATAID><FIRST_NAME>Hazel</FIRST_NAME><SECOND_NAME>Crane</SECOND_NAME></INDIVIDUAL></INDIVIDUALS></CONSOLIDATED_LIST>',
   ],
+  // Without a stand-in the child would download the live 34 MB file on every run.
+  '/csl.json': ['CSL_URL', cslDocument()],
 } as const;
 
+/** OFAC's change archive, by path: one publication, which removes one entry. */
+const ARCHIVE: Record<string, string | undefined> = archiveBodies(
+  632,
+  changeFileXml('2025-03-21', TORNADO_CASH),
+);
+
 let server: Server;
+/** While true, the change archive answers 404 to everything. */
+let archiveDown = false;
 let harness: SeededService;
 /** While true, the UN document is sent up to its first record's close, then the transfer stalls. */
 let stallUn = true;
@@ -87,9 +105,16 @@ beforeEach(async () => {
   server = createServer((req, res) => {
     const path = req.url ?? '';
     requested.push(path);
+    const document = DOCUMENT_FEEDS[path.split('?')[0] as string];
+    if (document) {
+      document(res);
+      return;
+    }
     const feed = FEEDS[path as keyof typeof FEEDS];
     if (!feed) {
-      res.writeHead(404).end();
+      const archived = archiveDown ? undefined : ARCHIVE[path];
+      if (archived === undefined) res.writeHead(404).end();
+      else res.writeHead(200).end(archived);
       return;
     }
     res.writeHead(200, { 'content-type': 'application/xml' });
@@ -107,6 +132,9 @@ beforeEach(async () => {
   for (const [path, [env]] of Object.entries(FEEDS)) {
     process.env[env] = `http://127.0.0.1:${port}${path}`;
   }
+  process.env.OFAC_CHANGES_URL = `http://127.0.0.1:${port}/changes`;
+  Object.assign(process.env, documentEnv(`http://127.0.0.1:${port}`));
+  archiveDown = false;
   harness = await emptyGlobalService();
 });
 
@@ -123,6 +151,8 @@ afterEach(async () => {
   server.closeAllConnections();
   server.close();
   for (const [env] of Object.values(FEEDS)) delete process.env[env];
+  delete process.env.OFAC_CHANGES_URL;
+  for (const env of Object.keys(documentEnv(''))) delete process.env[env];
   delete process.env.SANCTIONS_REFRESH_SKIP_GLEIF;
 });
 
@@ -292,7 +322,20 @@ describe('scheduled sanctions refresh', () => {
     stallUn = false;
     requested.length = 0;
     await job().task.execute();
-    expect(requested).toEqual(['/sdn.xml', '/cons.xml', '/eu.xml', '/uk.xml', '/un.xml']);
+    expect(requested).toEqual([
+      '/sdn.xml',
+      '/cons.xml',
+      '/eu.xml',
+      '/uk.xml',
+      '/un.xml',
+      '/csl.json',
+      ...[...DOCUMENT_BODIES.keys()].map((address) => {
+        const { pathname, search } = new URL(address);
+        return pathname + search;
+      }),
+      ...Object.keys(ARCHIVE).filter((path) => path.includes('history')),
+      '/changes/632',
+    ]);
     expect(await harness.service.sanctionsReadiness()).toMatchObject({
       ready: true,
       status: 'complete',
@@ -535,6 +578,91 @@ describe('scheduled refresh — the GLEIF leg', () => {
       expect.anything(),
     );
     expect(await legalName()).toBe('A RENAMED');
+  });
+
+  describe('and the OFAC removals between the lists and GLEIF', () => {
+    const refresh = (signal = new AbortController().signal) =>
+      refreshMirrors(harness.service, signal, {
+        context: requestContextService.createRequestContext({ operation: 'test' }),
+        loadMissingExceptions: false,
+      });
+    const refuseRemovals = async () =>
+      (await harness.service.designations.raw()).exec(
+        "CREATE TRIGGER refuse BEFORE INSERT ON ofac_removal BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+      );
+
+    beforeEach(() =>
+      seedGleif({ lei2: STARTS.LastDay, rr: STARTS.LastDay, repex: STARTS.LastDay }),
+    );
+
+    it('loads them after the lists and before GLEIF', async () => {
+      const result = await refresh();
+      expect(result.removals).toEqual({ filesRead: 1, filesUnread: 0, removals: 1 });
+      expect(requested.indexOf('/changes/632')).toBeGreaterThan(requested.indexOf('/csl.json'));
+      expect((await harness.service.getRemoval('39796'))?.removal.removalDate).toBe('2025-03-21');
+      expect(await legalName()).toBe('A RENAMED');
+    });
+
+    it('leaves the lists and GLEIF current, and the run successful, when the archive is down', async () => {
+      archiveDown = true;
+      const warnings = vi.spyOn(logger, 'warning');
+      const result = await refresh();
+      expect(result.removals).toMatchObject({ filesRead: 0, stopped: 'archive_unavailable' });
+      expect(warnings).toHaveBeenCalledWith(
+        expect.stringContaining('not every change file could be read'),
+        expect.anything(),
+      );
+      const { completedAt, lastRefresh, ready, sources } =
+        await harness.service.sanctionsReadiness();
+      expect({ ready, status: lastRefresh.status }).toEqual({ ready: true, status: 'complete' });
+      expect(completedAt).toBeDefined();
+      expect(sources.find(({ code }) => code === 'ofac_sdn')?.lastHarvestedAt).toBeDefined();
+      expect(await harness.service.harvestStates(['ofac_sdn'])).toMatchObject([
+        { standing: { status: 'current' } },
+      ]);
+      expect(await legalName()).toBe('A RENAMED');
+    });
+
+    it('fails the run when they cannot be stored, after GLEIF has run', async () => {
+      await refuseRemovals();
+      await expect(refresh()).rejects.toThrow('the disk is full');
+      expect(await legalName()).toBe('A RENAMED');
+      expect(await harness.service.sanctionsReadiness()).toMatchObject({
+        ready: true,
+        status: 'complete',
+      });
+    });
+
+    it('names each part that failed when a list did as well', async () => {
+      await refuseRemovals();
+      process.env.UN_SC_URL = `${process.env.UN_SC_URL ?? ''}.missing`;
+      resetServerConfig();
+      await harness.service.close();
+      resetScreeningService();
+      initScreeningService();
+      harness.service = getScreeningService();
+      await expect(refresh()).rejects.toMatchObject({
+        name: 'AggregateError',
+        message: "The refresh failed for the sanctions lists and OFAC's removed entries.",
+      });
+      expect(await legalName()).toBe('A RENAMED');
+    });
+
+    it('ends the run when it is stopped there, without starting GLEIF', async () => {
+      const controller = new AbortController();
+      vi.spyOn(harness.service, 'unreadChangeFiles').mockImplementationOnce(async () => {
+        controller.abort(new DOMException('Interrupted by SIGTERM.', 'AbortError'));
+        return [632];
+      });
+      const stored = vi.spyOn(harness.service, 'ingestChangeFile');
+      await expect(refresh(controller.signal)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RequestCancelled,
+      });
+      expect(stored).not.toHaveBeenCalled();
+      expect(gleif.requested).toEqual([]);
+      expect(await legalName()).toBe('A OLD');
+      expect((await refresh()).removals).toMatchObject({ filesRead: 1 });
+    });
   });
 
   it('builds the missing GLEIF name indexes by hand while a list is down, and never on the schedule', async () => {

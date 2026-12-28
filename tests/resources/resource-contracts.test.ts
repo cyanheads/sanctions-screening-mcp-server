@@ -30,6 +30,7 @@ import {
 import { parseOfac, parseUk } from '@/services/screening/sanctions-ingest.js';
 import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
+import { removedEntity, storeRemovals, TORNADO_CASH } from '../services/_change-files.js';
 import {
   emptyGlobalService,
   holdRebuild,
@@ -159,7 +160,7 @@ async function rewrittenRefreshService(status: 'in_progress' | 'error'): Promise
     status,
     mode: 'refresh',
     startedAt: '2099-01-01T00:00:00.000Z',
-    ...(status === 'error' ? { error: 'Sanctions harvest failed for uk (1 of 11 sources)' } : {}),
+    ...(status === 'error' ? { error: 'Sanctions harvest failed for uk (1 of 17 sources)' } : {}),
   });
   return restartGlobalService(state);
 }
@@ -740,6 +741,21 @@ describe('sanctions://sources provenance parity', () => {
     );
   });
 
+  it('gives the publisher’s address for a list read from a local copy', () => {
+    vi.stubEnv('CA_SANCTIONS_URL', 'file:///data/sema-lmes.xml');
+    vi.stubEnv('MDB_DEBARRED_URL', 'https://copy.example/debarred.json');
+    resetServerConfig();
+    try {
+      expect(sourceUrls()).toMatchObject({
+        ca: DEFAULT_SOURCE_URLS.caSanctions,
+        mdb_debarred: 'https://copy.example/debarred.json',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      resetServerConfig();
+    }
+  });
+
   it('carries the same url and license per source code as sanctions_list_sources', async () => {
     global = await seededGlobalService();
     const tool = await listSourcesTool.handler(
@@ -826,6 +842,78 @@ describe('sanctions://sources provenance parity', () => {
     expect(String(payload.sources.find((source) => source.code === 'gleif')?.url)).toMatch(
       /^https?:\/\//,
     );
+  });
+
+  it('says how much of the record of removed entries is loaded, on both surfaces (#143)', async () => {
+    global = await seededGlobalService();
+    const { service } = global;
+    const license = 'US Government public domain';
+    const url = 'https://sanctionslistservice.ofac.treas.gov/changes';
+    const removals = async () => {
+      const tool = await runToolContract(listSourcesTool, {});
+      const { ofacRemovals } = tool.structuredContent as { ofacRemovals: unknown };
+      const payload = (await sourcesResource.handler(
+        parseParams(sourcesResource, {}),
+        createMockContext(),
+      )) as { ofacRemovals: unknown };
+      expect(payload.ofacRemovals).toEqual(ofacRemovals);
+      return { ofacRemovals, text: contentText(tool).split('### Entries OFAC has removed\n')[1] };
+    };
+
+    // The fixture's removal, one more file read, two not, and one entry OFAC lists again.
+    await storeRemovals(service, 632, '2025-03-21', [
+      TORNADO_CASH,
+      removedEntity({ id: 'FX-1001', name: 'Ivan Testovich Volkov' }),
+    ]);
+    await service.recordChangePublications(
+      [640, 644].map((publicationId) => ({ publicationId, uploadedAt: '2025-04-02T10:00:00' })),
+      '2025-04-02T12:00:00.000Z',
+    );
+    const loaded = await removals();
+    expect(loaded.ofacRemovals).toEqual({
+      loaded: true,
+      recordCount: 2,
+      coversFrom: '2023-03-21',
+      coversThrough: '2025-03-21',
+      lastCheckedAt: '2025-04-02T12:00:00.000Z',
+      unreadFiles: 2,
+      url,
+      license,
+    });
+    expect(loaded.text).toContain(
+      '**Covers:** 2023-03-21 to 2025-03-21 | **Last checked:** 2025-04-02T12:00:00.000Z | **Unread change files:** 2\n',
+    );
+
+    // Listed by the archive and not read yet is not loaded: how many are unread says nothing then.
+    const handle = await service.designations.raw();
+    for (const table of ['ofac_removal', 'ofac_removal_name', 'ofac_removal_identifier']) {
+      handle.prepare(`DELETE FROM ${table}`).run();
+    }
+    handle.prepare('UPDATE ofac_change_file SET read_at = NULL, published_date = NULL').run();
+    const listed = await removals();
+    expect(listed.ofacRemovals).toEqual({ loaded: false, recordCount: 0, url, license });
+    expect(listed.text).toContain('**Not loaded** — an entry that OFAC listed and later removed');
+  });
+
+  it('reports the configured change archive, and links each removal to it (#143)', async () => {
+    vi.stubEnv('OFAC_CHANGES_URL', 'https://copy.example/changes/');
+    try {
+      global = await seededGlobalService();
+      const { ofacRemovals } = (await runToolContract(listSourcesTool, {})).structuredContent as {
+        ofacRemovals: { url: string };
+      };
+      expect(ofacRemovals.url).toBe('https://copy.example/changes/');
+      await expect(
+        designationResource.handler(
+          parseParams(designationResource, { source: 'ofac_sdn', entryId: 'fx%2D1101' }),
+          ctxFor(designationResource.errors),
+        ),
+      ).rejects.toMatchObject({
+        data: { removal: { changeFileUrl: 'https://copy.example/changes/2' } },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('reports an unsynced mirror as data instead of refusing to run', async () => {

@@ -79,6 +79,33 @@ describe('sanctions_list_designations program filter', () => {
     );
   });
 
+  it('names the longer programs a match leaves out, so one list’s short name does not hide the rest', async () => {
+    await seeded.service.ingestDesignations([
+      entry('ca', 'russia-1', 'Russia', '2014-03-17'),
+      entry('ca', 'russia-2', 'Russia', '2014-03-17'),
+      entry('ofac_sdn', '3', 'BELARUS', '2006-06-19'),
+      entry('ofac_sdn', '4', 'BELARUS-EO14038', '2021-08-09'),
+    ]);
+    const left = `"Russia" is a program of its own on ca. Entries that carry only these longer ones are left out: ofac_sdn: "RUSSIA-EO14024" (2); uk: "${RUSSIA}" (2). Pass one of them to list its entries.`;
+    const matched = await list({ program: 'Russia' });
+    expect(matched.ids).toEqual(['ca:russia-1', 'ca:russia-2']);
+    expect(matched.notice).toContain(left);
+    expect(readBlocks(matched.text).map((block) => block.text)).toContain(matched.notice);
+    // Another filter that empties the match leaves the rest just as unsearched.
+    const emptied = await list({ program: 'Russia', designatedFrom: '2022-01-01' });
+    expect(emptied.totalAvailable).toBe(0);
+    expect(emptied.notice).toContain(left);
+
+    // On the list that has the whole program, too.
+    expect((await list({ sources: ['ofac_sdn'], program: 'belarus' })).notice).toBe(
+      '"belarus" is a program of its own on ofac_sdn. Entries that carry only these longer ones are left out: ofac_sdn: "BELARUS-EO14038" (1). Pass one of them to list its entries.',
+    );
+    // Part of a word is another program: UKR is not UKRAINE-EO13662.
+    await seeded.service.ingestDesignations([entry('eu', 'U1', 'UKR', '2014-03-17')]);
+    expect((await list({ program: 'UKR' })).notice ?? '').not.toContain('UKRAINE-EO13662');
+    expect((await list({ sources: ['ca'], program: 'Russia' })).notice).toBeUndefined();
+  });
+
   it('lists every value of the selected lists when none contains the text', async () => {
     const { notice } = await list({ sources: ['uk', 'un', 'bis_el'], program: 'Narnia' });
     expect(notice).toContain(

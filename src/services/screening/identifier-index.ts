@@ -15,12 +15,14 @@ import {
   indexStamp,
   syncStamp,
   walkDesignations,
+  walkRemovals,
 } from '@/services/screening/index-build.js';
 import {
   dropIdentifierIndex,
   ensureDesignationAuxSchema,
   IDENTIFIER_STAMP_TABLE,
   IDENTIFIER_TABLE,
+  OFAC_REMOVAL_IDENTIFIER_TABLE,
 } from '@/services/screening/schema.js';
 import type { IdentifierRecord } from '@/services/screening/types.js';
 
@@ -68,29 +70,41 @@ export function identifierIndexStale(handle: SqliteHandle, state: SyncState): bo
 /**
  * Rebuild the identifier index alone from the stored payloads — dropped and
  * recreated, so whatever shape or rows it held before — and record the run
- * `state` describes as the one it was built after. The caller owns the
- * transaction.
+ * `state` describes as the one it was built after. The index of OFAC's removed
+ * entries is written again with it, so one stamp speaks for the key rules of both.
+ * The caller owns the transaction.
  */
 export function rebuildIdentifierIndex(handle: SqliteHandle, state: SyncState): void {
   dropIdentifierIndex(handle);
   ensureDesignationAuxSchema(handle);
   const insert = prepareIdentifierInsert(handle);
   walkDesignations(handle, (row, payload) => writeIdentifiers(insert, row.id, payload.identifiers));
+  handle.exec(`DELETE FROM ${OFAC_REMOVAL_IDENTIFIER_TABLE}`);
+  const insertRemoved = prepareIdentifierInsert(handle, OFAC_REMOVAL_IDENTIFIER_TABLE);
+  walkRemovals(handle, (row, payload) =>
+    writeIdentifiers(insertRemoved, row.id, payload.identifiers),
+  );
   writeIdentifierStamp(handle, syncStamp(state));
 }
 
+/** An identifier index: the listed designations', or that of OFAC's removed entries. */
+export type IdentifierTable = typeof IDENTIFIER_TABLE | typeof OFAC_REMOVAL_IDENTIFIER_TABLE;
+
 /**
- * A subquery of the index rows any probe matches, under a whole value's key or the
- * key of its number alone, each row once, with its parameters. One read per key
+ * A subquery of the rows of `table` any probe matches, under a whole value's key or
+ * the key of its number alone, each row once, with its parameters. One read per key
  * column rather than one `OR` over both, which SQLite answers by walking a whole
  * category or list instead of the key indexes.
  */
-export function matchingRows(probes: readonly IdentifierProbe[]): {
+export function matchingRows(
+  probes: readonly IdentifierProbe[],
+  table: IdentifierTable,
+): {
   params: string[];
   sql: string;
 } {
   const matching = (column: 'key' | 'number_key') =>
-    `SELECT rowid FROM ${IDENTIFIER_TABLE} WHERE ${probes.map(() => `(${column} = ? AND category = ?)`).join(' OR ')}`;
+    `SELECT rowid FROM ${table} WHERE ${probes.map(() => `(${column} = ? AND category = ?)`).join(' OR ')}`;
   const params = probes.flatMap((probe) => [probe.key, probe.category]);
   return {
     sql: `${matching('key')} UNION ${matching('number_key')}`,
@@ -98,10 +112,13 @@ export function matchingRows(probes: readonly IdentifierProbe[]): {
   };
 }
 
-/** The insert {@link writeIdentifiers} runs, prepared once per batch of designations. */
-export function prepareIdentifierInsert(handle: SqliteHandle): SqliteStatement {
+/** The insert into `table` that {@link writeIdentifiers} runs, prepared once per batch of designations. */
+export function prepareIdentifierInsert(
+  handle: SqliteHandle,
+  table: IdentifierTable = IDENTIFIER_TABLE,
+): SqliteStatement {
   return handle.prepare(
-    `INSERT INTO ${IDENTIFIER_TABLE} (designation_id, category, key, number_key, type, value, country, validity)
+    `INSERT INTO ${table} (designation_id, category, key, number_key, type, value, country, validity)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 }

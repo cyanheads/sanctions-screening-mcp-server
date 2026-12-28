@@ -3,8 +3,9 @@
  * (`name-reading`), and measures how alike they are.
  *
  * Shared forms and articles count toward coverage. When the query mixes common
- * and rare words, a shared form can also lift a complete one-word name above a
- * match on a rare place alone, as in `PJSC Gazprom` for `Gazprom PAO Singapore`.
+ * and rare words, a shared form also makes a listed name of one common word a
+ * name in full, which ranks above a match on a rare place alone: `PJSC Gazprom`
+ * for `Gazprom PAO Singapore`.
  * @module services/screening/name-scoring
  */
 
@@ -52,6 +53,11 @@ export interface PreparedName {
   readonly common: ReadonlySet<string>;
   /** The name without its forms, as one string, and romanized. */
   readonly core: { readonly latin: string; readonly text: string };
+  /**
+   * Of a query, whether the two letters it writes apart (`E.P.`) are a person's
+   * initials, so that no company's `EP` spells them. Otherwise they are an acronym.
+   */
+  readonly initials: boolean;
   readonly reading: NameReading;
   readonly words: readonly Word[];
 }
@@ -62,10 +68,17 @@ export interface NameMatch {
   readonly complete: boolean;
   /** Words of the query, as typed, that the name accounts for. */
   readonly covered: number;
-  /** A whole phrase in that query, or one word corroborated by a shared form. */
-  readonly mixedNameInFull: boolean;
-  /** Spelling pairs in a mixed query when at least two pair and one is exact. */
-  readonly mixedSpellingPairs: number;
+  /** Whether the words of `fullNameWords` stand together in the query, in the name's order. */
+  readonly fullNameInOrder: boolean;
+  /**
+   * The words of a listed name the query holds in full, one of them exactly: two or
+   * more, or one that few names hold or that stands beside a form both have. Zero
+   * for a name with another word of its own, and unless the query mixes common
+   * words with rare ones.
+   */
+  readonly fullNameWords: number;
+  /** Whether it shares only the query's two-letter acronym, beside words few names hold: `AN Marine` for `A.N. Tupolev`. */
+  readonly lettersAlone: boolean;
   /** Of `covered`, those matched by sound alone. */
   readonly phonetic: number;
   /** The query's own words the name holds, by spelling or by sound. */
@@ -77,16 +90,19 @@ export interface NameMatch {
   readonly rareWords: number;
   /** The raw Jaro-Winkler maximum over pairs of own words and over the two names without their forms. */
   readonly score: number;
+  /** In a query that mixes them, the words a name spells when it spells three or more, one of them exactly. */
+  readonly spelledPairs: number;
 }
 
 const NONE: ReadonlySet<string> = new Set();
 
-/** Prepares a reading once for matching against many. `common` is a query's (see {@link PreparedName}). */
-export function prepareName(reading: NameReading, common = NONE): PreparedName {
+/** Prepares a reading once for matching against many. `common` and `initials` are a query's (see {@link PreparedName}). */
+export function prepareName(reading: NameReading, common = NONE, initials = false): PreparedName {
   const named = reading.parts.filter((part) => part.kind !== 'form');
   const core = named.length > 0 ? named : reading.parts;
   return {
     common,
+    initials,
     reading,
     core: {
       text: core.map((part) => part.text).join(' '),
@@ -211,10 +227,12 @@ function compareWords(
           name.reading.owner === 'entity' &&
           q.part.text === c.part.text &&
           q.part.text.length >= 2 &&
-          (q.part.tokenCount === 1) !== (c.part.tokenCount === 1)
+          (q.part.tokenCount === 1) !== (c.part.tokenCount === 1) &&
+          !(q.letter && query.initials)
         ) {
           // A joined 2-letter entity acronym (`BP`) matching its dotted form (`B.P.`)
-          // spells the same word, while two-sided spaced initials (`V. V.`) stay letters.
+          // spells the same word, while two-sided spaced initials (`V. V.`) stay letters,
+          // as do the ones a query writes for a person.
           best = 1;
           edges.spelling.push(j);
           continue;
@@ -298,7 +316,7 @@ export function matchName(
   const asked = Math.min(Math.ceil(size / 2), distinct + Number(openingForm !== undefined));
   const holdsOpening = openingForm !== undefined && name.reading.forms.has(openingForm);
   const holdsNoOther = spelled === name.words.length;
-  // The query's words that few names hold, when it mixes them with common ones.
+  // The query's words that few names hold, and whether it mixes them with common ones.
   const rare = own.flatMap((part, i) =>
     isWord(part) && !query.common.has(part.text) ? [pairs[i]] : [],
   );
@@ -323,20 +341,38 @@ export function matchName(
       (part.kind === 'form' && name.reading.forms.has(part.text)) ||
       (part.kind === 'particle' && name.reading.parts.some((held) => held.latin === part.latin)),
   );
+  const rankWords = spelled + count('sound');
+  // Loose pairs alone (`irgc` with `irg`, `basij` with `basis`) say less than an exact rare word.
+  const spelledWords = mixed && best === 1 ? spelled : 0;
+  const inFull =
+    spelledWords > 0 &&
+    holdsNoOther &&
+    (spelled > 1 ||
+      beside.some((part) => part.kind === 'form') ||
+      // Its one word, exactly: a pair may be a rare word alike to a common one (`oa`, `omar`).
+      query.words.some(
+        (q) =>
+          isWord(q.part) &&
+          !query.common.has(q.part.text) &&
+          name.words.some((c) => similarity(q, c) === 1),
+      ));
+  const fullNameWords = inFull ? spelledWords : 0;
   return {
     complete:
       distinctOf([...covered, ...own.filter(cutArticle)]) === distinct &&
       (openingForm === undefined || holdsOpening || holdsNoOther),
     covered: tokenCount(covered) + tokenCount(beside),
+    fullNameInOrder: fullNameWords > 0 && ` ${query.core.latin} `.includes(` ${name.core.latin} `),
+    fullNameWords,
+    lettersAlone:
+      rare.length > 0 &&
+      !mixed &&
+      spelledLetterParts.size > 0 &&
+      spelledLetterParts.size === rankWords,
     phonetic: tokenCount(own.filter((_, i) => pairs[i] === 'sound')),
-    mixedSpellingPairs: mixed && spelled > 1 && best === 1 ? spelled : 0,
-    mixedNameInFull:
-      mixed &&
-      holdsNoOther &&
-      (spelled > 1 || beside.some((part) => part.kind === 'form')) &&
-      ` ${query.core.text} `.includes(` ${name.core.text} `),
-    rankWords: spelled + count('sound'),
+    rankWords,
     rareWords: mixed ? rare.filter((pair) => pair !== undefined).length : 0,
     score: onInitial ? 1 : Math.max(best, whole),
+    spelledPairs: spelledWords > 2 ? spelledWords : 0,
   };
 }

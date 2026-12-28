@@ -11,6 +11,7 @@ import { openGleifFile, resolveGleifPublication } from '@/services/screening/gle
 import { buildSanctionsIngesters } from '@/services/screening/sanctions-ingest.js';
 import type { NormalizedDesignation } from '@/services/screening/types.js';
 import { cslDocument } from '../services/_csl-fixture.js';
+import { DOCUMENT_BODIES, DOCUMENT_IDS } from '../services/_documents/all.js';
 
 const sourceBodies = new Map<string, string>([
   [DEFAULT_SOURCE_URLS.csl, cslDocument()],
@@ -34,6 +35,7 @@ const sourceBodies = new Map<string, string>([
     DEFAULT_SOURCE_URLS.unSc,
     '<CONSOLIDATED_LIST><ENTITIES><ENTITY><DATAID>UN-1</DATAID><FIRST_NAME>Offline UN</FIRST_NAME></ENTITY></ENTITIES></CONSOLIDATED_LIST>',
   ],
+  ...DOCUMENT_BODIES,
 ]);
 
 afterEach(() => {
@@ -42,7 +44,7 @@ afterEach(() => {
 });
 
 describe('sanctions source boundaries', () => {
-  it('harvests all eleven sources through six external downloads', async () => {
+  it('harvests all seventeen sources through fourteen external requests', async () => {
     const fetch = vi.fn(async (input: string | URL | Request) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const body = sourceBodies.get(url);
@@ -74,9 +76,18 @@ describe('sanctions source boundaries', () => {
       'bis_meu',
       'state_dtc',
       'state_acn',
+      'eu_833',
+      'ca',
+      'dhs_uflpa',
+      'dod_1260h',
+      'fincen_sm',
+      'mdb_debarred',
     ]);
-    expect(harvested.every((result) => result.records.length === 1)).toBe(true);
-    expect(fetch).toHaveBeenCalledTimes(6);
+    expect(harvested.slice(0, 11).every((result) => result.records.length === 1)).toBe(true);
+    expect(
+      harvested.slice(11).map(({ source, records }) => [source, records.map(({ id }) => id)]),
+    ).toEqual(DOCUMENT_IDS);
+    expect(fetch).toHaveBeenCalledTimes(14);
     expect(
       new Set(
         fetch.mock.calls.map(([input]) =>

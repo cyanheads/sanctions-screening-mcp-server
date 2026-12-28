@@ -1,9 +1,10 @@
 /**
  * @fileoverview Sanctions ingesters — one per source (OFAC SDN, OFAC
- * Consolidated, EU FSF, UK Sanctions List, UN SC Consolidated, and six BIS/State
- * CSL lists). XML adapters stream record fragments; CSL adapters share one
- * complete-download validation and replay bounded temporary spools. Both map onto the
- * common {@link NormalizedDesignation} schema. The {@link createSanctionsSync}
+ * Consolidated, EU FSF, UK Sanctions List, UN SC Consolidated, six BIS/State CSL
+ * lists, and six lists published as one small document each). XML adapters stream
+ * record fragments; CSL adapters share one complete-download validation and replay
+ * bounded temporary spools; the small documents are read whole (`document-ingest`).
+ * All map onto the common {@link NormalizedDesignation} schema. The {@link createSanctionsSync}
  * factory wires them into the MirrorService `sync` generator: each refresh
  * re-harvests every source in full (the combined corpus is tens of thousands of
  * rows — no delta logic needed), yielding bounded pages as records arrive, then
@@ -41,7 +42,11 @@
 import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { buildCaIngester } from '@/services/screening/ca-ingest.js';
 import { createCslPreparation } from '@/services/screening/csl-ingest.js';
+import { buildDod1260hIngester } from '@/services/screening/dod-1260h-ingest.js';
+import { buildEu833Ingester } from '@/services/screening/eu833-ingest.js';
+import { buildFincenIngester } from '@/services/screening/fincen-ingest.js';
 import {
   componentText,
   createRejections,
@@ -49,6 +54,7 @@ import {
   isoDocumentDate,
   isUsableName,
 } from '@/services/screening/ingest-validation.js';
+import { buildMdbIngester } from '@/services/screening/mdb-ingest.js';
 import { fetchSourceDownload, SOURCE_USER_AGENT } from '@/services/screening/source-fetch.js';
 import { fold, hasOtherScriptLetter } from '@/services/screening/text-matching.js';
 import type {
@@ -62,6 +68,7 @@ import type {
   NormalizedDesignationRelationship,
   SourceCode,
 } from '@/services/screening/types.js';
+import { buildUflpaIngester } from '@/services/screening/uflpa-ingest.js';
 import { parseXml } from '@/services/screening/xml.js';
 import {
   decodeUtf8Stream,
@@ -145,13 +152,13 @@ function asArray<T>(value: T | T[] | undefined | null): T[] {
  * to an empty string rather than an object; normalizing that as an empty record
  * keeps it a *counted* rejection instead of a silent skip.
  */
-function recordBody(doc: Record<string, unknown>, name: string): Record<string, unknown> {
+export function recordBody(doc: Record<string, unknown>, name: string): Record<string, unknown> {
   const body = doc[name];
   return typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
 }
 
 /** Coerce a scalar XML node (string/number/object-with-#text) to a trimmed string. */
-function asText(value: unknown): string | undefined {
+export function asText(value: unknown): string | undefined {
   if (value == null) return;
   if (typeof value === 'string') return value.trim() || undefined;
   if (typeof value === 'number') return String(value);
@@ -185,7 +192,7 @@ function opt<K extends string>(key: K, value: string | undefined): Record<K, str
  * flattened into one array. Any step may be a single element, a repeated one, or
  * absent, as fast-xml-parser shapes it.
  */
-function elementsAt(node: unknown, ...path: string[]): unknown[] {
+export function elementsAt(node: unknown, ...path: string[]): unknown[] {
   let current = asArray(node);
   for (const key of path) {
     current = current.flatMap((n) =>
@@ -203,7 +210,7 @@ function textsAt(node: unknown, ...path: string[]): string[] {
 }
 
 /** Collapse exact duplicates within one group, keeping first-published order. */
-function dedupe<T>(items: readonly T[]): T[] {
+export function dedupe<T>(items: readonly T[]): T[] {
   const seen = new Set<string>();
   return items.filter((item) => {
     const key = JSON.stringify(item);
@@ -261,7 +268,7 @@ function yearRange(from: string | undefined, to: string | undefined): string | u
  * name and a label opening with `low` a weak one; any other label, or none, is a
  * plain a.k.a. `weak` is OFAC's separate mark, which outranks the label.
  */
-function aliasNameType(label: string | undefined, weak = false): NameRecord['nameType'] {
+export function aliasNameType(label: string | undefined, weak = false): NameRecord['nameType'] {
   const folded = label?.toLowerCase().replaceAll('.', '');
   if (weak || folded?.startsWith('low')) return 'low-quality-aka';
   return folded === 'fka' ? 'fka' : 'aka';
@@ -937,7 +944,7 @@ const OFAC_SDN_LIST = 'SDN List';
  * party's entries on lists the other file publishes (a Consolidated party's SDN
  * List entry, an SDN party's Consolidated List entry), and their dates differ.
  */
-function isOfacSourceList(source: SourceCode, list: string): boolean {
+export function isOfacSourceList(source: SourceCode, list: string): boolean {
   return source === 'ofac_sdn' ? list === OFAC_SDN_LIST : list !== OFAC_SDN_LIST;
 }
 
@@ -1399,9 +1406,14 @@ const OFAC_IDENTIFIER_FEATURES: ReadonlySet<string> = new Set([
  */
 const OFAC_DIGITAL_CURRENCY_PREFIX = 'Digital Currency Address - ';
 
-function isOfacIdentifierFeature(label: string): boolean {
+/**
+ * Whether a feature OFAC labels `label` identifies the party
+ * ({@link OFAC_IDENTIFIER_FEATURES}). The lists print a straight apostrophe in
+ * `Aircraft Manufacturer's Serial Number (MSN)` and the change files a curly one.
+ */
+export function isOfacIdentifierFeature(label: string): boolean {
   return (
-    OFAC_IDENTIFIER_FEATURES.has(label) ||
+    OFAC_IDENTIFIER_FEATURES.has(label.replaceAll('’', "'")) ||
     (label.startsWith(OFAC_DIGITAL_CURRENCY_PREFIX) &&
       label.length > OFAC_DIGITAL_CURRENCY_PREFIX.length)
   );
@@ -1630,7 +1642,8 @@ function ofacFeatureValues(
   ];
 }
 
-function mapOfacType(t: string | undefined): EntityType {
+/** The entity type for OFAC's plain label (`individual`), as the standard schema and the change files print it. */
+export function mapOfacType(t: string | undefined): EntityType {
   switch (t) {
     case 'individual':
       return 'person';
@@ -2349,6 +2362,12 @@ export function buildSanctionsIngesters() {
     buildUkIngester(),
     buildUnIngester(),
     ...csl.ingesters,
+    buildEu833Ingester(cfg),
+    buildCaIngester(cfg),
+    buildUflpaIngester(cfg),
+    buildDod1260hIngester(cfg),
+    buildFincenIngester(cfg),
+    buildMdbIngester(cfg),
   ];
   return Object.assign(ingesters, { dispose: csl.dispose });
 }

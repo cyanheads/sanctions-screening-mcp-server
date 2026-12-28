@@ -11,9 +11,12 @@
  * @module tests/services/source-fetch.test
  */
 
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
+import { createGzip, gzipSync } from 'node:zlib';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -169,6 +172,121 @@ describe('fetchSourceDownload', () => {
     const error = await failureOf(download('/doc.xml'));
 
     expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+  });
+});
+
+describe('fetchSourceDownload of a compressed body', () => {
+  const HEAD = '<doc><a>1</a>';
+  const TAIL = '<a>2</a></doc>';
+  /** Sends the rest of the document and ends the response. */
+  let finish: () => void;
+  /** Resolves when the connection carrying the response has closed. */
+  let connectionClosed: Promise<void>;
+
+  /** Serve {@link HEAD} gzipped, then hold the transfer open until `finish()` sends {@link TAIL}. */
+  function holdOpenGzipped(): void {
+    let closed: () => void = () => undefined;
+    connectionClosed = new Promise((resolve) => {
+      closed = resolve;
+    });
+    handler = (_req, res) => {
+      res.on('close', () => closed());
+      res.writeHead(200, { 'content-type': 'application/xml', 'content-encoding': 'gzip' });
+      const gzip = createGzip();
+      gzip.pipe(res);
+      gzip.write(HEAD);
+      gzip.flush();
+      finish = () => gzip.end(TAIL);
+    };
+  }
+
+  /** Read decoded text until it reaches `length`, or the body ends. */
+  async function readText(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    length = Number.POSITIVE_INFINITY,
+  ): Promise<string> {
+    const decoder = new TextDecoder();
+    let text = '';
+    while (text.length < length) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    return text;
+  }
+
+  it('hands over what has arrived while the transfer is still open', async () => {
+    holdOpenGzipped();
+
+    const response = await download('/doc.xml', undefined, 60_000);
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    expect(await readText(reader, HEAD.length)).toBe(HEAD);
+    finish();
+    expect(await readText(reader)).toBe(TAIL);
+  });
+
+  it.each([
+    ['a caller abort as a cancellation', undefined, JsonRpcErrorCode.RequestCancelled],
+    [
+      "the run's time bound as a timeout",
+      new DOMException('The run is out of time.', 'TimeoutError'),
+      JsonRpcErrorCode.Timeout,
+    ],
+  ])('ends the body read at %s', async (_label, reason, code) => {
+    holdOpenGzipped();
+    const controller = new AbortController();
+
+    const response = await download('/doc.xml', controller.signal, 60_000);
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    await readText(reader, HEAD.length);
+    const rest = readText(reader);
+    controller.abort(reason);
+
+    expect((await failureOf(rest)).code).toBe(code);
+    await connectionClosed;
+  });
+
+  it('closes the connection when the reader stops early', async () => {
+    holdOpenGzipped();
+
+    const response = await download('/doc.xml', undefined, 60_000);
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    await readText(reader, HEAD.length);
+    await reader.cancel();
+
+    await connectionClosed;
+  });
+});
+
+describe('fetchSourceDownload of a body larger than its buffers', () => {
+  const DOCUMENT = randomBytes(16 * 1024 * 1024);
+  const BLOCK_BYTES = 64 * 1024;
+
+  it.each([
+    // Stored, not deflated, so the wire carries as many bytes as the document holds.
+    ['gzip', gzipSync(DOCUMENT, { level: 0 })],
+    ['identity', DOCUMENT],
+  ])('streams a body under %s rather than collecting it first', async (coding, wire) => {
+    let sent = 0;
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-encoding': coding });
+      const blocks = function* () {
+        for (; sent < wire.length; sent += BLOCK_BYTES) {
+          yield wire.subarray(sent, sent + BLOCK_BYTES);
+        }
+      };
+      Readable.from(blocks()).pipe(res);
+    };
+
+    const response = await download('/doc.bin', undefined, 60_000);
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    const { value } = await reader.read();
+    const sentAtFirstRead = sent;
+    await reader.cancel();
+
+    expect(DOCUMENT.subarray(0, value?.length).equals(value as Uint8Array)).toBe(true);
+    // A client that collected the body would have taken all of it before the first read.
+    expect(sentAtFirstRead).toBeLessThan(wire.length / 2);
   });
 });
 

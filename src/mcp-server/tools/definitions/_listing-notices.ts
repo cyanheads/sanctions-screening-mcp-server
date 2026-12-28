@@ -1,8 +1,8 @@
 /**
  * @fileoverview What `sanctions_list_designations` says beside its rows: why a
- * page is empty, and which entries a date window could not place. An empty page is
- * never a clearance, and a window over designation dates never says what a list
- * published in it.
+ * page is empty, which longer programs a whole match leaves out, and which entries
+ * a date window could not place. An empty page is never a clearance, and a window
+ * over designation dates never says what a list published in it.
  * @module mcp-server/tools/definitions/_listing-notices
  */
 
@@ -80,6 +80,25 @@ function unpublishedProgram(
   return [...sentences, NOT_A_CLEARANCE];
 }
 
+/**
+ * The longer published programs that hold `program` as whole words, which a filter
+ * on it does not match. One list's name for a program can be a word of another's:
+ * `Russia` is Canada's, `RUSSIA-EO14024` OFAC's.
+ */
+function longerPrograms(program: string, { containing, equal }: ProgramReading): string[] {
+  const asked = fold(program);
+  const longer = containing.flatMap(({ programs, source }) => {
+    const held = programs.filter(
+      ({ folded }) => folded !== asked && ` ${folded} `.includes(` ${asked} `),
+    );
+    return held.length > 0 ? [{ source, programs: held }] : [];
+  });
+  if (equal.length === 0 || longer.length === 0) return [];
+  return [
+    `"${program}" is a program of its own on ${and.format(equal.map(({ source }) => source))}. Entries that carry only these longer ones are left out: ${programsText(longer)}. Pass one of them to list its entries.`,
+  ];
+}
+
 /** Why no entry matched, and what to check. */
 function emptyNotice(
   { designated, identifierType, program }: ListDesignationsOptions,
@@ -149,5 +168,7 @@ export function listingNotices(
             `Offset ${opts.offset} is past the end of this result set, which holds ${totalAvailable} designation(s). Re-request from offset 0 and page forward with nextOffset.`,
           ]
         : [];
-  return [...pageNotice, ...unplacedNotices(unplaced, opts)];
+  const leftOut =
+    opts.program !== undefined && program ? longerPrograms(opts.program, program) : [];
+  return [...pageNotice, ...leftOut, ...unplacedNotices(unplaced, opts)];
 }

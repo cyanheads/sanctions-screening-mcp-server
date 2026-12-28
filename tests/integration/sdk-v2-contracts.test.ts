@@ -510,4 +510,30 @@ describe('resource recovery on the wire', () => {
       });
     },
   );
+
+  it('delivers the removal of an entry OFAC has removed, and the list that holds one asked for elsewhere (#143)', async () => {
+    const changeFileUrl = 'https://sanctionslistservice.ofac.treas.gov/changes/2';
+    const { error: removed } = await readOverWire('sanctions://designation/ofac_sdn/FX-1101');
+    expect(removed).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: expect.stringContaining('OFAC removed entry FX-1101 (Delisted Mixer Protocol, '),
+      data: {
+        reason: 'designation_not_found',
+        recovery: { hint: expect.stringContaining(changeFileUrl) },
+        removal: { sourceEntryId: 'FX-1101', removalDate: '2023-03-21', changeFileUrl },
+      },
+    });
+
+    const { error: moved } = await readOverWire(
+      'sanctions://designation/ofac_consolidated/FX-1001',
+    );
+    expect(moved).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: expect.stringContaining('Entry FX-1001 is on ofac_sdn, not on ofac_consolidated.'),
+      data: {
+        reason: 'designation_not_found',
+        recovery: { hint: 'Call again with source ofac_sdn.' },
+      },
+    });
+  });
 });

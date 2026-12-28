@@ -22,8 +22,8 @@ import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
   alsoListedText,
   CrossReferenceScoreSchema,
-  CSL_ENTRY_ID_TEXT,
   crossReferencePointer,
+  ENTRY_ID_TEXT,
   entryRefText,
   GLEIF_NOT_LOADED_RECOVERY,
   gleifNameTypeText,
@@ -50,7 +50,7 @@ const CROSS_REFERENCE_SCREEN_LIMIT = 25;
 export const getEntityTool = tool('sanctions_get_entity', {
   title: 'sanctions-screening-mcp-server: get entity',
   description:
-    "Get the GLEIF record of one company by LEI (names, addresses, jurisdiction, registration number, status, and successors), screened against the loaded sanctions and export-control lists in the same call. The screen covers the legal name and every other and transliterated name, strict (exact, or every word present, never fuzzy), plus the LEI and the registration number; a registration number counts only when the list gives it the company's own country. It misses other spellings, so screen the name with sanctions_screen_name too. Each hit is one designation, and matchedOn says which names or numbers found it. A hit is a candidate to verify against the official source, and no hit is not a clearance. Check screeningStatus: under not_ready the lists were not loaded and nothing was screened. When sanctionsScreen.hasMore is true, the hits shown are not all of them. A retired or merged company can name successors, which are not screened here: call this tool again with the successor's LEI. This is a screening aid, not a compliance determination.",
+    "Get the GLEIF record of one company by LEI (names, addresses, jurisdiction, registration number, status, and successors), screened against every loaded list in the same call. The screen covers the legal name and every other and transliterated name, strict (exact, or every word present, never fuzzy), plus the LEI and the registration number; a registration number counts only when the list gives it the company's own country. It misses other spellings, so screen the name with sanctions_screen_name too. Entries OFAC has removed are not shown here: that screen looks for them. Each hit is one designation, and matchedOn says which names or numbers found it. A hit is a candidate to verify against the official source, and no hit is not a clearance. Check screeningStatus: under not_ready the lists were not loaded and nothing was screened. When sanctionsScreen.hasMore is true, the hits shown are not all of them. A retired or merged company can name successors, which are not screened here: call this tool again with the successor's LEI. This is a screening aid, not a compliance determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     lei: LeiInputSchema.describe('The 20-character GLEIF Legal Entity Identifier to look up.'),
@@ -142,9 +142,7 @@ export const getEntityTool = tool('sanctions_get_entity', {
             sourceLabel: z.string().describe('Human-readable source list name.'),
             sourceEntryId: z
               .string()
-              .describe(
-                `Source entry ID — pass to sanctions_get_designation. ${CSL_ENTRY_ID_TEXT}`,
-              ),
+              .describe(`Source entry ID — pass to sanctions_get_designation. ${ENTRY_ID_TEXT}`),
             sources: HitSourcesSchema,
             primaryName: z.string().describe('Primary published name of the designation.'),
             matchedName: z

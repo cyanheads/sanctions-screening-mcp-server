@@ -23,11 +23,12 @@ import {
   type SourceCode,
 } from '@/services/screening/types.js';
 import {
-  CSL_ENTRY_ID_TEXT,
   designationNotFound,
+  ENTRY_ID_TEXT,
   HARVEST_AND_PARSER_NOTICE_TEXT,
   identifierValueText,
   LISTS_NOT_LOADED_RECOVERY,
+  PROGRAM_TEXT,
   renderNotice,
   SCREENING_CAVEAT,
   ValiditySchema,
@@ -38,7 +39,7 @@ const RELATIONSHIPS_PAGE_LIMIT = 100;
 export const getDesignationTool = tool('sanctions_get_designation', {
   title: 'sanctions-screening-mcp-server: get designation',
   description:
-    "Fetch the full record of one designation. Pass the source and sourceEntryId of a hit from sanctions_screen_name or sanctions_screen_identifier, or look up a reference that a notice cites: the list's own number (UN QDe.004, EU EU.27.28, a UK OFSI Group ID) or, on the UK and EU lists, the UN number that the entry implements (TAe.010). Returns every alias, identifier, address, birth date and place, and nationality, plus the program, legal basis, designation date, remarks, and descriptive features such as a vessel's flag, a person's role, or the UK measures imposed. UK records can add a statement of reasons, parent companies, and subsidiaries; OFAC records list their links to other designations, in pages. Values are as the source published them, but not every published field is read (document expiry dates, for example), so a missing field does not show that the source omitted it. This is a screening aid: the record supports a compliance review and is not itself a determination.",
+    "Fetch the full record of one designation. Pass the source and sourceEntryId of a hit from sanctions_screen_name or sanctions_screen_identifier, or look up a reference that a notice cites: the list's own number (UN QDe.004, EU EU.27.28, a UK OFSI Group ID) or, on the UK and EU lists, the UN number that the entry implements (TAe.010). Returns every alias, identifier, address, birth date and place, and nationality, plus the program, legal basis, designation date, remarks, and descriptive features such as a vessel's flag, a person's role, or the UK measures imposed. UK records can add a statement of reasons, UK and Section 1260H records parent companies and subsidiaries; OFAC records list their links to other designations, in pages. An entry OFAC has removed is not found; when its removal is on record here, the error gives the date and OFAC's change file. Values are as the source published them, but not every published field is read (document expiry dates, for example), so a missing field does not show that the source omitted it. This is a screening aid: the record supports a compliance review and is not itself a determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   // Result rows name the entry `sourceEntryId`; each two-word alias needs both case styles.
   inputAliases: {
@@ -54,7 +55,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .string()
       .min(1)
       .describe(
-        `The source list's own entry ID (the sourceEntryId from sanctions_screen_name), the reference number the list publishes for the entry (UN QDe.004, EU EU.27.28, UK OFSI Group ID 14196), or, on uk and eu, the UN reference number the entry implements (TAe.010). Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028). ${CSL_ENTRY_ID_TEXT}`,
+        `The source list's own entry ID (the sourceEntryId from sanctions_screen_name), the reference number the list publishes for the entry (UN QDe.004, EU EU.27.28, UK OFSI Group ID 14196), or, on uk and eu, the UN reference number the entry implements (TAe.010). Matched trimmed and case-insensitive: entry ID first, then reference number, then UN reference number, then a UN reference number in another zero padding (LYi.28, LYi.028). ${ENTRY_ID_TEXT}`,
       ),
     relationshipsLimit: pageLimitSchema(
       RELATIONSHIPS_PAGE_LIMIT,
@@ -73,7 +74,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
   output: z.object({
     source: z.enum(SOURCE_CODES).describe('Source list the entry belongs to.'),
     sourceLabel: z.string().describe('Human-readable name of the source list.'),
-    sourceEntryId: z.string().describe(`The source list's own entry ID. ${CSL_ENTRY_ID_TEXT}`),
+    sourceEntryId: z.string().describe(`The source list's own entry ID. ${ENTRY_ID_TEXT}`),
     referenceNumber: z
       .string()
       .optional()
@@ -90,12 +91,12 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .enum(['person', 'organization', 'vessel', 'aircraft', 'unknown'])
       .describe('Entity classification as published.'),
     primaryName: z.string().describe('Primary published name.'),
-    program: z.string().optional().describe('Sanctioning program / regime, when published.'),
+    program: z.string().optional().describe(PROGRAM_TEXT),
     legalBasis: z
       .string()
       .optional()
       .describe(
-        "Statutory / regulatory basis as the list publishes it — OFAC's legal-basis references, the EU regulation title, the UK regime's regulations — several joined with '; '. Absent when unpublished; the UN list publishes none.",
+        "Statutory / regulatory basis as the list publishes it — OFAC's legal-basis references, the EU regulation title, the UK regime's regulations, the article an eu_833 annex cites — several joined with '; '. Absent when unpublished; the UN list publishes none.",
       ),
     designationDate: z
       .string()
@@ -182,7 +183,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
             type: z
               .string()
               .describe(
-                "The source's own label for the value, verbatim (e.g. Vessel Flag, VESSEL TYPE, Secondary sanctions risk:, CurrentBelievedFlagOfShip; function on eu and DESIGNATION on un both name a role or office).",
+                "The source's own label for the value, verbatim (e.g. Vessel Flag, VESSEL TYPE, Secondary sanctions risk:, CurrentBelievedFlagOfShip; function on eu and DESIGNATION on un both name a role or office). Where a web page or notice prints none, a plain one (Grounds, Note, Final Rule link).",
               ),
             value: z
               .string()
@@ -197,19 +198,19 @@ export const getDesignationTool = tool('sanctions_get_designation', {
           .describe('One published descriptive value.'),
       )
       .describe(
-        "Values the source publishes to describe the party rather than identify it, in published order: OFAC's vessel flag, type, and tonnage, aircraft model and operator, title, gender, and sanctions notes; the EU list's functions, in each language it writes them; the UN list's roles or offices; the UK list's designation source and measures imposed (DesignationSource, SanctionsImposed), then its ship details. Empty when the source publishes none of these. Screening never matches on them.",
+        "Values the source publishes to describe the party rather than identify it, in published order: OFAC's vessel flag, type, and tonnage, aircraft model and operator, title, gender, and sanctions notes; the EU list's functions, in each language it writes them; the UN list's roles or offices; the UK list's designation source and measures imposed (DesignationSource, SanctionsImposed), then its ship details; the grounds, sections, schedules, start and end dates, and notice links of the lists from eu_833 to mdb_debarred; and, on ca and mdb_debarred, a name field as printed where it was divided into names. Empty when the source publishes none of these. Screening never matches on them.",
       ),
     parentCompanies: z
       .array(z.string())
       .optional()
       .describe(
-        'Published parent companies as trimmed strings in document order (UK Sanctions List only; omitted when absent or on non-UK lists).',
+        'Published parent companies as trimmed strings in document order (uk and dod_1260h only; omitted when none is published or on any other list). On dod_1260h, the listed company whose paragraph names this one as its subsidiary.',
       ),
     subsidiaries: z
       .array(z.string())
       .optional()
       .describe(
-        'Published subsidiaries as trimmed strings in document order (UK Sanctions List only; omitted when absent or on non-UK lists).',
+        'Published subsidiaries as trimmed strings in document order (uk and dod_1260h only; omitted when none is published or on any other list). On dod_1260h, each is also an entry of its own.',
       ),
     relationships: z
       .array(
@@ -282,7 +283,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
     {
       reason: 'designation_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No designation in the given source has that entry ID, reference number, or UN reference number (in any zero padding) in the mirror.',
+      when: 'No designation in the given source has that entry ID, reference number, or UN reference number (in any zero padding) in the mirror. An entry OFAC has removed fails this way too, with data.removal when its removal is on record here.',
       recovery:
         'Verify the source and entryId via sanctions_screen_name, which returns the exact sourceEntryId for each hit; for a UN reference number on a source other than un, look it up with source un to get the party to screen.',
     },
@@ -322,7 +323,12 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       );
     }
     if (lookup.kind === 'not_found') {
-      const { message, data } = designationNotFound(input.source, input.entryId, harvestStates);
+      const { message, data } = await designationNotFound(
+        svc,
+        input.source,
+        input.entryId,
+        harvestStates,
+      );
       throw ctx.fail('designation_not_found', message, data);
     }
 

@@ -32,6 +32,16 @@ export const DEFAULT_SOURCE_URLS = {
   ukSanctions: 'https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.xml',
   unSc: 'https://scsanctions.un.org/resources/xml/en/consolidated.xml',
   csl: 'https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated.json',
+  euPublicationsBase: 'https://publications.europa.eu',
+  caSanctions:
+    'https://www.international.gc.ca/world-monde/assets/office_docs/international_relations-relations_internationales/sanctions/sema-lmes.xml',
+  dhsUflpa: 'https://www.dhs.gov/uflpa-entity-list',
+  dod1260h:
+    'https://www.federalregister.gov/api/v1/documents.json?conditions%5Bterm%5D=%22Chinese%20military%20companies%22&conditions%5Btype%5D%5B%5D=NOTICE&order=newest&per_page=100&fields%5B%5D=document_number&fields%5B%5D=title&fields%5B%5D=action&fields%5B%5D=publication_date&fields%5B%5D=full_text_xml_url',
+  fincenSm: 'https://www.fincen.gov/resources/statutes-and-regulations/special-measures/',
+  mdbDebarred:
+    'https://data.iadb.org/api/3/action/datastore_search?resource_id=cd0bd9ac-18c6-44bc-8592-9be468c2efd9&limit=32000',
+  ofacChanges: 'https://sanctionslistservice.ofac.treas.gov/changes',
   gleifGoldenCopyBase: 'https://goldencopy.gleif.org',
 } as const;
 
@@ -65,7 +75,7 @@ const ServerConfigSchema = z.object({
     .string()
     .default('0 4 * * *')
     .describe(
-      'Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests the sanctions lists and rebuilds their indexes, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror init is logged; the schedule never loads golden copies.',
+      'Cron for the scheduled mirror refresh (HTTP transport only). A supervised child re-harvests every list and rebuilds their indexes, loads the entries OFAC has removed from its own since the last run, then applies GLEIF deltas under one fresh 4-hour bound. A gap that needs mirror init is logged; the schedule never loads golden copies.',
     ),
   fuzzyMinScore: z.coerce
     .number()
@@ -101,6 +111,38 @@ const ServerConfigSchema = z.object({
     .string()
     .default(DEFAULT_SOURCE_URLS.csl)
     .describe('Trade.gov CSL bulk JSON URL for BIS and State export-control lists.'),
+  euPublicationsBaseUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.euPublicationsBase)
+    .describe(
+      'Base URL of the EU Publications Office, which serves the consolidated text of Regulation 833/2014.',
+    ),
+  caSanctionsUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.caSanctions)
+    .describe('Consolidated Canadian Autonomous Sanctions List XML URL.'),
+  dhsUflpaUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.dhsUflpa)
+    .describe('Homeland Security UFLPA Entity List page URL.'),
+  dod1260hUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.dod1260h)
+    .describe(
+      'Federal Register API search URL for the section 1260H Chinese military company notices.',
+    ),
+  fincenSmUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.fincenSm)
+    .describe('FinCEN special measures page URL.'),
+  mdbDebarredUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.mdbDebarred)
+    .describe('IDB open-data JSON URL for the development banks’ debarments.'),
+  ofacChangesUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.ofacChanges)
+    .describe('Base URL of the OFAC change-file archive, which records removed entries.'),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
@@ -119,6 +161,13 @@ export function getServerConfig(): ServerConfig {
     ukSanctionsUrl: 'UK_SANCTIONS_URL',
     unScUrl: 'UN_SC_URL',
     cslUrl: 'CSL_URL',
+    euPublicationsBaseUrl: 'EU_PUBLICATIONS_BASE_URL',
+    caSanctionsUrl: 'CA_SANCTIONS_URL',
+    dhsUflpaUrl: 'DHS_UFLPA_URL',
+    dod1260hUrl: 'DOD_1260H_URL',
+    fincenSmUrl: 'FINCEN_SM_URL',
+    mdbDebarredUrl: 'MDB_DEBARRED_URL',
+    ofacChangesUrl: 'OFAC_CHANGES_URL',
     gleifGoldenCopyBaseUrl: 'GLEIF_GOLDEN_COPY_BASE_URL',
   });
   return _config;

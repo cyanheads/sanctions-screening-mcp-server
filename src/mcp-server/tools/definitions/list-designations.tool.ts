@@ -1,6 +1,6 @@
 /**
- * @fileoverview `sanctions_list_designations` — browse loaded sanctions and
- * export-control designations by source list, sanctioning program/regime,
+ * @fileoverview `sanctions_list_designations` — browse the entries of the loaded
+ * lists by source list, published program or measure,
  * published identifier category, and/or designation date without needing a name
  * or identifier value. Deterministic paged output with shared OFAC
  * SDN/Consolidated copies collapsed into one row. Still decision support, NOT a
@@ -23,10 +23,12 @@ import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import { listingNotices } from './_listing-notices.js';
 import {
   alsoListedText,
-  CSL_ENTRY_ID_TEXT,
+  ENTRY_ID_TEXT,
   HARVEST_NOTICE_TEXT,
   HitSourcesSchema,
   LISTS_NOT_LOADED_RECOVERY,
+  LISTS_TEXT,
+  PROGRAM_TEXT,
   renderNotice,
   SCREENING_CAVEAT,
 } from './_shared.js';
@@ -43,7 +45,7 @@ const DesignationRowSchema = z
     sourceEntryId: z
       .string()
       .describe(
-        `The list's own entry ID — pass to sanctions_get_designation for the full record. ${CSL_ENTRY_ID_TEXT}`,
+        `The list's own entry ID — pass to sanctions_get_designation for the full record. ${ENTRY_ID_TEXT}`,
       ),
     sources: HitSourcesSchema,
     referenceNumber: z
@@ -62,10 +64,7 @@ const DesignationRowSchema = z
       .enum(['person', 'organization', 'vessel', 'aircraft', 'unknown'])
       .describe('Entity classification as published by the source.'),
     primaryName: z.string().describe('Primary published name of the designated entity.'),
-    program: z
-      .string()
-      .optional()
-      .describe('Sanctioning program / regime, when published by the source.'),
+    program: z.string().optional().describe(PROGRAM_TEXT),
     designationDate: z
       .string()
       .optional()
@@ -87,8 +86,7 @@ const DesignationRowSchema = z
 
 export const listDesignationsTool = tool('sanctions_list_designations', {
   title: 'sanctions-screening-mcp-server: list designations',
-  description:
-    'Browse the loaded sanctions and export-control lists (OFAC SDN and Consolidated, EU, UK, UN, and six BIS and State Department lists) by list, program, identifier category, or designation date, when there is no name or number to search. program matches one whole published program, never part of one; when none matches, the notice lists the published ones to choose from. A date window covers designation dates, which are not the day a list published the entry, and the notice counts entries left out for having no date. Rows are summaries: open one with sanctions_get_designation. They come in list and entry ID order, or newest designation first when a date is set, and are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: an empty result never means cleared.',
+  description: `Browse the loaded lists (${LISTS_TEXT}) by list, program, identifier category, or designation date, when there is no name or number to search. program matches one whole published program, never part of one; when none matches, the notice lists the published ones to choose from. A date window covers designation dates, which are not the day a list published the entry, and the notice counts entries left out for having no date. Rows are summaries: open one with sanctions_get_designation. They come in list and entry ID order, or newest designation first when a date is set, and are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: an empty result never means cleared.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { source: 'sources' },
   input: z.object({
@@ -100,7 +98,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        'Filter by sanctioning program or regime: one whole program as a list publishes it, such as DPRK3 (OFAC), UKR (EU), or The Russia (Sanctions) (EU Exit) Regulations 2019 (UK). Part of a program never matches, but letter case, accents, spacing, and punctuation do not matter. A row can join several programs, with ", " on OFAC and "; " on CSL lists: pass one of them. When nothing matches, notice names the published programs that contain the text, or all of them. bis_el, bis_dpl, bis_uvl, bis_meu, and state_dtc publish no program. An empty string means no filter; whitespace alone is an error.',
+        'Filter by program: one whole program, regime, or measure as a list publishes it, such as DPRK3 (OFAC), UKR (EU), Russia (Canada), or Annex XIV: transaction ban (eu_833). Part of a program never matches, but letter case, accents, spacing, and punctuation do not matter. A row can join several programs, with ", " on OFAC and "; " on the BIS, State Department, and UFLPA lists: pass one of them. When nothing matches, notice names the published programs that contain the text, or all of them; when one matches, it names the longer programs left out (Russia is one on ca, RUSSIA-EO14024 on ofac_sdn). bis_el, bis_dpl, bis_uvl, bis_meu, and state_dtc publish no program. An empty string means no filter; whitespace alone is an error.',
       ),
     identifierType: z
       .enum(IDENTIFIER_TYPES)
@@ -112,7 +110,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        'Earliest designation date to list, YYYY-MM-DD, that day included. Works with or without designatedTo. This is the date a list gives the designation, not the day it published the entry, which can be later. An entry with no calendar date never matches, and notice counts those for each list (bis_uvl and state_dtc publish no dates). An empty string means no bound.',
+        'Earliest designation date to list, YYYY-MM-DD, that day included. Works with or without designatedTo. This is the date a list gives the designation, not the day it published the entry, which can be later. An entry with no calendar date never matches, and notice counts those for each list (bis_uvl and state_dtc publish no dates, and eu_833 dates only its Annex IV). An empty string means no bound.',
       ),
     designatedTo: z
       .string()

@@ -62,7 +62,7 @@ await createApp({
   landing: {
     requireAuth: false,
     tagline:
-      'Screen names and identifiers against OFAC, EU, UK, UN, BIS, and US State Department sanctions and export-control lists, and look up companies in GLEIF. A screening aid, not a compliance determination. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.',
+      'Screen names and identifiers against OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export-control lists and against forced-labor, military-company, FinCEN, and development-bank lists, and look up companies in GLEIF. A screening aid, not a compliance determination. This product uses the International Trade Administration’s Data API but is not endorsed or certified by the International Trade Administration.',
     links: [
       {
         label: 'OFAC Sanctions List Service',

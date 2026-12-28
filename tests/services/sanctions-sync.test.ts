@@ -45,6 +45,7 @@ import {
   type SourceCode,
 } from '@/services/screening/types.js';
 import { CSL_RECORDS, cslDocument } from './_csl-fixture.js';
+import { DOCUMENT_BODIES, DOCUMENT_IDS, DOCUMENT_LISTS } from './_documents/all.js';
 import { freshService, holdRebuild, type SeededService, seededService } from './_helpers.js';
 
 // ─── Source fixtures, one record per source ────────────────────────────────────
@@ -125,6 +126,7 @@ const SOURCE_BODIES = new Map<string, string>([
     DEFAULT_SOURCE_URLS.unSc,
     `<?xml version="1.0"?><CONSOLIDATED_LIST><INDIVIDUALS>${UN_INDIVIDUAL}</INDIVIDUALS></CONSOLIDATED_LIST>`,
   ],
+  ...DOCUMENT_BODIES,
 ]);
 
 function stubSourceFetch(bodies: Map<string, string> = SOURCE_BODIES): ReturnType<typeof vi.fn> {
@@ -260,6 +262,7 @@ describe('createSanctionsSync — harvest loop contract', () => {
       'bis_meu',
       'state_dtc',
       'state_acn',
+      ...DOCUMENT_IDS.flatMap(([source, ids]) => ids.map(() => source)),
     ]);
     expect(records.map((r) => r.id)).toEqual([
       'ofac_sdn:900',
@@ -273,6 +276,7 @@ describe('createSanctionsSync — harvest loop contract', () => {
       'bis_meu:CSL-bis_meu',
       'state_dtc:CSL-state_dtc',
       'state_acn:CSL-state_acn',
+      ...DOCUMENT_IDS.flatMap(([, ids]) => ids),
     ]);
 
     // One run stamps one checkpoint across every page it yields.
@@ -342,6 +346,7 @@ describe('createSanctionsSync — harvest loop contract', () => {
       'bis_meu',
       'state_dtc',
       'state_acn',
+      ...DOCUMENT_LISTS,
     ]);
     expect(reports.find((r) => r.source === 'eu')).toEqual({
       source: 'eu',
@@ -398,6 +403,7 @@ describe('createSanctionsSync — pruning', () => {
       ['bis_meu', ['bis_meu:CSL-bis_meu']],
       ['state_dtc', ['state_dtc:CSL-state_dtc']],
       ['state_acn', ['state_acn:CSL-state_acn']],
+      ...DOCUMENT_IDS,
     ]);
     // EU's tombstones follow its records, in bounded pages, before UK's records.
     expect(
@@ -415,6 +421,12 @@ describe('createSanctionsSync — pruning', () => {
         records: [`${source}:CSL-${source}`],
         tombstones: [],
       })),
+      // Pages hold two records here, and a list never shares one with the next.
+      ...DOCUMENT_IDS.flatMap(([, ids]) =>
+        ids.flatMap((_, at) =>
+          at % 2 === 0 ? [{ records: ids.slice(at, at + 2), tombstones: [] }] : [],
+        ),
+      ),
     ]);
     expect(new Set(pages.map((p) => p.checkpoint)).size).toBe(1);
     expect(reports.map((r) => [r.source, r.pruned])).toEqual([
@@ -429,6 +441,7 @@ describe('createSanctionsSync — pruning', () => {
       ['bis_meu', 0],
       ['state_dtc', 0],
       ['state_acn', 0],
+      ...DOCUMENT_LISTS.map((source) => [source, 0]),
     ]);
   });
 
@@ -466,6 +479,7 @@ describe('createSanctionsSync — pruning', () => {
       'bis_meu',
       'state_dtc',
       'state_acn',
+      ...DOCUMENT_LISTS,
     ]);
     expect(reports.find((r) => r.source === 'eu')).toMatchObject({
       accepted: 0,
@@ -483,6 +497,7 @@ describe('createSanctionsSync — pruning', () => {
       'bis_meu',
       'state_dtc',
       'state_acn',
+      ...DOCUMENT_LISTS,
     ]);
     expect(failures).toEqual([{ source: 'uk', accepted: 0, error: expect.stringMatching(/404/) }]);
   });
@@ -558,6 +573,7 @@ describe('createSanctionsSync — a failing source does not stop the others', ()
       'bis_meu',
       'state_dtc',
       'state_acn',
+      ...DOCUMENT_LISTS,
     ]);
     expect(reports.map((r) => r.source)).toEqual([
       'ofac_consolidated',
@@ -569,6 +585,7 @@ describe('createSanctionsSync — a failing source does not stop the others', ()
       'bis_meu',
       'state_dtc',
       'state_acn',
+      ...DOCUMENT_LISTS,
     ]);
     expect(pages.flatMap((p) => p.records.map((r) => r.id))).toEqual([
       'ofac_consolidated:901',
@@ -580,6 +597,7 @@ describe('createSanctionsSync — a failing source does not stop the others', ()
       'bis_meu:CSL-bis_meu',
       'state_dtc:CSL-state_dtc',
       'state_acn:CSL-state_acn',
+      ...DOCUMENT_IDS.flatMap(([, ids]) => ids),
     ]);
     expect(pages.flatMap((p) => p.tombstones ?? [])).toEqual(['eu:GONE-1']);
   });
@@ -607,6 +625,7 @@ describe('createSanctionsSync — a failing source does not stop the others', ()
       'bis_meu',
       'state_dtc',
       'state_acn',
+      ...DOCUMENT_LISTS,
     ]);
     for (const source of failures.map((f) => f.source)) {
       expect(error?.message).toContain(`${source}: `);
@@ -734,7 +753,7 @@ describe('createSanctionsSync — the run’s tail', () => {
     stubSourceFetch(bodies);
     const { error, events, outcomes } = await drainLogged();
 
-    expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 11 sources\)/);
+    expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17 sources\)/);
     expect(events).toEqual(['tail', 'threw']);
     expect(outcomes?.map(({ source, status }) => [source, status])).toEqual(
       SOURCE_CODES.map((code) => [code, code === 'uk' ? 'failed' : 'harvested']),
@@ -1353,17 +1372,24 @@ function datedBodies(eu = '2026-10-23T17:05:43.888+02:00'): Map<string, string> 
       DEFAULT_SOURCE_URLS.unSc,
       `<?xml version="1.0"?><CONSOLIDATED_LIST dateGenerated="2026-11-19T00:00:03.388Z"><INDIVIDUALS>${UN_INDIVIDUAL}</INDIVIDUALS></CONSOLIDATED_LIST>`,
     ],
+    ...DOCUMENT_BODIES,
   ]);
 }
 
 /** The publisher's date each list's {@link datedBodies} document carries, as `publishedAt` reports it. */
-const PUBLISHED_AT: Record<SourceCode, string> = {
+const PUBLISHED_AT: Record<SourceCode, string | undefined> = {
   ofac_sdn: '2026-11-18',
   ofac_consolidated: '2026-11-04',
   eu: '2026-10-23T17:05:43.888+02:00',
   uk: '2026-11-17',
   un: '2026-11-19T00:00:03.388Z',
   ...CSL_LAST_UPDATED,
+  eu_833: '2024-06-25',
+  ca: undefined,
+  dhs_uflpa: '2026-10-28',
+  dod_1260h: '2026-06-10',
+  fincen_sm: undefined,
+  mdb_debarred: undefined,
 };
 
 /** The sync state's `startedAt` — the run a refresh's outcomes are recorded under. */
@@ -1441,7 +1467,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
     bodies.delete(DEFAULT_SOURCE_URLS.ukSanctions);
     stubSourceFetch(bodies);
     expect((await syncError(harness.service, 'refresh'))?.message).toMatch(
-      /Sanctions harvest failed for uk \(1 of 11 sources\)/,
+      /Sanctions harvest failed for uk \(1 of 17 sources\)/,
     );
     const startedAt = await runStartedAt(harness.service);
 
@@ -1591,7 +1617,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
 
         release();
         const error = await refresh;
-        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 11/);
+        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17/);
         else expect(error).toBeUndefined();
         for (const view of [harness.service, reader]) {
           const after = await view.sanctionsFreshness();
@@ -1642,7 +1668,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
     failing.delete(DEFAULT_SOURCE_URLS.ukSanctions);
     stubSourceFetch(failing);
     expect((await syncError(harness.service, 'refresh'))?.message).toMatch(
-      /Sanctions harvest failed for ofac_consolidated, uk \(2 of 11 sources\)/,
+      /Sanctions harvest failed for ofac_consolidated, uk \(2 of 17 sources\)/,
     );
     const firstRun = await runStartedAt(harness.service);
     const afterFirst = await harness.service.sanctionsFreshness();
@@ -1749,7 +1775,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
       status: 'error',
       mode: 'refresh',
       startedAt: '2099-01-01T00:00:00.000Z',
-      error: 'Sanctions harvest failed for uk (1 of 11 sources)',
+      error: 'Sanctions harvest failed for uk (1 of 17 sources)',
     });
 
     // A server starting on the mirror that run left: its open rebuilds the name index under this state.
@@ -1895,7 +1921,7 @@ describe('the index rebuild a run ends with', () => {
 
         release();
         const error = await refresh;
-        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 11/);
+        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17/);
         else expect(error).toBeUndefined();
         for (const view of [reader, harness.service]) {
           const after = await view.sanctionsFreshness();

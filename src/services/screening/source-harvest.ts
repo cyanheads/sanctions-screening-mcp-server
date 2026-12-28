@@ -98,7 +98,7 @@ export interface SanctionsFreshness {
  *
  * - `current`: the last refresh that ran harvested it.
  * - `behind`: its last successful harvest is recorded, and a later refresh failed
- *   on it or ended before finishing it.
+ *   on it, ended before finishing it, or was made by a release that does not know it.
  * - `unrecorded`: it has entries, and no run recorded harvesting them.
  *   `lastCompleteAt` is the end of the last refresh in which every list
  *   succeeded; `refreshFailed`, whether the latest one did not complete.
@@ -145,9 +145,10 @@ function readRows(handle: SqliteHandle): Map<string, HarvestRow> {
 }
 
 /**
- * The rows that describe what is stored now. A completed run harvested every
- * list, so a row of another run beside it is history: a release that records
- * nothing (before 0.7.0) refreshed the mirror after a rollback.
+ * The rows that describe what is stored now. A completed run that recorded nothing
+ * makes every row history: a release before 0.7.0 refreshed the mirror after a
+ * rollback. One that recorded some lists harvested only those, and the row of any
+ * other list still dates its entries: that release did not know the list.
  */
 function readCurrentRows(
   handle: SqliteHandle,
@@ -155,7 +156,7 @@ function readCurrentRows(
 ): Map<string, HarvestRow> {
   const rows = readRows(handle);
   if (state.status !== 'complete') return rows;
-  return new Map([...rows].filter(([, row]) => attemptOf(row) === state.startedAt));
+  return [...rows.values()].some((row) => attemptOf(row) === state.startedAt) ? rows : new Map();
 }
 
 /** The start of the run that last attempted a list; undefined when none is recorded. */
@@ -326,7 +327,8 @@ export function readHarvestStates(
           .sort()
           .at(-1);
   const missedLastRun = (row: HarvestRow | undefined) =>
-    row?.attempt_status === 'failed' || (state.status !== 'complete' && attemptOf(row) !== lastRun);
+    row?.attempt_status === 'failed' ||
+    ((row || state.status !== 'complete') && attemptOf(row) !== lastRun);
 
   const standingOf = (code: SourceCode): HarvestStanding => {
     if (!stored.has(code)) return { status: 'not_stored' };

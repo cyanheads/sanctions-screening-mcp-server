@@ -20,12 +20,17 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import {
+  FIXTURE_CHANGE_FILES,
   FIXTURE_DESIGNATIONS,
   FIXTURE_LEI_ENTITIES,
   FIXTURE_LEI_RELATIONSHIPS,
   FIXTURE_REPORTING_EXCEPTIONS,
 } from '@/services/screening/fixtures.js';
 import { loadGleifGoldenCopies } from '@/services/screening/gleif-sync.js';
+import {
+  type RemovalsSyncResult,
+  syncOfacRemovals,
+} from '@/services/screening/ofac-removals-sync.js';
 import {
   longRunSignal,
   REFRESH_HOURS,
@@ -45,8 +50,8 @@ const INIT_HOURS = 8;
 
 const USAGE = `Usage: sanctions-screening-mcp-server mirror <init|refresh|verify|seed>
 
-  init     Load every sanctions and export-control list, then the GLEIF company data. GLEIF takes hours and several GB of disk; SANCTIONS_INIT_SKIP_GLEIF=1 loads the lists only. An interrupted run starts over.
-  refresh  Reload the lists and apply the GLEIF changes published since the last load. SANCTIONS_REFRESH_SKIP_GLEIF=1 reloads the lists only.
+  init     Load every sanctions and export-control list and the entries OFAC has removed from its own, then the GLEIF company data. GLEIF takes hours and several GB of disk; SANCTIONS_INIT_SKIP_GLEIF=1 leaves it out. An interrupted run starts over, except for OFAC's removed entries, which go on where they stopped.
+  refresh  Reload the lists, read what OFAC has removed since, and apply the GLEIF changes published since the last load. SANCTIONS_REFRESH_SKIP_GLEIF=1 leaves GLEIF out.
   verify   Report what is loaded and how current it is. Exits 1 when no sanctions data has finished loading.
   seed     Load a few invented records for a smoke test. Refuses a mirror that holds real data.
 
@@ -98,36 +103,63 @@ const printSanctionsResult = (result: SyncResult) =>
     `Sanctions lists loaded: ${count(result.recordsApplied)} records applied, ${count(result.tombstonesApplied)} removed, ${count(result.total)} stored.`,
   );
 
+/** What was read of OFAC's change archive; what was not goes to stderr, and changes no exit code. */
+function printRemovalsResult(result: RemovalsSyncResult): void {
+  const { filesRead, filesUnread, problem, removals, stopped } = result;
+  print(
+    `OFAC removals loaded: ${count(removals)} removed entries in ${count(filesRead)} change files.`,
+  );
+  if (!problem && !stopped) return;
+  const unread = filesUnread > 0 ? ` ${count(filesUnread)} change files are still unread.` : '';
+  const why = problem ? ` ${problem}` : ' The load reached its time limit.';
+  process.stderr.write(
+    `Not every OFAC change file was read, so some removed entries may be missing.${unread}${why}\nThe lists are not affected, and the next \`sanctions-screening-mcp-server mirror refresh\` goes on from here.\n`,
+  );
+}
+
 const ACTIONS = {
   /**
-   * Both legs stream, so peak memory tracks the ingest batch, not the size of a source
+   * Every leg streams, so peak memory tracks the ingest batch, not the size of a source
    * document. A re-run over a populated mirror removes what each list no longer
-   * publishes, as a refresh does. A list that fails does not stop the GLEIF load, which
-   * is hours of work that depends on no list; the run still fails at the end, and
-   * `mirror refresh` then picks the list up. The exact-name index is built last; it is
+   * publishes, as a refresh does, and reads only the change files it has not read. A
+   * list that fails, or removals that can't be stored, do not stop the GLEIF load, which
+   * is hours of work that depends on neither; the run still fails at the end, and
+   * `mirror refresh` then picks them up. The exact-name index is built last; it is
    * the one strict resolution reads first.
    */
   init: ({ ctx, service }: MirrorRun) =>
     interruptible(INIT_HOURS, async (signal) => {
       print('Loading the sanctions and export-control lists…');
-      let listFailure: unknown;
+      const failures: unknown[] = [];
       try {
         printSanctionsResult(await service.syncSanctions('init', signal));
       } catch (error) {
         // Another process is writing this mirror, or the run was stopped.
         if (signal.aborted || (error instanceof McpError && error.data?.reason === 'sync_locked'))
           throw error;
-        listFailure = error;
-      }
-      if (process.env.SANCTIONS_INIT_SKIP_GLEIF === '1') {
-        if (listFailure) throw listFailure;
-        print('SANCTIONS_INIT_SKIP_GLEIF is set: GLEIF data was not loaded.');
-        return EXIT.ok;
-      }
-      if (listFailure) {
+        failures.push(error);
         process.stderr.write(
-          `Not every list loaded: ${describeFailure(listFailure)}\nContinuing with GLEIF. Run \`sanctions-screening-mcp-server mirror refresh\` afterwards to load the lists again.\n`,
+          `Not every list loaded: ${describeFailure(error)}\nContinuing with the rest. Run \`sanctions-screening-mcp-server mirror refresh\` afterwards to load the lists again.\n`,
         );
+      }
+      print(
+        'Loading the entries OFAC has removed from its lists. A first load can take 20 minutes…',
+      );
+      try {
+        printRemovalsResult(await syncOfacRemovals(service, signal, { context: ctx }));
+      } catch (error) {
+        if (signal.aborted) throw error;
+        failures.push(error);
+      }
+      const finish = (): number => {
+        if (failures.length > 1)
+          throw new AggregateError(failures, 'Several parts of the load failed.');
+        if (failures.length === 1) throw failures[0];
+        return EXIT.ok;
+      };
+      if (process.env.SANCTIONS_INIT_SKIP_GLEIF === '1') {
+        print('SANCTIONS_INIT_SKIP_GLEIF is set: GLEIF data was not loaded.');
+        return finish();
       }
       print('Loading the GLEIF golden copies…');
       const gleif = await loadGleifGoldenCopies(service, signal, ctx);
@@ -144,8 +176,7 @@ const ACTIONS = {
       print(
         `GLEIF loaded: ${count(gleif.entities)} entities, ${count(gleif.relationships)} relationships, ${count(gleif.exceptions)} reporting exceptions.`,
       );
-      if (listFailure) throw listFailure;
-      return EXIT.ok;
+      return finish();
     }),
 
   /**
@@ -154,12 +185,15 @@ const ACTIONS = {
    */
   refresh: ({ ctx, service }: MirrorRun) =>
     interruptible(REFRESH_HOURS, async (signal) => {
-      print('Refreshing the sanctions lists, then GLEIF…');
-      const { sanctions, gleif } = await refreshMirrors(service, signal, {
+      print(
+        "Refreshing the sanctions lists, OFAC's removed entries (a first load can take 20 minutes), then GLEIF…",
+      );
+      const { sanctions, removals, gleif } = await refreshMirrors(service, signal, {
         context: ctx,
         loadMissingExceptions: true,
       });
       printSanctionsResult(sanctions);
+      printRemovalsResult(removals);
       if (!gleif) {
         print('SANCTIONS_REFRESH_SKIP_GLEIF is set: GLEIF data was not refreshed.');
         return EXIT.ok;
@@ -188,14 +222,23 @@ const ACTIONS = {
       service.sanctionsReadiness(),
       service.leiReadiness(),
     ]);
-    const [checkpoint, alternateNames, exactNames, misspelledNames, entityStatus] =
-      await Promise.all([
-        service.gleifCheckpoint(),
-        service.leiNamesIndexed(),
-        service.leiExactNamesIndexed(),
-        service.leiFuzzyNamesIndexed(),
-        service.leiEntityStatusLoaded(),
-      ]);
+    const [
+      checkpoint,
+      alternateNames,
+      exactNames,
+      misspelledNames,
+      entityStatus,
+      removalCount,
+      removals,
+    ] = await Promise.all([
+      service.gleifCheckpoint(),
+      service.leiNamesIndexed(),
+      service.leiExactNamesIndexed(),
+      service.leiFuzzyNamesIndexed(),
+      service.leiEntityStatusLoaded(),
+      service.removalCount(),
+      service.removalCoverage(),
+    ]);
     const { lastRefresh } = sanctions;
     const harvests = new Map(sanctions.sources.map((source) => [source.code, source]));
     print(
@@ -217,6 +260,11 @@ const ACTIONS = {
           const withheld = harvest?.withheld ? `, ${count(harvest.withheld)} withheld` : '';
           return `  ${`${code}:`.padEnd(21)} ${count(recordCount)} records, harvested ${harvested}${published}${withheld}`;
         }),
+        `  ofacRemovals:         ${
+          removals.status === 'loaded'
+            ? `${count(removalCount)} entries, ${removals.coversFrom} to ${removals.coversThrough}, checked ${removals.lastCheckedAt}, ${count(removals.filesUnread)} files unread`
+            : 'not loaded'
+        }`,
         'gleif',
         `  ready:                ${lei.ready}`,
         `  completedAt:          ${lei.completedAt ?? 'never'}`,
@@ -253,13 +301,19 @@ const ACTIONS = {
       SOURCE_CODES.map((source) => service.staleDesignationIds(source, fixtureIds)),
     );
     const { entityCount } = await service.leiReadiness();
-    if (held.some((ids) => ids.length > 0) || entityCount > FIXTURE_LEI_ENTITIES.length) {
+    const removals = await service.removalCoverage();
+    if (
+      held.some((ids) => ids.length > 0) ||
+      entityCount > FIXTURE_LEI_ENTITIES.length ||
+      (removals.status === 'loaded' && removals.filesListed > FIXTURE_CHANGE_FILES.length)
+    ) {
       process.stderr.write(
         'This mirror holds real data, so nothing was seeded. Set SANCTIONS_MIRROR_PATH to a new file for a smoke test.\n',
       );
       return EXIT.failed;
     }
     await service.seedFixtures({
+      changeFiles: FIXTURE_CHANGE_FILES,
       designations: FIXTURE_DESIGNATIONS,
       leiEntities: FIXTURE_LEI_ENTITIES,
       leiRelationships: FIXTURE_LEI_RELATIONSHIPS,

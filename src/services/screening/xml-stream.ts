@@ -15,8 +15,9 @@
  * carries no same-named descendant. That flatness is what lets a text-level tag
  * scan stand in for a streaming parser. It holds for every source this server
  * reads: GLEIF `<LEIRecord>` / `<RelationshipRecord>`, OFAC `<Location>` /
- * `<IDRegDocument>` / `<DistinctParty>` / `<SanctionsEntry>` / `<sdnEntry>`, EU
- * `<sanctionEntity>`, UK `<Designation>`, and UN `<INDIVIDUAL>` / `<ENTITY>`.
+ * `<IDRegDocument>` / `<DistinctParty>` / `<SanctionsEntry>` / `<sdnEntry>` and the
+ * change files' `<entity>`, EU `<sanctionEntity>`, UK `<Designation>`, and UN
+ * `<INDIVIDUAL>` / `<ENTITY>`.
  * A name that only prefixes a record name (OFAC's `<LocationCountry>`,
  * `<LocationPart>`, `<IDRegDocumentReference>`) never matches it — see
  * {@link scanRecordFragments}.

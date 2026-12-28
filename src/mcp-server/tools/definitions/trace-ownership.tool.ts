@@ -35,8 +35,8 @@ import {
 import {
   alsoListedText,
   CrossReferenceScoreSchema,
-  CSL_ENTRY_ID_TEXT,
   crossReferencePointer,
+  ENTRY_ID_TEXT,
   EXCEPTIONS_LOAD_TEXT,
   entryRefText,
   GLEIF_NOT_LOADED_RECOVERY,
@@ -414,7 +414,7 @@ function parentLevelText(
 export const traceOwnershipTool = tool('sanctions_trace_ownership', {
   title: 'sanctions-screening-mcp-server: trace ownership',
   description:
-    "Trace a company's parents and subsidiaries from its LEI (sanctions_resolve_entity finds one), and with screenNodes screen each of them against the loaded sanctions and export-control lists. The links come from GLEIF and say which company consolidates another's accounts, with no percentages: they do not show who owns it, and siblings are not returned. Results come in pages of nodes, then edges, then boundaries: pass nextCursor as cursor, with the other inputs unchanged, while hasMore is true. Then start a new trace from each entry in boundaries, with its lei, direction, and depth; each names a branch this trace did not follow, because it is past depth or was reached only through an ultimate-parent link. Branches can overlap, so skip a lei and direction already traced. Read parentStatus before saying that a company has no parent: it can hold the reason the company gave GLEIF for naming none, or unknown. screenNodes screens the nodes of each page as sanctions_get_entity does: legal, other and transliterated names strict, never fuzzy, plus LEI and registration number, with up to ten hits a node. A hit is a candidate to verify, and no hit is not a clearance. This is a screening aid, not a compliance determination.",
+    "Trace a company's parents and subsidiaries from its LEI (sanctions_resolve_entity finds one), and with screenNodes screen each of them against every loaded list. The links come from GLEIF and say which company consolidates another's accounts, with no percentages: they do not show who owns it, and siblings are not returned. Results come in pages of nodes, then edges, then boundaries: pass nextCursor as cursor, with the other inputs unchanged, while hasMore is true. Then start a new trace from each entry in boundaries, with its lei, direction, and depth; each names a branch this trace did not follow, because it is past depth or was reached only through an ultimate-parent link. Branches can overlap, so skip a lei and direction already traced. Read parentStatus before saying that a company has no parent: it can hold the reason the company gave GLEIF for naming none, or unknown. screenNodes screens the nodes of each page as sanctions_get_entity does: legal, other and transliterated names strict, never fuzzy, plus LEI and registration number, with up to ten hits a node. Entries OFAC has removed are not shown: screen the name with sanctions_screen_name to look for them. A hit is a candidate to verify, and no hit is not a clearance. This is a screening aid, not a compliance determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { maxDepth: 'depth', max_depth: 'depth' },
   input: z.object({
@@ -535,7 +535,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
                     sourceEntryId: z
                       .string()
                       .describe(
-                        `Source entry ID — pass to sanctions_get_designation. ${CSL_ENTRY_ID_TEXT}`,
+                        `Source entry ID — pass to sanctions_get_designation. ${ENTRY_ID_TEXT}`,
                       ),
                     sources: HitSourcesSchema,
                     primaryName: z.string().describe('Primary published name of the designation.'),

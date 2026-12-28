@@ -1156,6 +1156,23 @@ describe('pre-index fuzzy pass — a bounded number of LIKE scans (#71)', () => 
     expect(res.matches).toMatchObject([{ lei: lei('BP'), matchedName: 'BP Holdings', score: 1 }]);
   });
 
+  it('keeps a dotted acronym first where nothing can tell whether the word beside it is rare', async () => {
+    await svc.ingestLeiEntities([
+      // Its LEI sorts first, so a tie would put it ahead.
+      { lei: lei('A'), legalName: 'Quindle Ltd', otherNames: [] },
+      { lei: lei('BP'), legalName: 'BP Holdings', otherNames: [] },
+    ]);
+    const names = (matches: { matchedName: string }[]) => matches.map((m) => m.matchedName);
+    const { res } = await fuzzyScans('B.P. Quindle');
+    expect(names(res.matches)).toEqual(['BP Holdings', 'Quindle Ltd']);
+    // Once the names are indexed, few are known to hold the word.
+    await svc.indexLeiFuzzyNames();
+    await svc.markLeiReady(1, undefined, { namesIndexed: true });
+    const indexed = await resolve({ query: 'B.P. Quindle', matchMode: 'fuzzy' });
+    expect(indexed.alternateNamesIndexed).toBe(true);
+    expect(names(indexed.matches)).toEqual(['Quindle Ltd', 'BP Holdings']);
+  });
+
   it('scans every own-word prefix of a query within the cap and pools as before', async () => {
     const { res, scans } = await fuzzyScans('Vexmira Quindel Jarnwik');
     expect(scans).toEqual(['%vex%', '%qui%', '%jar%']);

@@ -14,13 +14,14 @@
 
 import { vi } from 'vitest';
 import { DEFAULT_SOURCE_URLS } from '@/config/server-config.js';
-import type { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import { parseEu, parseOfac, parseUk, parseUn } from '@/services/screening/sanctions-ingest.js';
 import type { NormalizedDesignation, SourceCode } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
 import { cslDocument } from './_csl-fixture.js';
+import { DOCUMENT_BODIES } from './_documents/all.js';
 
-type XmlSource = Exclude<SourceCode, (typeof CSL_SOURCE_CODES)[number]>;
+/** The lists published as one large XML document. */
+export type XmlSource = Extract<SourceCode, 'ofac_sdn' | 'ofac_consolidated' | 'eu' | 'uk' | 'un'>;
 
 /** An EIP-55 mixed-case Ethereum address (the checksum example from EIP-55). */
 export const ETH_CHECKSUMMED = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
@@ -149,13 +150,14 @@ const URLS: Record<XmlSource, string> = {
  * with `overrides` replacing some. Undo with `vi.unstubAllGlobals()`.
  */
 export function serveLookupCorpus(overrides: Partial<Record<SourceCode, string>> = {}): void {
-  const bodies = new Map(
+  const bodies = new Map<string, string>(
     (Object.keys(URLS) as XmlSource[]).map((source) => [
       URLS[source],
       overrides[source] ?? LOOKUP_DOCUMENTS[source],
     ]),
   );
   bodies.set(DEFAULT_SOURCE_URLS.csl, cslDocument());
+  for (const [url, body] of DOCUMENT_BODIES) bodies.set(url, body);
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string | URL | Request) => {

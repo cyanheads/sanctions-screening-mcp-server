@@ -19,6 +19,7 @@ import { doubleMetaphone } from '@/services/screening/text-matching.js';
 import {
   type NormalizedDesignation,
   type NormalizedLeiEntity,
+  neededToScreen,
   type ScreeningHit,
   SOURCE_CODES,
   type SourceCode,
@@ -276,6 +277,38 @@ describe('screenName — legal-form spellings (issue #90)', () => {
     expect(res.fuzzySources).toEqual(
       SOURCE_CODES.filter((code) => code !== 'ofac_sdn' && code !== 'bis_el'),
     );
+  });
+
+  it('searches the lists a screen needs in full when only another list has a strict hit', async () => {
+    // Canada prints an acronym beside the name that OFAC lists without it.
+    await svc.ingestDesignations([
+      withAliases('ca', 'MGE-1', 'Myanma Gems Enterprise (MGE)', []),
+      withAliases('ofac_sdn', '31651', 'Myanma Gems Enterprise', []),
+      withAliases('mdb_debarred', 'MGE-2', 'Myanma Gems Traders', []),
+    ]);
+    const screen = (query: string, sources: SourceCode[] = []) =>
+      svc.screenName({ ...screenDefaults, query, sources }, ctx);
+    const res = await screen('Myanma Gems Enterprise (MGE)');
+    expect(rows(res.hits)).toEqual([
+      'ca:MGE-1 exact Myanma Gems Enterprise (MGE)',
+      'ofac_sdn:31651 approximate Myanma Gems Enterprise',
+    ]);
+    // `mdb_debarred` was completed, not searched in full, so the mode stays strict.
+    expect(res.modeUsed).toBe('strict');
+    expect(res.fuzzySources).toEqual(SOURCE_CODES.filter((code) => code !== 'ca'));
+    expect(res.totalAvailableBasis).toBe('lower_bound');
+
+    // What the needed lists answer does not depend on the others.
+    const alone = await screen('Myanma Gems Enterprise (MGE)', SOURCE_CODES.filter(neededToScreen));
+    expect(alone.modeUsed).toBe('fuzzy');
+    expect(rows(alone.hits)).toEqual(['ofac_sdn:31651 approximate Myanma Gems Enterprise']);
+
+    // A strict hit on a needed list completes every other list, `ca` included.
+    const listed = await screen('Myanma Gems Enterprise');
+    expect(rows(listed.hits)).toEqual([
+      'ofac_sdn:31651 exact Myanma Gems Enterprise',
+      'ca:MGE-1 strong Myanma Gems Enterprise (MGE)',
+    ]);
   });
 
   it('groups an OFAC party whose two records spell the form differently into one hit naming both lists', async () => {
@@ -3666,6 +3699,12 @@ describe('per-list strict→fuzzy completion (issue #59)', () => {
         'bis_meu',
         'state_dtc',
         'state_acn',
+        'eu_833',
+        'ca',
+        'dhs_uflpa',
+        'dod_1260h',
+        'fincen_sm',
+        'mdb_debarred',
       ],
       totalAvailable: 3,
       totalAvailableBasis: 'lower_bound',
@@ -3743,6 +3782,12 @@ describe('per-list strict→fuzzy completion (issue #59)', () => {
       'bis_meu',
       'state_dtc',
       'state_acn',
+      'eu_833',
+      'ca',
+      'dhs_uflpa',
+      'dod_1260h',
+      'fincen_sm',
+      'mdb_debarred',
     ]);
     expect(ids(res.hits)).toEqual(['ofac_sdn:GRP-59', 'eu:POU-1', 'uk:PUT-UK']);
   });

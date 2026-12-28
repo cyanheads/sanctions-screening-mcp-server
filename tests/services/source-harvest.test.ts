@@ -10,6 +10,7 @@
 import type { SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SOURCE_URLS } from '@/config/server-config.js';
+import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
 import { SOURCE_HARVEST_TABLE } from '@/services/screening/schema.js';
 import {
   buildScreeningService,
@@ -41,7 +42,21 @@ import {
 import { freshService, holdRebuild, type SeededService } from './_helpers.js';
 import { serveLookupCorpus } from './_lookup-corpus.js';
 
-const CSL = ['bis_el', 'bis_dpl', 'bis_uvl', 'bis_meu', 'state_dtc', 'state_acn'] as const;
+/** Every list harvested after the UN's, in order. */
+const AFTER_UN = [
+  'bis_el',
+  'bis_dpl',
+  'bis_uvl',
+  'bis_meu',
+  'state_dtc',
+  'state_acn',
+  'eu_833',
+  'ca',
+  'dhs_uflpa',
+  'dod_1260h',
+  'fincen_sm',
+  'mdb_debarred',
+] as const;
 
 let harness: SeededService | undefined;
 afterEach(async () => {
@@ -153,11 +168,11 @@ describe('harvestStates — which lists the last refresh left behind', () => {
     await record(service, DAY_2, 'error', harvested(DAY_2, reached));
 
     expect(await standings(service)).toMatchObject({
-      behind: ['uk', 'un', ...CSL],
+      behind: ['uk', 'un', ...AFTER_UN],
       current: [...reached],
     });
     expect(await notices(service)).toEqual([
-      'uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, and state_acn were last harvested 2026-12-01 and their latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.',
+      'uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, state_acn, eu_833, ca, dhs_uflpa, dod_1260h, fincen_sm, and mdb_debarred were last harvested 2026-12-01 and their latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.',
     ]);
   });
 
@@ -197,7 +212,7 @@ describe('harvestStates — which lists the last refresh left behind', () => {
     await record(service, DAY_2, 'error', [...harvested(DAY_2, reached), ...failed('eu')]);
     await begin(service, DAY_3);
     expect(await standings(service)).toMatchObject({
-      behind: ['eu', 'uk', 'un', ...CSL],
+      behind: ['eu', 'uk', 'un', ...AFTER_UN],
       current: [...reached],
     });
 
@@ -261,6 +276,23 @@ describe('harvestStates — lists with no recorded harvest, or nothing stored', 
     ]);
     // Nothing stored lacks nothing: no field is missing from entries that do not exist.
     expect(await parserNotices(service)).toEqual([]);
+  });
+
+  it('keeps the last harvest of a list that a release without it completed a refresh past', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', harvested(DAY_1));
+    // 0.9.1, after a rollback: it records the eleven lists it knows, and the run completes.
+    const known = SOURCE_CODES.slice(0, SOURCE_CODES.indexOf('eu_833'));
+    await record(service, DAY_2, 'complete', harvested(DAY_2, known));
+
+    expect(await notices(service, ['ofac_sdn', 'ca', 'mdb_debarred'])).toEqual([
+      'ca and mdb_debarred were last harvested 2026-12-01 and their latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.',
+    ]);
+    const { sources } = await service.sanctionsReadiness();
+    expect(sources.find(({ code }) => code === 'ca')?.lastHarvestedAt).toBe(DAY_1.end);
+
+    await record(service, DAY_3, 'complete', harvested(DAY_3));
+    expect(await notices(service)).toEqual([]);
   });
 
   it('drops the records an earlier release left stale by completing a refresh it recorded nothing of', async () => {
@@ -433,7 +465,7 @@ describe('harvestStates — after the real sync', () => {
     });
     expect(await sync(service, stop.signal)).toBeDefined();
     expect(await standings(service)).toEqual({
-      behind: ['uk', 'un', ...CSL],
+      behind: ['uk', 'un', ...AFTER_UN],
       current: ['ofac_sdn', 'ofac_consolidated', 'eu'],
       not_stored: [],
       unrecorded: [],
@@ -448,10 +480,10 @@ describe('harvestStates — after the real sync', () => {
     const run = sync(service);
     await held;
     // Every list has been read again, and none of it is served yet.
-    expect((await standings(service)).behind).toEqual(['uk', 'un', ...CSL]);
+    expect((await standings(service)).behind).toEqual(['uk', 'un', ...AFTER_UN]);
     release();
     expect((await run)?.message).toMatch(/Sanctions harvest failed for bis_el/);
-    expect((await standings(service)).behind).toEqual([...CSL]);
+    expect((await standings(service)).behind).toEqual([...CSL_SOURCE_CODES]);
 
     serveLookupCorpus();
     expect(await sync(service)).toBeUndefined();
