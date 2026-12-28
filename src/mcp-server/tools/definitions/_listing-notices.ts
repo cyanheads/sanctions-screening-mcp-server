@@ -83,7 +83,8 @@ function unpublishedProgram(
 /**
  * The longer published programs that hold `program` as whole words, which a filter
  * on it does not match. One list's name for a program can be a word of another's:
- * `Russia` is Canada's, `RUSSIA-EO14024` OFAC's.
+ * `Russia` is Canada's, `RUSSIA-EO14024` OFAC's. Each count is of every entry with the
+ * longer program, one that carries both and is on the page included.
  */
 function longerPrograms(program: string, { containing, equal }: ProgramReading): string[] {
   const asked = fold(program);
@@ -95,7 +96,7 @@ function longerPrograms(program: string, { containing, equal }: ProgramReading):
   });
   if (equal.length === 0 || longer.length === 0) return [];
   return [
-    `"${program}" is a program of its own on ${and.format(equal.map(({ source }) => source))}. Entries that carry only these longer ones are left out: ${programsText(longer)}. Pass one of them to list its entries.`,
+    `"${program}" is a program of its own on ${and.format(equal.map(({ source }) => source))}. It does not match these longer ones, each with the stored entries that carry it: ${programsText(longer)}. Pass one of them to list its entries.`,
   ];
 }
 

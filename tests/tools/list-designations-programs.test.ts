@@ -86,7 +86,7 @@ describe('sanctions_list_designations program filter', () => {
       entry('ofac_sdn', '3', 'BELARUS', '2006-06-19'),
       entry('ofac_sdn', '4', 'BELARUS-EO14038', '2021-08-09'),
     ]);
-    const left = `"Russia" is a program of its own on ca. Entries that carry only these longer ones are left out: ofac_sdn: "RUSSIA-EO14024" (2); uk: "${RUSSIA}" (2). Pass one of them to list its entries.`;
+    const left = `"Russia" is a program of its own on ca. It does not match these longer ones, each with the stored entries that carry it: ofac_sdn: "RUSSIA-EO14024" (2); uk: "${RUSSIA}" (2). Pass one of them to list its entries.`;
     const matched = await list({ program: 'Russia' });
     expect(matched.ids).toEqual(['ca:russia-1', 'ca:russia-2']);
     expect(matched.notice).toContain(left);
@@ -98,12 +98,29 @@ describe('sanctions_list_designations program filter', () => {
 
     // On the list that has the whole program, too.
     expect((await list({ sources: ['ofac_sdn'], program: 'belarus' })).notice).toBe(
-      '"belarus" is a program of its own on ofac_sdn. Entries that carry only these longer ones are left out: ofac_sdn: "BELARUS-EO14038" (1). Pass one of them to list its entries.',
+      '"belarus" is a program of its own on ofac_sdn. It does not match these longer ones, each with the stored entries that carry it: ofac_sdn: "BELARUS-EO14038" (1). Pass one of them to list its entries.',
     );
     // Part of a word is another program: UKR is not UKRAINE-EO13662.
     await seeded.service.ingestDesignations([entry('eu', 'U1', 'UKR', '2014-03-17')]);
     expect((await list({ program: 'UKR' })).notice ?? '').not.toContain('UKRAINE-EO13662');
     expect((await list({ sources: ['ca'], program: 'Russia' })).notice).toBeUndefined();
+  });
+
+  it('counts every entry that carries a longer program, one the page lists for carrying both included', async () => {
+    await seeded.service.ingestDesignations([
+      entry('ofac_sdn', '3', 'BELARUS', '2006-06-19'),
+      entry('ofac_sdn', '4', 'BELARUS, BELARUS-EO14038', '2021-08-09'),
+      entry('ofac_sdn', '5', 'BELARUS-EO14038', '2021-08-09'),
+    ]);
+    const { ids, notice, text } = await list({ sources: ['ofac_sdn'], program: 'BELARUS' });
+    expect(ids).toEqual(['ofac_sdn:3', 'ofac_sdn:4']);
+    expect(notice).toBe(
+      '"BELARUS" is a program of its own on ofac_sdn. It does not match these longer ones, each with the stored entries that carry it: ofac_sdn: "BELARUS-EO14038" (2). Pass one of them to list its entries.',
+    );
+    expect(readBlocks(text).map((block) => block.text)).toContain(notice);
+    // The count is of what passing the longer one lists.
+    const longer = await list({ sources: ['ofac_sdn'], program: 'BELARUS-EO14038' });
+    expect(longer.ids).toEqual(['ofac_sdn:4', 'ofac_sdn:5']);
   });
 
   it('lists every value of the selected lists when none contains the text', async () => {
