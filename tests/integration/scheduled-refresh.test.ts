@@ -106,7 +106,7 @@ beforeEach(async () => {
     const path = req.url ?? '';
     requested.push(path);
     const document = DOCUMENT_FEEDS.get(path.split('?')[0] as string);
-    if (document) {
+    if (typeof document === 'function') {
       document(res);
       return;
     }
