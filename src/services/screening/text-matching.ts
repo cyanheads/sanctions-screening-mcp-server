@@ -12,6 +12,17 @@
 /** Runs of combining marks (`\p{M}`), stripped by {@link fold}. */
 const COMBINING_MARKS = /\p{M}+/gu;
 
+/** A run of combining marks past the thirty that Unicode's Stream-Safe Text Format allows. */
+const LONG_MARK_RUN = /(\p{M}{30})\p{M}+/gu;
+
+/**
+ * `text` in NFKC, for a reader that keeps the marks {@link fold} strips. No published
+ * value stacks more than thirty marks on one letter, so a longer run is cut there first.
+ */
+export function compatibilityText(text: string): string {
+  return text.replace(LONG_MARK_RUN, '$1').normalize('NFKC');
+}
+
 /**
  * Runs {@link fold} collapses to one space: anything outside `[\p{L}\p{N}]`, plus
  * the Spacing Modifier Letters block (U+02B0–U+02FF). What survives NFKD in that

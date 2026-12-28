@@ -9,6 +9,7 @@
  */
 
 import { type LabelledNumber, labelledNumber } from '@/services/screening/labelled-number.js';
+import { compatibilityText } from '@/services/screening/text-matching.js';
 import type { IdentifierRecord } from '@/services/screening/types.js';
 
 /** The identifier categories a caller can restrict a lookup to. */
@@ -122,7 +123,7 @@ const SEPARATORS = /[\s./,:#()+\p{Pd}\u{2212}\p{Cc}\p{Cf}\p{Default_Ignorable_Co
 
 /** NFKC, uppercase, and {@link SEPARATORS} dropped — the key for every category but wallets. */
 function foldIdentifier(value: string): string {
-  return value.normalize('NFKC').toUpperCase().replace(SEPARATORS, '');
+  return compatibilityText(value).toUpperCase().replace(SEPARATORS, '');
 }
 
 /** A single-case string — bech32 and cashaddr are invalid in mixed case. */
@@ -137,7 +138,7 @@ function singleCase(value: string): boolean {
  * legacy BTC, TRX, SOL, XMR, …) is case-significant and compares exactly.
  */
 function walletKey(value: string): string {
-  const compact = value.normalize('NFKC').replace(SEPARATORS, '');
+  const compact = compatibilityText(value).replace(SEPARATORS, '');
   if (/^0x[0-9a-f]+$/iu.test(compact)) return compact.toLowerCase();
   if (/^(?:bc|ltc|bnb)1[02-9ac-hj-np-z]+$/iu.test(compact) && singleCase(compact)) {
     return compact.toLowerCase();

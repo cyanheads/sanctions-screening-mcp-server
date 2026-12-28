@@ -12,6 +12,8 @@ import {
   identifierProbes,
   publishedKeys,
 } from '@/services/screening/identifier-matching.js';
+import { labelledNumber } from '@/services/screening/labelled-number.js';
+import { expectLinearTime } from './_linear-time.js';
 
 /** The category of a published label, over a value that names none unless one is given. */
 const identifierCategory = (label: string, value = 'X1') => publishedKeys(label, value).category;
@@ -250,6 +252,37 @@ describe('identifier normalization CPU', () => {
       expect(Math.min(...samples.map(({ large }) => large))).toBeLessThan(100_000);
       expect(Math.min(...samples.map(({ growth }) => growth))).toBeLessThan(256);
     }
+  });
+});
+
+describe('keys of text as long as a caller makes it', () => {
+  const shapes: [label: string, make: (n: number) => string][] = [
+    ['accented text', (n) => `a${'\u0316\u0301'.repeat(n / 2)}`],
+    ['accented text after a wallet prefix', (n) => `0x1${'\u0316\u0301'.repeat(n / 2)}`],
+    ['full-width digits', (n) => '１'.repeat(n)],
+  ];
+  const reads: [name: string, read: (text: string) => unknown][] = [
+    ['identifierProbes', (text) => identifierProbes(text, 'any')],
+    ['publishedKeys', (text) => publishedKeys('Digital Currency Address - ETH', text)],
+    ['labelledNumber', labelledNumber],
+  ];
+
+  const cases = reads.flatMap(([name, read]) =>
+    shapes.map(([label, make]) => ({ label, make, name, read })),
+  );
+
+  it.each(cases)(
+    '$name grows linearly on $label',
+    async ({ make, read }) => {
+      await expectLinearTime(read, make, 80_000, 1_000);
+    },
+    0,
+  );
+
+  it('keeps every mark a published value carries', () => {
+    const key = (value: string) => publishedKeys('Registration Number', value).key;
+    expect(key('E\u0301-12')).toEqual(key('É12'));
+    expect(key('Е\u0308 12')).not.toEqual(key('Е12'));
   });
 });
 

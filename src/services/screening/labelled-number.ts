@@ -12,6 +12,8 @@
  * @module services/screening/labelled-number
  */
 
+import { compatibilityText } from '@/services/screening/text-matching.js';
+
 /** A value's number, without its label. */
 export interface LabelledNumber {
   /** The identifier category the label itself names, when it names one. */
@@ -311,10 +313,7 @@ function aroundDigits(text: string, split: boolean): LabelledNumber | undefined 
  */
 export function labelledNumber(value: string): LabelledNumber | undefined {
   // `№` and `º` are spelled out first: NFKC would make `Nº155` read `No155`, letters and all.
-  const text = value
-    .replace(/№/gu, 'N°')
-    .replace(/º/gu, '°')
-    .normalize('NFKC')
+  const text = compatibilityText(value.replace(/№/gu, 'N°').replace(/º/gu, '°'))
     .replace(INVISIBLE, '')
     .trim();
   const undated = withoutDateRemark(text);
