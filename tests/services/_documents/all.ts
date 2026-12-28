@@ -82,7 +82,7 @@ export function documentEnv(base: string): Record<string, string> {
  * section 1260H notices names each notice's full address, which is moved to the
  * stand-in as well.
  */
-export const DOCUMENT_FEEDS: Record<string, (res: ServerResponse) => void> = Object.fromEntries(
+export const DOCUMENT_FEEDS: ReadonlyMap<string, (res: ServerResponse) => void> = new Map(
   [...DOCUMENT_BODIES].map(([address, body]) => [
     new URL(address).pathname,
     (res: ServerResponse) => {

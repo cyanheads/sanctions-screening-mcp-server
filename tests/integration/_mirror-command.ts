@@ -52,7 +52,7 @@ const LISTS: Record<string, { body: string; env: string }> = {
 /** The documents a stand-in serves, by path: each list, and OFAC's change archive with one removal in it. */
 export const LIST_BODIES: Record<string, Body> = {
   ...Object.fromEntries(Object.entries(LISTS).map(([path, { body }]) => [path, body])),
-  ...DOCUMENT_FEEDS,
+  ...Object.fromEntries(DOCUMENT_FEEDS),
   ...archiveBodies(632, changeFileXml('2025-03-21', TORNADO_CASH)),
 };
 
