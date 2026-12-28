@@ -302,14 +302,26 @@ describe('matchMode and mode input alias (issue #104)', () => {
   );
 
   it.each(TOOL_CASES)(
-    'rejects uppercase MODE as an unrecognized key on %s',
+    'reads mode in another case as matchMode, and refuses it beside matchMode on %s',
     async (_label, tool, name) => {
-      const result = await runToolContract(tool, { name, MODE: 'fuzzy' } as never);
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
+      const canonical = await runToolContract(tool, { name, matchMode: 'fuzzy' });
+      const aliased = await runToolContract(tool, { name, MODE: 'fuzzy' } as never);
+      expect(aliased.isError).toBeFalsy();
+      expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+      expect(aliased.content).toEqual(canonical.content);
+
+      const both = await runToolContract(tool, {
+        name,
+        MODE: 'fuzzy',
+        matchMode: 'strict',
+      } as never);
+      expect(both.isError).toBe(true);
+      expect(both.structuredContent).toMatchObject({
         error: {
-          message: expect.stringContaining('MODE'),
-          data: { reason: 'invalid_arguments' },
+          data: {
+            reason: 'invalid_arguments',
+            recovery: { hint: 'MODE is an alias of matchMode; send one of them, not both.' },
+          },
         },
       });
     },

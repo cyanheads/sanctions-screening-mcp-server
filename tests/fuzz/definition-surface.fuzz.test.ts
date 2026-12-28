@@ -88,12 +88,7 @@ describe('definition surface fuzz (seeded mirror)', () => {
   });
 
   it.each(resources)('%s survives schema-derived and adversarial params', async (_uri, res) => {
-    // `fuzzResource` does not forward the definition's own `errors[]` into its
-    // mock context the way `fuzzTool` does, so a `ctx.fail` throw would surface
-    // as `TypeError: ctx.fail is not a function` and be filed as a crash.
-    // Passing the contract through `options.ctx` restores the typed `fail`.
-    // Tracked by cyanheads/mcp-ts-core#350.
-    const report = await fuzzResource(res, { ...FUZZ, ctx: { errors: res.errors } });
+    const report = await fuzzResource(res, FUZZ);
     expect(report.crashes).toHaveLength(0);
     expect(report.leaks).toHaveLength(0);
     expect(report.prototypePollution).toBe(false);
