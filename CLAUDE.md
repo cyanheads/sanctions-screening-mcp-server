@@ -73,7 +73,7 @@ Read the closest existing file before you write a new one. Paths are under `src/
 
 ### Settings
 
-- **A new variable** goes in `ServerConfigSchema` and in the name map passed to `parseEnvConfig`, which makes errors name the variable. Then add it to `.env.example`, the README table, and the manifests ([Bundling](#bundling)). `SANCTIONS_INIT_SKIP_GLEIF` and `SANCTIONS_REFRESH_SKIP_GLEIF` are the exceptions: they are read where they are used, and only `1` turns them on.
+- **A new variable** goes in `ServerConfigSchema` and in the name map passed to `parseEnvConfig`, which makes errors name the variable. Then add it to `.env.example`, the README table, and the manifests ([Bundling](#bundling)); a source address goes in the first two only. `SANCTIONS_INIT_SKIP_GLEIF` and `SANCTIONS_REFRESH_SKIP_GLEIF` are the exceptions: they are read where they are used, and only `1` turns them on.
 - **Every source has a URL override** in `ServerConfigSchema`. Those of `ca`, `dhs_uflpa`, `fincen_sm`, and `mdb_debarred` also take a `file:` address, which `sanctions_list_sources` reports as the publisher's own (`sourceUrls()`). `eu_833` has a base URL, and the 1260H search only names the notices to fetch, so one saved file replaces neither.
 - **Booleans use `z.stringbool()`.** `z.coerce.boolean()` reads `"false"` as true.
 - **Call `getServerConfig()` from `setup()` or a command, never while a module loads.** A bad value then prints the framework's startup message instead of a stack trace.
@@ -250,7 +250,7 @@ The `mirror:*` scripts run `dist/index.js mirror <action>`, so rebuild first aft
 `bun run bundle` builds the `.mcpb` for Claude Desktop, and `scripts/clean-mcpb.ts` strips what the bundle does not need. `lint:packaging` checks the result.
 
 - **A new root path used only in development** needs a line in `.mcpbignore` that starts with `/`. Without it, the pattern also strips files inside `node_modules/`.
-- **A new environment variable** for the stdio server goes in both `server.json` (`environmentVariables[]`) and `manifest.json` (`mcp_config.env` and `user_config`). Wire it as `"X": "${user_config.X}"`: the host fills in nothing else, so `"${X}"` reaches the server as that text. An optional string option needs `"default": ""`.
+- **A new environment variable** for the stdio server, unless it is a source address, goes in both `server.json` (`environmentVariables[]`) and `manifest.json` (`mcp_config.env` and `user_config`). Wire it as `"X": "${user_config.X}"`: the host fills in nothing else, so `"${X}"` reaches the server as that text. An optional string option needs `"default": ""`.
 - **The plugin manifests carry it too.** `.claude-plugin/plugin.json` declares it under `userConfig` and references it from `env`. `.codex-plugin/mcp.json` lists it in `env_vars`. Never write `"KEY": ""` in either `env`, because an empty value replaces the one the user exported.
 - **Root `plugin.json` and `mcp.json` take no user variables and no extra top-level fields.** Codex gets them through `.codex-plugin/mcp.json`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`.
 - **Manifest metadata comes from `package.json`:** version, description, author, repository, license, and keywords. The display name is the repo name, never the npm scope.

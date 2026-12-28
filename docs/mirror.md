@@ -66,7 +66,7 @@ If another process is already refreshing the lists, `mirror refresh` fails witho
 | An OFAC, EU, UK, UN, BIS, or State list failed during the first `init` | GLEIF still loads, but no list can be searched until all of these have loaded. The command exits with 1 | Run `refresh`, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF |
 | `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` failed during the first `init` | The other lists can be screened, and results name the missing one. The command exits with 1 | Run `refresh` again |
 | A page, notice, or file of one of those six changed its layout | The list keeps its old entries until a release reads the new layout. `sanctionsAsOf` does not move for any list, while each other list's `lastHarvestedAt` does | Upgrade the server when a release covers it |
-| OFAC's change archive could not be read | The lists are current. Results over an OFAC list say what is missing. The command still exits with 0 | Run `refresh` again, or wait for the schedule |
+| OFAC's change archive could not be read | The lists are current. Screens and failed lookups over an OFAC list say that removals are missing or behind. The command still exits with 0 | Run `refresh` again, or wait for the schedule |
 | The log warns that a removal was withheld | The new document dropped more than half of a list, so nothing was removed from it. It still counts as refreshed, and every result over it says that a match may be a party no longer listed | Check the source URL and the document. If the delisting is real, [reload the lists](#reload-the-lists-from-nothing) |
 | GLEIF failed part way | `leiAsOf` has not moved | Run `refresh` again; it starts from the same point |
 | `refresh` says GLEIF cannot be caught up from delta files | GLEIF is unchanged. The last load is more than a month old, or was never recorded | Run `init` |
@@ -82,7 +82,7 @@ If another process is already refreshing the lists, `mirror refresh` fails witho
 
 After any upgrade, run `mirror refresh` once. The first start upgrades the files in place, which takes seconds. Fields that a new version reads from the lists arrive only with a refresh. A refresh without a failure covers every version below except where `init` is named.
 
-**From 0.9.1 or earlier**, run `refresh` once. Until then the `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` lists and OFAC's removals are not loaded, and results say so. The existing files open without a reload. To be able to [go back](#rolling-back), stop the server and copy `sanctions.db` before that refresh.
+**From 0.9.1 or earlier**, run `refresh` once. Until then the `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` lists and OFAC's removals are not loaded, and screens say so. The existing files open without a reload. To be able to [go back](#rolling-back), stop the server before that refresh and copy `sanctions.db`, with the `sanctions.db-wal` file beside it when that is not empty.
 
 **From 0.8.2 or earlier**
 
@@ -126,7 +126,7 @@ After any upgrade, run `mirror refresh` once. The first start upgrades the files
 
 An earlier release opens a mirror this one wrote, and ignores OFAC's removals. Four things need attention:
 
-- **Lists the earlier release does not know.** 0.9.1 and earlier fail every request whose answer holds an entry of `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred`: the tool returns an output schema error. Its own `refresh` does not remove those entries. Stop the server, then put back a copy of `sanctions.db` made before the upgrade and delete the `-wal` and `-shm` files beside it, or [reload the lists](#reload-the-lists-from-nothing) with the earlier release.
+- **Lists the earlier release does not know.** 0.9.1 and earlier fail every request whose answer holds an entry of `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred`: the tool returns an output schema error. Its own `refresh` does not remove those entries. Stop the server and delete `sanctions.db` with the `-wal` and `-shm` files beside it. Then put back the copy made before the upgrade, with its `-wal` file if you copied one, or [reload the lists](#reload-the-lists-from-nothing) with the earlier release.
 - **Location.** 0.8.2 and earlier look in `./data/sanctions.db`, so set `SANCTIONS_MIRROR_PATH` before you go back.
 - **Two releases on one file.** Each can rebuild the indexes the other built, which is slow. A server on 0.8.1 or earlier does not notice, and can miss identifier matches until it restarts. Run one release at a time.
 - **Data the earlier release refreshes.** It stores only the fields it knows.

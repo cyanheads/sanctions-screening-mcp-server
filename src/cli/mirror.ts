@@ -50,7 +50,7 @@ const INIT_HOURS = 8;
 
 const USAGE = `Usage: sanctions-screening-mcp-server mirror <init|refresh|verify|seed>
 
-  init     Load every sanctions and export-control list and the entries OFAC has removed from its own, then the GLEIF company data. GLEIF takes hours and several GB of disk; SANCTIONS_INIT_SKIP_GLEIF=1 leaves it out. An interrupted run starts over, except for OFAC's removed entries, which go on where they stopped.
+  init     Load every list and the entries OFAC has removed from its own, then the GLEIF company data. GLEIF takes hours and several GB of disk; SANCTIONS_INIT_SKIP_GLEIF=1 leaves it out. An interrupted run starts over, except for OFAC's removed entries, which go on where they stopped.
   refresh  Reload the lists, read what OFAC has removed since, and apply the GLEIF changes published since the last load. SANCTIONS_REFRESH_SKIP_GLEIF=1 leaves GLEIF out.
   verify   Report what is loaded and how current it is. Exits 1 when no sanctions data has finished loading.
   seed     Load a few invented records for a smoke test. Refuses a mirror that holds real data.

@@ -219,7 +219,7 @@ For other clients, add this to the MCP config file:
 }
 ```
 
-`SANCTIONS_INIT_SKIP_GLEIF=1` loads the lists and OFAC's removals without GLEIF, which is enough to screen names and identifiers. The three company tools (`sanctions_resolve_entity`, `sanctions_get_entity`, `sanctions_trace_ownership`) also need GLEIF: run `mirror init` without the variable, and expect hours and several gigabytes of disk. For updates, Docker, or a source build, see [Running the server](#running-the-server).
+`SANCTIONS_INIT_SKIP_GLEIF=1` loads the lists and OFAC's removals without GLEIF, which is enough to screen names and identifiers. This first load can take about 20 minutes, because of OFAC's removals. The three company tools (`sanctions_resolve_entity`, `sanctions_get_entity`, `sanctions_trace_ownership`) also need GLEIF: run `mirror init` without the variable, and expect hours and several gigabytes of disk. For updates, Docker, or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 

@@ -357,9 +357,13 @@ Together they hold tens of thousands of entries, few enough to read again each t
 
 The Defense Department publishes no data file. The list is the newest annual notice with every later notice about it applied in order, same-day notices in document order. A notice about the list, a paragraph, or a footnote that the reader does not know fails the list, because any of them could change who is listed.
 
+One printed name is corrected before it is stored, and only where the text is exactly this (`RUN_TOGETHER` in `dod-1260h-ingest.ts`): `COMAC America Corporation Shanghai Aircraft Design and Research Institute` is two subsidiaries with no comma between them, and each becomes an entry. No rule could divide such names, because `China South Industries Group Corporation No. 59 Research Institute Co., Ltd.` is one company.
+
 ### An unknown FinCEN row is loaded
 
 The table does not mark which rows are countries or classes of transactions, so the known ones are named in `fincen-ingest.ts`. Any other row loads with type `unknown`: an extra entry does less harm than a missed bank.
+
+One published name is corrected before it is stored, and only where the cell is exactly this text (`CORRECTED_NAMES` in `fincen-ingest.ts`): `Institución de Banca Multiple (Intercam)` leaves out the bank's own name. It is stored as `Intercam Banco S.A., Institución de Banca Multiple`, the name in the order its row links to (Federal Register 2025-11990), with `Intercam` as another name and the published cell in the remarks.
 
 ### The EU text is asked for at its own address
 
@@ -399,7 +403,7 @@ SQLite writes are synchronous and would block the server's event loop. WAL mode 
 
 The lists say nothing of an entry once it is gone. OFAC's change files do: `action="remove"` on an `<entity>` means the entry left every OFAC list, and the element holds its record. The same attribute on one of its lists, names, or other values is a change to a listed entry and not a removal. A removal is dated by the file's publication date, not by the archive's upload time.
 
-`mirror init`, `mirror refresh`, and the scheduled refresh read the archive after the lists. Each file is read once, newest first, and marked read in the transaction that stores its removals, so an interrupted load goes on where it stopped and a cut file stores nothing. A file that fails is tried again by a later run, after those not yet tried. A run stops after three failures in a row, or after 30 minutes. An archive that cannot be read fails nothing: the lists are current without it, the run logs and reports it, and results over an OFAC list say what is missing. The archive's first publication is a copy of the lists, not a change, and is skipped. A change to how the files are read must set every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
+`mirror init`, `mirror refresh`, and the scheduled refresh read the archive after the lists. Each file is read once, newest first, and marked read in the transaction that stores its removals, so an interrupted load goes on where it stopped and a cut file stores nothing. A file that fails is tried again by a later run, after those not yet tried. A run stops after three failures in a row, or after 30 minutes. An archive that cannot be read fails nothing: the lists are current without it, the run logs and reports it, and screens and failed lookups over an OFAC list say that removals are missing or behind. The archive's first publication is a copy of the lists, not a change, and is skipped. A change to how the files are read must set every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
 
 ### Removed entries have their own tables
 
@@ -515,11 +519,19 @@ A screened name does not say whose it is, and two letters that spell no form can
 
 - The caller's `entityType` is `organization`, `vessel`, or `aircraft`.
 - Nothing else is in the name, or it has a legal form that could not itself be initials: `Ltd`, but not `S.A.`.
-- Another of its words is held by at least ten listed companies, vessels, and aircraft, and by more of them than people. `trading` is in 801 entries for companies and none for a person, `hassan` in 6 and 275. Entries are counted rather than names, because the EU publishes a company's name in many languages. Counted by name, foundations called after Akhmat Kadyrov, one of them listed in ten translations, outnumber the people called Kadyrov.
+- Another of its words is held by at least three differently named companies, vessels, and aircraft, and by more such entries than people's. `trading` is in 801 entries for companies and none for a person, `hassan` in 6 and 275. The three are counted by primary name, because one company or ship is an entry on several lists. The comparison with people counts entries, because the EU publishes a company's name in many languages: counted by every name, foundations called after Akhmat Kadyrov, one of them listed in ten translations, outnumber the people called Kadyrov.
 
 Otherwise, and always with `entityType: person`, they are initials. Read as an acronym in every query, the letters matched every aircraft registered `EP-…` ahead of Eric Ruohimbere, and gave a person on no list a mean of 11.7 hits instead of 1.7.
 
-A word no list holds counts as a person's, since most people screened are on no list. The cost is a company typed as `B.P. Kwinana`, which is found only with `entityType: organization` or as `BP Kwinana`. One company or ship is not enough to make a word a company's, because a ship named in three lists turned the letters of an unlisted `E.P. Kelly` into the `EP-` of 148 aircraft. With no minimum, 26 of 200 common English surnames read that way; with ten entries, 6 do. Nothing is lost by it: 256 listed names with a two-letter word, typed with those letters apart, were all still found, and the same 222 came first. `sanctions_resolve_entity` holds companies alone and always reads one.
+A word held by fewer companies, or by no list, counts as a person's, since most people screened are on no list. The cost is a company typed as `B.P. Kwinana`, which is found only with `entityType: organization` or as `BP Kwinana`. One company or ship is not enough to make a word a company's, because a ship named in three lists turned the letters of an unlisted `E.P. Kelly` into the `EP-` of 148 aircraft. Asking for three names halves the surnames read as a company's and loses no query that one company finds:
+
+| A word is a company's when | Of 200 common English surnames, read as a company's | Of 595 queries that write a listed two-letter word as separate letters beside another word, found |
+|:--|--:|--:|
+| One company holds it | 26 | 412 |
+| Three differently named companies hold it | 13 | 412 |
+| Ten entries for companies hold it | 6 | 319 |
+
+All 93 that ten entries lose have the letters beside `Singapore`, which six entries for companies hold: `S.K. Singapore` would miss the companies listed as `SK`. A further 256 listed names, typed as listed but with their two letters apart, are all found under any of the three. `sanctions_resolve_entity` holds companies alone and always reads an acronym.
 
 ### A strict hit settles its list, and the others are completed
 
@@ -528,7 +540,7 @@ Lists with no strict hit get a fuzzy pass that keeps only names accounting for e
 - Letting any strict hit stop the fuzzy pass everywhere. A hit on one list then hides spelling variants on the others: `Vladimir Poutine` matched the EU and hid the OFAC and UK records.
 - Completing with every fuzzy candidate. Over 200 listed names that added 3,602 hits, mostly noise, against 64 for full coverage.
 
-A strict hit on `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` completes only the others of these six. The OFAC, EU, UK, UN, BIS, and State lists then get the full fuzzy pass, unless one of them has a strict hit too, so what they answer never depends on whether the six are loaded. Canada prints `Myanma Gems Enterprise (MGE)`, and that exact hit hid the `Myanma Gems Enterprise` of OFAC and the EU. Of 90 spellings that only the six lists give for a party an older list also holds, the older record was on the first page for 47 when any list settled the rest, and for 66 this way. The cost is the approximate hits below an exact one: 36 hits on average for a name one of the six publishes, against 12.
+A strict hit on `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` completes only the others of these six. The OFAC, EU, UK, UN, BIS, and State lists then get the full fuzzy pass, unless one of them has a strict hit too: a strict hit on one of the six never narrows the search of those lists. Loading the six can still move what they answer, because how common a word is, and whether it is a company's, is counted over every loaded list. Over 588 queries limited to those lists, loading the six moved none of the 538 listed parties looked for. Canada prints `Myanma Gems Enterprise (MGE)`, and that exact hit hid the `Myanma Gems Enterprise` of OFAC and the EU. Of 90 spellings that only the six lists give for a party an older list also holds, the older record was on the first page for 47 when any list settled the rest, and for 66 this way. The cost is the approximate hits below an exact one: 36 hits on average for a name one of the six publishes, against 12.
 
 ### A hit through letters alone settles nothing
 
