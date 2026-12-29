@@ -284,4 +284,115 @@ describe('mirror refresh — the GLEIF leg', () => {
       expect((await svc.leiReadiness()).entityCount).toBe(0);
     });
   }, 60_000);
+
+  it('prints OFAC removals and skipped-GLEIF status when a sanctions list fails', async () => {
+    const { '/un.xml': _un, ...others } = LIST_BODIES;
+    standIn.serve({}, others);
+    const run = await runMirror(['refresh'], {
+      cwd: dir,
+      env: {
+        ...sourceEnv(standIn.base),
+        SANCTIONS_MIRROR_PATH: mirrorPath,
+        SANCTIONS_REFRESH_SKIP_GLEIF: '1',
+      },
+    });
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain('25–30 minutes');
+    expect(run.stdout).toContain('OFAC removals loaded: 1 removed entries in 1 change files.\n');
+    expect(run.stdout).toContain(
+      'SANCTIONS_REFRESH_SKIP_GLEIF is set: GLEIF data was not refreshed.\n',
+    );
+    expect(run.stdout).not.toContain('Sanctions lists loaded:');
+    expect(run.stderr).toMatch(/^mirror refresh failed: .*\bun\b/m);
+  }, 60_000);
+
+  it('prints OFAC removals summary and archive warning when both a list and the change archive fail', async () => {
+    const lists = Object.fromEntries(
+      Object.entries(LIST_BODIES).filter(
+        ([path]) => path !== '/un.xml' && !path.startsWith('/changes'),
+      ),
+    );
+    standIn.serve({}, lists);
+    const run = await runMirror(['refresh'], {
+      cwd: dir,
+      env: {
+        ...sourceEnv(standIn.base),
+        SANCTIONS_MIRROR_PATH: mirrorPath,
+        SANCTIONS_REFRESH_SKIP_GLEIF: '1',
+      },
+    });
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain('OFAC removals loaded: 0 removed entries in 0 change files.\n');
+    expect(run.stderr).toMatch(/^Not every OFAC change file was read, so .*404/m);
+    expect(run.stderr).toMatch(/^mirror refresh failed: .*\bun\b/m);
+  }, 60_000);
+
+  it('prints OFAC removals and applied GLEIF deltas when a sanctions list fails', async () => {
+    const at = '2026-09-19T08:08:49Z';
+    await seed({ lei2: at, rr: at, repex: at });
+    const files = deltaFiles(CHANGES, CONTENT_DATE, STARTS);
+    const { '/un.xml': _un, ...others } = LIST_BODIES;
+    standIn.serve(
+      {
+        lei2: { full: leiFile({ contentDate: '2026-09-25T08:08:49Z' }, []), deltas: files.lei2 },
+        rr: { full: rrFile({ contentDate: '2026-09-25T09:17:31Z' }, []), deltas: files.rr },
+        repex: {
+          full: repexFile({ contentDate: EXCEPTIONS_GOLDEN_DATE }, []),
+          deltas: files.repex,
+        },
+      },
+      others,
+    );
+    const run = await runMirror(['refresh'], {
+      cwd: dir,
+      env: { ...sourceEnv(standIn.base), SANCTIONS_MIRROR_PATH: mirrorPath },
+    });
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain('OFAC removals loaded: 1 removed entries in 1 change files.\n');
+    expect(run.stdout).toContain('GLEIF lei2:');
+    expect(run.stderr).toMatch(/^mirror refresh failed: .*\bun\b/m);
+  }, 60_000);
+
+  it('prints OFAC removals and GLEIF needsInit warning when a sanctions list fails', async () => {
+    await seed({
+      lei2: '2026-08-01T00:00:00Z',
+      rr: '2026-08-01T00:00:00Z',
+      repex: '2026-08-01T00:00:00Z',
+    });
+    const files = deltaFiles(CHANGES, CONTENT_DATE, STARTS);
+    const { '/un.xml': _un, ...others } = LIST_BODIES;
+    standIn.serve(
+      {
+        lei2: { full: leiFile({ contentDate: '2026-09-25T08:08:49Z' }, []), deltas: files.lei2 },
+        rr: { full: rrFile({ contentDate: '2026-09-25T09:17:31Z' }, []), deltas: files.rr },
+        repex: {
+          full: repexFile({ contentDate: EXCEPTIONS_GOLDEN_DATE }, []),
+          deltas: files.repex,
+        },
+      },
+      others,
+    );
+    const run = await runMirror(['refresh'], {
+      cwd: dir,
+      env: { ...sourceEnv(standIn.base), SANCTIONS_MIRROR_PATH: mirrorPath },
+    });
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain('OFAC removals loaded: 1 removed entries in 1 change files.\n');
+    expect(run.stderr).toContain('cannot be caught up from delta files');
+    expect(run.stderr).toMatch(/^mirror refresh failed: .*\bun\b/m);
+  }, 60_000);
+
+  it('prints sanctions lists and OFAC removals summaries when GLEIF throws', async () => {
+    const at = '2026-09-19T08:08:49Z';
+    await seed({ lei2: at, rr: at, repex: at });
+    standIn.serve({}, LIST_BODIES);
+    const run = await runMirror(['refresh'], {
+      cwd: dir,
+      env: { ...sourceEnv(standIn.base), SANCTIONS_MIRROR_PATH: mirrorPath },
+    });
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain('Sanctions lists loaded:');
+    expect(run.stdout).toContain('OFAC removals loaded: 1 removed entries in 1 change files.\n');
+    expect(run.stderr).toMatch(/^mirror refresh failed: .*404/m);
+  }, 60_000);
 });

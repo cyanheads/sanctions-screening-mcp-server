@@ -26,7 +26,10 @@ import {
   FIXTURE_LEI_RELATIONSHIPS,
   FIXTURE_REPORTING_EXCEPTIONS,
 } from '@/services/screening/fixtures.js';
-import { loadGleifGoldenCopies } from '@/services/screening/gleif-sync.js';
+import {
+  type GleifRefreshOutcome,
+  loadGleifGoldenCopies,
+} from '@/services/screening/gleif-sync.js';
 import {
   type RemovalsSyncResult,
   syncOfacRemovals,
@@ -117,6 +120,25 @@ function printRemovalsResult(result: RemovalsSyncResult): void {
   );
 }
 
+/** What the GLEIF refresh leg applied, or that it was skipped or needs `mirror init`. */
+function printGleifResult(gleif: GleifRefreshOutcome | undefined): void {
+  if (!gleif) {
+    print('SANCTIONS_REFRESH_SKIP_GLEIF is set: GLEIF data was not refreshed.');
+    return;
+  }
+  if (gleif.needsInit.length > 0) {
+    process.stderr.write(
+      `GLEIF ${gleif.needsInit.join(', ')} cannot be caught up from delta files, so no GLEIF data was changed. Run \`sanctions-screening-mcp-server mirror init\` to load it in full.\n`,
+    );
+    return;
+  }
+  for (const [dataset, applied] of Object.entries(gleif.applied)) {
+    print(
+      `GLEIF ${dataset}: ${count(applied.records)} records applied (${applied.source}), current to ${applied.contentDate}.`,
+    );
+  }
+}
+
 const ACTIONS = {
   /**
    * Every leg streams, so peak memory tracks the ingest batch, not the size of a source
@@ -143,13 +165,19 @@ const ACTIONS = {
         );
       }
       print(
-        'Loading the entries OFAC has removed from its lists. A first load can take 20 minutes…',
+        'Loading the entries OFAC has removed from its lists. A first load can take 25–30 minutes…',
       );
+      const skipGleif = process.env.SANCTIONS_INIT_SKIP_GLEIF === '1';
       try {
         printRemovalsResult(await syncOfacRemovals(service, signal, { context: ctx }));
       } catch (error) {
         if (signal.aborted) throw error;
         failures.push(error);
+        process.stderr.write(
+          `OFAC removals failed: ${describeFailure(error)}\n${
+            skipGleif ? '' : 'Continuing with GLEIF. '
+          }Run \`sanctions-screening-mcp-server mirror refresh\` afterwards to load them again.\n`,
+        );
       }
       const finish = (): number => {
         if (failures.length > 1)
@@ -157,25 +185,30 @@ const ACTIONS = {
         if (failures.length === 1) throw failures[0];
         return EXIT.ok;
       };
-      if (process.env.SANCTIONS_INIT_SKIP_GLEIF === '1') {
+      if (skipGleif) {
         print('SANCTIONS_INIT_SKIP_GLEIF is set: GLEIF data was not loaded.');
         return finish();
       }
       print('Loading the GLEIF golden copies…');
-      const gleif = await loadGleifGoldenCopies(service, signal, ctx);
-      logger.info(
-        'mirror init: GLEIF loaded',
-        withExtra(ctx, {
-          checkpoint: gleif.checkpoint,
-          rejectedMissingIdentifier: gleif.rejections.missingIdentifier,
-          rejectedUnusableName: gleif.rejections.unusableName,
-        }),
-      );
-      await service.indexLeiExactNames();
-      await service.indexLeiFuzzyNames();
-      print(
-        `GLEIF loaded: ${count(gleif.entities)} entities, ${count(gleif.relationships)} relationships, ${count(gleif.exceptions)} reporting exceptions.`,
-      );
+      try {
+        const gleif = await loadGleifGoldenCopies(service, signal, ctx);
+        logger.info(
+          'mirror init: GLEIF loaded',
+          withExtra(ctx, {
+            checkpoint: gleif.checkpoint,
+            rejectedMissingIdentifier: gleif.rejections.missingIdentifier,
+            rejectedUnusableName: gleif.rejections.unusableName,
+          }),
+        );
+        await service.indexLeiExactNames();
+        await service.indexLeiFuzzyNames();
+        print(
+          `GLEIF loaded: ${count(gleif.entities)} entities, ${count(gleif.relationships)} relationships, ${count(gleif.exceptions)} reporting exceptions.`,
+        );
+      } catch (error) {
+        if (signal.aborted) throw error;
+        failures.push(error);
+      }
       return finish();
     }),
 
@@ -186,30 +219,16 @@ const ACTIONS = {
   refresh: ({ ctx, service }: MirrorRun) =>
     interruptible(REFRESH_HOURS, async (signal) => {
       print(
-        "Refreshing the sanctions lists, OFAC's removed entries (a first load can take 20 minutes), then GLEIF…",
+        "Refreshing the sanctions lists, OFAC's removed entries (a first load can take 25–30 minutes), then GLEIF…",
       );
-      const { sanctions, removals, gleif } = await refreshMirrors(service, signal, {
+      const { gleif } = await refreshMirrors(service, signal, {
         context: ctx,
         loadMissingExceptions: true,
+        onSanctions: printSanctionsResult,
+        onRemovals: printRemovalsResult,
+        onGleif: printGleifResult,
       });
-      printSanctionsResult(sanctions);
-      printRemovalsResult(removals);
-      if (!gleif) {
-        print('SANCTIONS_REFRESH_SKIP_GLEIF is set: GLEIF data was not refreshed.');
-        return EXIT.ok;
-      }
-      if (gleif.needsInit.length > 0) {
-        process.stderr.write(
-          `GLEIF ${gleif.needsInit.join(', ')} cannot be caught up from delta files, so no GLEIF data was changed. Run \`sanctions-screening-mcp-server mirror init\` to load it in full.\n`,
-        );
-        return EXIT.failed;
-      }
-      for (const [dataset, applied] of Object.entries(gleif.applied)) {
-        print(
-          `GLEIF ${dataset}: ${count(applied.records)} records applied (${applied.source}), current to ${applied.contentDate}.`,
-        );
-      }
-      return EXIT.ok;
+      return gleif && gleif.needsInit.length > 0 ? EXIT.failed : EXIT.ok;
     }),
 
   /**
@@ -256,9 +275,10 @@ const ACTIONS = {
           const harvest = harvests.get(code);
           // A list with no recorded harvest has an unknown age, not an old one.
           const harvested = harvest?.lastHarvestedAt ?? 'not recorded';
+          const localCopy = harvest?.fromLocalCopy ? ' (local copy)' : '';
           const published = harvest?.publishedAt ? `, published ${harvest.publishedAt}` : '';
           const withheld = harvest?.withheld ? `, ${count(harvest.withheld)} withheld` : '';
-          return `  ${`${code}:`.padEnd(21)} ${count(recordCount)} records, harvested ${harvested}${published}${withheld}`;
+          return `  ${`${code}:`.padEnd(21)} ${count(recordCount)} records, harvested ${harvested}${localCopy}${published}${withheld}`;
         }),
         `  ofacRemovals:         ${
           removals.status === 'loaded'

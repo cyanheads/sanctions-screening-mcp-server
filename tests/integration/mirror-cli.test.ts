@@ -5,10 +5,21 @@
  * @module tests/integration/mirror-cli.test
  */
 
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { DEFAULT_SOURCE_URLS } from '@/config/server-config.js';
+import { DOCUMENT_BODIES } from '../services/_documents/all.js';
 import {
   type GleifStandIn,
   leiFile,
@@ -140,6 +151,32 @@ describe('mirror verify', () => {
     expect(run.stdout).toMatch(
       /ofac_sdn: +2 records, harvested 2026-12-25T00:00:00Z, published 2026-12-25, 12,345 withheld/,
     );
+  });
+
+  it('appends (local copy) beside harvested date when a list came from a local file (#159)', async () => {
+    const env = { MCP_LOG_LEVEL: 'error', SANCTIONS_MIRROR_PATH: mirrorPath };
+    await runMirror(['seed'], { cwd, env });
+    await withMirror(async (service) => {
+      const state = await service.designations.store.readState();
+      const startedAt = state.startedAt ?? null;
+      const harvestedAt = '2026-03-01T12:00:00.000Z';
+      const mtimeMs = Date.parse(harvestedAt);
+      const sha256 = 'a'.repeat(64);
+      const handle = await service.designations.raw();
+      handle
+        .prepare(
+          `INSERT OR REPLACE INTO source_harvest
+           (source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp, local_copy_stamp)
+           VALUES ('ca', ?, NULL, ?, 'harvested', NULL, NULL, ?)`,
+        )
+        .run(harvestedAt, startedAt, `${mtimeMs}:${sha256}:${harvestedAt}|${startedAt ?? ''}`);
+    });
+    const run = await runMirror(['verify'], { cwd, env });
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stdout).toMatch(
+      /ca: +0 records, harvested 2026-03-01T12:00:00\.000Z \(local copy\)/,
+    );
+    expect(run.stdout).not.toMatch(/ofac_sdn:.*\(local copy\)/);
   });
 });
 
@@ -330,7 +367,45 @@ describe('mirror init', () => {
       env: { ...env(), SANCTIONS_INIT_SKIP_GLEIF: '1' },
     });
     expect(run.code).toBe(1);
+    expect(run.stdout).toContain('25–30 minutes');
     expect(run.stdout).toContain('OFAC removals loaded: 1 removed entries');
+  });
+
+  it('prints a thrown removals storage error immediately, still loads GLEIF, and exits 1', async () => {
+    mkdirSync(join(cwd, 'mirror'));
+    await withMirror(async (service) => {
+      await service.sourceCounts();
+      (await service.designations.raw()).exec(
+        "CREATE TRIGGER refuse_removals BEFORE INSERT ON ofac_removal BEGIN SELECT RAISE(ABORT, 'disk full removals'); END",
+      );
+    });
+    const run = await runMirror(['init'], { cwd, env: env() });
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain('OFAC removals failed: disk full removals');
+    expect(run.stdout).toContain('GLEIF loaded: 1 entities');
+    expect(run.stderr).toMatch(/^mirror init failed: .*disk full removals/m);
+    expect(await withMirror((service) => service.sanctionsReady())).toBe(true);
+    expect(await withMirror((service) => service.leiReady())).toBe(true);
+  });
+
+  it('preserves earlier sanctions and removals failures in AggregateError when GLEIF fails afterwards', async () => {
+    mkdirSync(join(cwd, 'mirror'));
+    await withMirror(async (service) => {
+      await service.sourceCounts();
+      (await service.designations.raw()).exec(
+        "CREATE TRIGGER refuse_removals BEFORE INSERT ON ofac_removal BEGIN SELECT RAISE(ABORT, 'disk full removals'); END",
+      );
+    });
+    const { '/un.xml': _un, ...others } = LIST_BODIES;
+    standIn.serve({}, others);
+    const run = await runMirror(['init'], { cwd, env: env() });
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain('Not every list loaded:');
+    expect(run.stderr).toContain('OFAC removals failed: disk full removals');
+    const finalError = run.stderr.slice(run.stderr.indexOf('mirror init failed:'));
+    expect(finalError).toMatch(/\bun\b/);
+    expect(finalError).toContain('disk full removals');
+    expect(finalError).toMatch(/404/);
   });
 
   it('exits 1 on a failed list when GLEIF is skipped', async () => {
@@ -354,5 +429,55 @@ describe('mirror init', () => {
     expect(run.code).toBe(1);
     expect(run.stderr).toContain('SIGTERM received, stopping.');
     expect(run.stderr).toMatch(/^mirror init failed: .*Interrupted by SIGTERM/m);
+  });
+
+  it('dates a file: copy by mtime, exits 1 on refresh when unchanged, and exits 0 once replaced (#159)', async () => {
+    const copyPath = join(cwd, 'secret-ca-copy.xml');
+    const oldTime = new Date('2026-03-01T12:00:00.000Z');
+    writeFileSync(copyPath, DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.caSanctions) as string, 'utf8');
+    utimesSync(copyPath, oldTime, oldTime);
+    const localEnv = {
+      ...env(),
+      CA_SANCTIONS_URL: pathToFileURL(copyPath).href,
+      SANCTIONS_INIT_SKIP_GLEIF: '1',
+      SANCTIONS_REFRESH_SKIP_GLEIF: '1',
+    };
+
+    // Seed initial local-copy harvest in-process so CLI runs focus on refresh exit codes.
+    const savedEnv = new Map<string, string | undefined>();
+    for (const [k, v] of Object.entries(localEnv)) {
+      savedEnv.set(k, process.env[k]);
+      process.env[k] = v;
+    }
+    try {
+      await withMirror((service) => service.syncSanctions('init', new AbortController().signal));
+    } finally {
+      for (const [k, v] of savedEnv) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+
+    const before = await withMirror((service) => service.sanctionsFreshness());
+    expect(before.sources.find((s) => s.code === 'ca')).toMatchObject({
+      lastHarvestedAt: '2026-03-01T12:00:00.000Z',
+      fromLocalCopy: true,
+    });
+
+    const staleRefresh = await runMirror(['refresh'], { cwd, env: localEnv });
+    expect(staleRefresh.code).toBe(1);
+    expect(staleRefresh.stderr).toContain('ca: the local copy has not changed');
+    expect(staleRefresh.stderr).not.toContain('secret-ca-copy.xml');
+
+    const newTime = new Date('2026-03-02T12:00:00.000Z');
+    utimesSync(copyPath, newTime, newTime);
+    const freshRefresh = await runMirror(['refresh'], { cwd, env: localEnv });
+    expect(freshRefresh.code, freshRefresh.stderr).toBe(0);
+
+    const after = await withMirror((service) => service.sanctionsFreshness());
+    expect(after.sources.find((s) => s.code === 'ca')).toMatchObject({
+      lastHarvestedAt: '2026-03-02T12:00:00.000Z',
+      fromLocalCopy: true,
+    });
   });
 });

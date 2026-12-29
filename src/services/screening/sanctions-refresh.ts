@@ -63,6 +63,12 @@ export interface RefreshMirrorsOptions {
    * are missing. `mirror refresh` does; the schedule applies deltas only.
    */
   loadMissingExceptions: boolean;
+  /** Called when the GLEIF leg finishes, or with `undefined` when skipped via env. */
+  onGleif?: (outcome: GleifRefreshOutcome | undefined) => void;
+  /** Called when the OFAC removals leg returns, even when another leg fails. */
+  onRemovals?: (result: RemovalsSyncResult) => void;
+  /** Called when the sanctions lists leg finishes, even when another leg fails. */
+  onSanctions?: (result: SyncResult) => void;
 }
 
 /** What one {@link refreshMirrors} run did. */
@@ -107,6 +113,7 @@ export async function refreshMirrors(
     if (err instanceof McpError && err.data?.reason === 'sync_locked') throw err;
     failures.push({ leg: 'the sanctions lists', error: err });
   }
+  if (sanctions) options.onSanctions?.(sanctions);
   let removals: RemovalsSyncResult | undefined;
   // A lists run the signal ended has failed with that reason already.
   if (sanctions || !signal.aborted) {
@@ -115,23 +122,29 @@ export async function refreshMirrors(
     } catch (err) {
       failures.push({ leg: "OFAC's removed entries", error: err });
     }
+    if (removals) options.onRemovals?.(removals);
   }
   let gleif: GleifRefreshOutcome | undefined;
-  if (process.env.SANCTIONS_REFRESH_SKIP_GLEIF === '1') {
-    logger.notice(
-      'Mirror refresh — SANCTIONS_REFRESH_SKIP_GLEIF set; skipping GLEIF',
-      options.context,
-    );
-  } else if (!signal.aborted) {
-    try {
-      gleif = await refreshGleif(service, signal, options);
-      if (options.loadMissingExceptions) {
-        await service.indexLeiFuzzyNames();
-        // A mirror that needs `mirror init` gets its exact-name index at the end of that load.
-        if (gleif.needsInit.length === 0) await service.indexLeiExactNames();
+  if (!signal.aborted) {
+    if (process.env.SANCTIONS_REFRESH_SKIP_GLEIF === '1') {
+      logger.notice(
+        'Mirror refresh — SANCTIONS_REFRESH_SKIP_GLEIF set; skipping GLEIF',
+        options.context,
+      );
+      options.onGleif?.(undefined);
+    } else {
+      try {
+        const refreshed = await refreshGleif(service, signal, options);
+        if (options.loadMissingExceptions) {
+          await service.indexLeiFuzzyNames();
+          // A mirror that needs `mirror init` gets its exact-name index at the end of that load.
+          if (refreshed.needsInit.length === 0) await service.indexLeiExactNames();
+        }
+        gleif = refreshed;
+      } catch (err) {
+        failures.push({ leg: 'the GLEIF data', error: err });
       }
-    } catch (err) {
-      failures.push({ leg: 'the GLEIF data', error: err });
+      if (gleif) options.onGleif?.(gleif);
     }
   }
   if (failures.length > 1) {
