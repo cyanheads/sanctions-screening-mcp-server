@@ -42,6 +42,7 @@ import {
   groupOfacCopies,
   selectedSources,
 } from '@/services/screening/designation-parties.js';
+import type { LocalCopyFingerprint } from '@/services/screening/document-ingest.js';
 import {
   type IdentifierTable,
   identifierIndexStale,
@@ -106,6 +107,7 @@ import {
   type HarvestOutcome,
 } from '@/services/screening/sanctions-ingest.js';
 import {
+  ADDRESS_PLACE_TABLE,
   createLeiNameNormalizedIndex,
   DESIGNATION_RELATIONSHIP_TABLE,
   DESIGNATION_TABLE,
@@ -116,6 +118,8 @@ import {
   ensureLeiAuxSchema,
   hasLeiNameNormalizedIndex,
   IDENTIFIER_TABLE,
+  LEI_ADDRESS_PLACE_STAMP_TABLE,
+  LEI_ADDRESS_PLACE_TABLE,
   LEI_ENTITY_STATUS_STAMP_TABLE,
   LEI_ENTITY_TABLE,
   LEI_EXCEPTION_TABLE,
@@ -140,6 +144,7 @@ import {
 } from '@/services/screening/schema.js';
 import {
   readHarvestStates,
+  readLocalCopyStamp,
   readSanctionsFreshness,
   type SanctionsFreshness,
   type SourceHarvestState,
@@ -155,6 +160,7 @@ import {
   tokenize,
 } from '@/services/screening/text-matching.js';
 import type {
+  AddressRecord,
   DesignationPayload,
   DesignationRelationship,
   EntityType,
@@ -487,14 +493,146 @@ interface LeiNameRow {
 }
 
 /**
- * A word that more names than this hold is common: beside another word it says
- * little of which party is meant. It is about 2 names in 1,000 of the lists', and
- * takes in 126 words, from `abu` (1,722 names), `ali` (1,446), and `group` (966)
- * down to `oil` (313) and `energy` (247), and no surname as rare as `petrov` (58).
- * At 400, `oil` is not common and `Fidesys Oil Group` misses Fidesys; at 100, a
- * query for an unlisted name returns a fifth more for nothing found.
+ * Floor on distinct designations a word must appear in to count as common: beside
+ * another word it says little of which party is meant. Proportional above 50,000
+ * designations via {@link COMMON_DESIGNATION_SHARE} (200 on 11 lists, 206 on 17),
+ * keeping alias-inflated brands (`gazprom`, `vtb`) rare while keeping `oil`,
+ * `energy`, `group`, and `construction` common.
  */
 const COMMON_WORD_NAMES = 200;
+
+/** Distinct-designation share above which a sanctions word is common (206 on 51,359 designations). */
+const COMMON_DESIGNATION_SHARE = 1 / 250;
+
+/** Fewest distinct records carrying a standalone address segment before it counts as a place. */
+const MIN_ADDRESS_PLACE_COUNT = 5;
+
+/** An alphabetic-only folded address token (no digits, so street numbers and postal codes drop). */
+const ADDRESS_ALPHA_TOKEN = /^\p{L}+$/u;
+
+/**
+ * Street, building, unit, district, and commercial terms excluded from address-derived
+ * place extraction so `Ground Floor`, `Haidian District`, and `Ajeltake Road` never
+ * register as cities or countries.
+ */
+const ADDRESS_NON_PLACE_WORDS: ReadonlySet<string> = new Set([
+  'airport',
+  'apartment',
+  'apt',
+  'av',
+  'ave',
+  'avenida',
+  'avenue',
+  'bank',
+  'barrio',
+  'basement',
+  'bldg',
+  'blk',
+  'block',
+  'blvd',
+  'boulevard',
+  'box',
+  'building',
+  'bulvar',
+  'business',
+  'calle',
+  'center',
+  'centre',
+  'colonia',
+  'commercial',
+  'complex',
+  'corp',
+  'court',
+  'dist',
+  'district',
+  'dr',
+  'drive',
+  'edificio',
+  'estate',
+  'fifth',
+  'financial',
+  'first',
+  'fl',
+  'flat',
+  'floor',
+  'fourth',
+  'fracc',
+  'free',
+  'garden',
+  'gardens',
+  'ground',
+  'highway',
+  'house',
+  'hwy',
+  'inc',
+  'industrial',
+  'lane',
+  'llc',
+  'ln',
+  'lobby',
+  'ltd',
+  'mansion',
+  'market',
+  'mezzanine',
+  'naberezhnaya',
+  'office',
+  'park',
+  'per',
+  'pereulok',
+  'piso',
+  'plaza',
+  'ploshchad',
+  'premises',
+  'prospekt',
+  'rd',
+  'rm',
+  'road',
+  'room',
+  'rue',
+  'second',
+  'section',
+  'shosse',
+  'sq',
+  'square',
+  'ste',
+  'str',
+  'strasse',
+  'street',
+  'suite',
+  'terrace',
+  'third',
+  'tower',
+  'towers',
+  'trade',
+  'trading',
+  'ul',
+  'ulitsa',
+  'unit',
+  'via',
+  'way',
+  'workshop',
+  'workshops',
+  'zone',
+]);
+
+/**
+ * Directional and demonym qualifiers that appear as standalone comma segments in
+ * inverted-comma country formatting (`Korea, North`, `Virgin Islands, British`,
+ * `Korea, South`). Excluded only from 1-word segments so genuine 2-word places
+ * (`North Korea`, `South Africa`, `South Sudan`, `North Kivu`, `British Columbia`)
+ * stay intact.
+ */
+const ADDRESS_STANDALONE_QUALIFIERS: ReadonlySet<string> = new Set([
+  'american',
+  'british',
+  'dutch',
+  'east',
+  'french',
+  'north',
+  'palestinian',
+  'south',
+  'west',
+]);
 
 /**
  * How many differently named companies, vessels, and aircraft have to hold a word before
@@ -583,6 +721,8 @@ export class ScreeningService {
    */
   private designationIndexesCheckedAt: number | null = null;
   private leiAuxReady = false;
+  /** True during a full GLEIF golden-copy load so incremental place updates defer to the bulk rebuild. */
+  private leiBulkLoading = false;
   /**
    * The reporting-exception row count, keyed by the GLEIF sync state it was taken
    * under. The table holds millions of rows and SQLite keeps no row count, so a
@@ -608,9 +748,11 @@ export class ScreeningService {
       sync: createSanctionsSync({
         applyDeferredFields: (source, fields, kept) =>
           this.applyDeferredFields(source, fields, kept),
+        previousLocalCopy: (source) => this.previousLocalCopy(source),
         replaceRelationships: (source, relationships) =>
           this.replaceDesignationRelationships(source, relationships),
         storedDeferredFields: (ids) => this.storedDeferredFields(ids),
+        storedDesignationCount: (source) => this.storedDesignationCount(source),
         staleDesignationIds: (source, kept) => this.staleDesignationIds(source, kept),
         // The run's last write before its final state: indexes and per-list outcomes, in one transaction.
         onHarvestEnd: (outcomes) => this.rebuildSearchIndexes(outcomes),
@@ -758,6 +900,7 @@ export class ScreeningService {
         const stamp = leiStateStamp(await this.leiMirror.store.readState());
         writeLeiNameStamp(raw, stamp);
         writeLeiSignatureStamp(raw, stamp);
+        writeLeiAddressPlaceStamp(raw, stamp);
       }
       this.leiAuxReady = true;
     }
@@ -837,14 +980,25 @@ export class ScreeningService {
            reference_number=excluded.reference_number,
            un_reference_number=excluded.un_reference_number, payload=excluded.payload`,
       );
+      const readExisting = handle.prepare<{ payload: string }>(
+        `SELECT payload FROM designation WHERE id = ?`,
+      );
       const deleteNames = handle.prepare(`DELETE FROM ${NAME_TABLE} WHERE designation_id = ?`);
       const insertName = prepareNameInsert(handle);
       const deleteIdentifiers = handle.prepare(
         `DELETE FROM ${IDENTIFIER_TABLE} WHERE designation_id = ?`,
       );
       const insertIdentifier = prepareIdentifierInsert(handle);
+      const placeDelta = prepareAddressPlaceDelta(handle, ADDRESS_PLACE_TABLE);
 
       for (const d of designations) {
+        const existing = readExisting.get(d.id);
+        const oldPlaces =
+          existing != null
+            ? designationAddressPlaces(
+                (JSON.parse(existing.payload) as DesignationPayload).addresses,
+              )
+            : undefined;
         upsert.run(
           d.id,
           d.source,
@@ -864,6 +1018,11 @@ export class ScreeningService {
         writeNames(insertName, d.id, d.primaryName, d.payload.aliases);
         deleteIdentifiers.run(d.id);
         writeIdentifiers(insertIdentifier, d.id, d.payload.identifiers);
+        applyAddressPlaceDelta(
+          placeDelta,
+          oldPlaces,
+          designationAddressPlaces(d.payload.addresses),
+        );
       }
     });
   }
@@ -938,6 +1097,21 @@ export class ScreeningService {
     );
   }
 
+  /** How many designations `source` currently stores. */
+  async storedDesignationCount(source: SourceCode): Promise<number> {
+    const handle = await this.designationHandle();
+    return (
+      handle
+        .prepare<{ n: number }>('SELECT COUNT(*) AS n FROM designation WHERE source = ?')
+        .get(source)?.n ?? 0
+    );
+  }
+
+  /** Local-copy fingerprint stored for `source`'s last harvest, when it came from a `file:` copy. */
+  async previousLocalCopy(source: SourceCode): Promise<LocalCopyFingerprint | undefined> {
+    return readLocalCopyStamp(await this.designationHandle(), source);
+  }
+
   /**
    * The ids of `source`'s stored designations absent from `kept` — the rows its
    * latest complete document no longer published, which the sanctions sync
@@ -995,13 +1169,18 @@ export class ScreeningService {
       handle.exec(
         `DROP TRIGGER ${NAME_TABLE}_supplement_ai; DROP TRIGGER ${NAME_TABLE}_supplement_ad;`,
       );
-      handle.exec(`DELETE FROM ${NAME_TABLE}; DELETE FROM ${IDENTIFIER_TABLE};`);
+      handle.exec(
+        `DELETE FROM ${NAME_TABLE}; DELETE FROM ${IDENTIFIER_TABLE}; DELETE FROM ${ADDRESS_PLACE_TABLE};`,
+      );
       const insertName = prepareNameInsert(handle);
       const insertIdentifier = prepareIdentifierInsert(handle);
+      const placeCounts = new Map<string, number>();
       walkDesignations(handle, (row, payload) => {
         writeNames(insertName, row.id, row.primary_name, payload.aliases);
         writeIdentifiers(insertIdentifier, row.id, payload.identifiers);
+        addAddressPlaceCounts(placeCounts, designationAddressPlaces(payload.addresses));
       });
+      writeAddressPlaces(handle, ADDRESS_PLACE_TABLE, placeCounts);
       handle.exec(
         `INSERT INTO ${NAME_SUPPLEMENT_FTS_TABLE}(${NAME_SUPPLEMENT_FTS_TABLE}) VALUES ('rebuild');`,
       );
@@ -1048,7 +1227,24 @@ export class ScreeningService {
       const insertSignature = handle.prepare(
         `INSERT INTO ${LEI_SIGNATURE_TABLE}(rowid, signatures, jurisdiction_terms) VALUES (?, ?, ?)`,
       );
+      const trackPlaces = !this.leiBulkLoading && leiAddressPlacesIndexed(handle);
+      const readOldAddresses = trackPlaces
+        ? handle.prepare<{ legal_address: string | null; headquarters_address: string | null }>(
+            `SELECT legal_address, headquarters_address FROM ${leiStoreSpec.table} WHERE lei = ?`,
+          )
+        : undefined;
+      const placeDelta = trackPlaces
+        ? prepareAddressPlaceDelta(handle, LEI_ADDRESS_PLACE_TABLE)
+        : undefined;
       for (const e of entities) {
+        const oldRow = readOldAddresses?.get(e.lei);
+        const oldPlaces =
+          oldRow != null
+            ? extractAddressPlaces([
+                oldRow.legal_address ?? undefined,
+                oldRow.headquarters_address ?? undefined,
+              ])
+            : undefined;
         upsert.run(
           e.lei,
           e.legalName,
@@ -1065,6 +1261,13 @@ export class ScreeningService {
         );
         deleteNames.run(e.lei);
         writeLeiNames(insertName, e, insertSignature);
+        if (placeDelta) {
+          applyAddressPlaceDelta(
+            placeDelta,
+            oldPlaces,
+            extractAddressPlaces([e.legalAddress, e.headquartersAddress]),
+          );
+        }
       }
     });
   }
@@ -1222,7 +1425,10 @@ export class ScreeningService {
     const indexed = options.namesIndexed === true || (await this.leiNamesIndexed());
     const statusLoaded =
       options.entityStatusLoaded === true || (await this.leiEntityStatusLoaded());
-    const signaturesIndexed = leiSignaturesIndexed(await this.leiHandle());
+    const handle = await this.leiHandle();
+    const signaturesIndexed = leiSignaturesIndexed(handle);
+    const placesIndexed = options.namesIndexed !== true && leiAddressPlacesIndexed(handle);
+    this.leiBulkLoading = false;
     const completedAt = new Date().toISOString();
     await this.leiMirror.store.writeState({
       status: 'complete',
@@ -1231,10 +1437,11 @@ export class ScreeningService {
       ...(Object.keys(kept).length > 0 ? { checkpoint: JSON.stringify(kept) } : {}),
     });
     if (indexed) {
-      writeLeiNameStamp(await this.leiHandle(), completedAt);
-      if (signaturesIndexed) writeLeiSignatureStamp(await this.leiHandle(), completedAt);
+      writeLeiNameStamp(handle, completedAt);
+      if (signaturesIndexed) writeLeiSignatureStamp(handle, completedAt);
+      if (placesIndexed) writeLeiAddressPlaceStamp(handle, completedAt);
     }
-    if (statusLoaded) writeLeiEntityStatusStamp(await this.leiHandle(), completedAt);
+    if (statusLoaded) writeLeiEntityStatusStamp(handle, completedAt);
   }
 
   /**
@@ -1270,38 +1477,81 @@ export class ScreeningService {
     createLeiNameNormalizedIndex(await this.leiHandle());
   }
 
-  /** Build typed GLEIF deletion signatures in bounded slices, out of band; commit the stamp atomically. */
+  /** Build typed GLEIF deletion signatures and address places in bounded slices, out of band. */
   async indexLeiFuzzyNames(): Promise<void> {
     const handle = await this.leiHandle();
     const stamp = leiNameStamp(handle);
-    if (stamp === undefined || !(await this.leiNamesIndexed()) || leiSignaturesIndexed(handle))
-      return;
-    handle.transaction(() => {
-      handle.exec(`DELETE FROM ${LEI_SIGNATURE_TABLE}; DELETE FROM ${LEI_SIGNATURE_STAMP_TABLE};`);
-      const read = handle.prepare<{
-        rowid: number;
-        normalized: string;
-        jurisdiction_terms: string;
-      }>(
-        `SELECT rowid, normalized, jurisdiction_terms FROM ${LEI_NAME_TABLE} WHERE rowid > ? ORDER BY rowid LIMIT ${DESIGNATION_READ_SLICE}`,
-      );
-      const insert = handle.prepare(
-        `INSERT INTO ${LEI_SIGNATURE_TABLE}(rowid, signatures, jurisdiction_terms) VALUES (?, ?, ?)`,
-      );
-      let cursor = 0;
-      for (;;) {
-        const rows = read.all(cursor);
-        if (rows.length === 0) break;
-        for (const row of rows) {
-          insert.run(
-            row.rowid,
-            deletionSignatures(tokenize(row.normalized)).join(' '),
-            row.jurisdiction_terms,
-          );
-          cursor = row.rowid;
+    if (stamp === undefined || !(await this.leiNamesIndexed())) return;
+    if (!leiSignaturesIndexed(handle)) {
+      handle.transaction(() => {
+        handle.exec(
+          `DELETE FROM ${LEI_SIGNATURE_TABLE}; DELETE FROM ${LEI_SIGNATURE_STAMP_TABLE};`,
+        );
+        const read = handle.prepare<{
+          rowid: number;
+          normalized: string;
+          jurisdiction_terms: string;
+        }>(
+          `SELECT rowid, normalized, jurisdiction_terms FROM ${LEI_NAME_TABLE} WHERE rowid > ? ORDER BY rowid LIMIT ${DESIGNATION_READ_SLICE}`,
+        );
+        const insert = handle.prepare(
+          `INSERT INTO ${LEI_SIGNATURE_TABLE}(rowid, signatures, jurisdiction_terms) VALUES (?, ?, ?)`,
+        );
+        let cursor = 0;
+        for (;;) {
+          const rows = read.all(cursor);
+          if (rows.length === 0) break;
+          for (const row of rows) {
+            insert.run(
+              row.rowid,
+              deletionSignatures(tokenize(row.normalized)).join(' '),
+              row.jurisdiction_terms,
+            );
+            cursor = row.rowid;
+          }
         }
+        writeLeiSignatureStamp(handle, stamp);
+      });
+    }
+    await this.indexLeiAddressPlaces();
+  }
+
+  /** Build GLEIF address-place counts in bounded slices, out of band; commit the stamp atomically. */
+  async indexLeiAddressPlaces(): Promise<void> {
+    const handle = await this.leiHandle();
+    const stamp = leiNameStamp(handle);
+    if (stamp === undefined || !(await this.leiNamesIndexed()) || leiAddressPlacesIndexed(handle)) {
+      return;
+    }
+    const read = handle.prepare<{
+      lei: string;
+      legal_address: string | null;
+      headquarters_address: string | null;
+    }>(
+      `SELECT lei, legal_address, headquarters_address FROM ${leiStoreSpec.table} WHERE lei > ? ORDER BY lei LIMIT ${DESIGNATION_READ_SLICE}`,
+    );
+    const placeCounts = new Map<string, number>();
+    let cursor = '';
+    for (;;) {
+      const rows = read.all(cursor);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        addAddressPlaceCounts(
+          placeCounts,
+          extractAddressPlaces([
+            row.legal_address ?? undefined,
+            row.headquarters_address ?? undefined,
+          ]),
+        );
+        cursor = row.lei;
       }
-      writeLeiSignatureStamp(handle, stamp);
+    }
+    handle.transaction(() => {
+      handle.exec(
+        `DELETE FROM ${LEI_ADDRESS_PLACE_TABLE}; DELETE FROM ${LEI_ADDRESS_PLACE_STAMP_TABLE};`,
+      );
+      writeAddressPlaces(handle, LEI_ADDRESS_PLACE_TABLE, placeCounts, MIN_ADDRESS_PLACE_COUNT);
+      writeLeiAddressPlaceStamp(handle, stamp);
     });
   }
 
@@ -1319,6 +1569,11 @@ export class ScreeningService {
     return leiSignaturesIndexed(await this.leiHandle());
   }
 
+  /** True when the GLEIF address-place index covers the entities stored now. */
+  async leiAddressPlacesIndexed(): Promise<boolean> {
+    return leiAddressPlacesIndexed(await this.leiHandle());
+  }
+
   /**
    * Record that a GLEIF golden-copy load has started: the checkpoint is cleared, so
    * a load that never finishes leaves nothing for a refresh to apply deltas onto.
@@ -1326,10 +1581,16 @@ export class ScreeningService {
    * and queryable — on its last completed load while this one runs.
    */
   async beginLeiLoad(): Promise<void> {
+    this.leiBulkLoading = true;
     await this.leiMirror.store.writeState({
       status: 'in_progress',
       startedAt: new Date().toISOString(),
     });
+  }
+
+  /** Clear the bulk-load flag after a golden-copy load ends or aborts. */
+  endLeiLoad(): void {
+    this.leiBulkLoading = false;
   }
 
   /**
@@ -1474,6 +1735,7 @@ export class ScreeningService {
             typeFilter,
             minScore,
             completed,
+            includeJoined: opts.entityType !== 'person',
           })
         : undefined;
     const romanizedHits =
@@ -1680,6 +1942,7 @@ export class ScreeningService {
     handle: SqliteHandle,
     args: {
       completed: ReadonlySet<SourceCode>;
+      includeJoined: boolean;
       queries: Record<NameOwner, PreparedName>;
       minScore: number;
       queryTokens: string[];
@@ -1688,7 +1951,11 @@ export class ScreeningService {
     },
   ): FuzzyPass<Ranked<ScreeningHit>> {
     const { queries } = args;
-    const { published, romanized, beside, joined } = blockingWords(queries, args.queryTokens);
+    const { published, romanized, beside, joined } = blockingWords(
+      queries,
+      args.queryTokens,
+      args.includeJoined,
+    );
     const blockingKeys = [
       ...nameBlocks(published, joined),
       ...phoneticKeys(published).map((key) => `phonetic : "${key}"`),
@@ -1845,19 +2112,27 @@ export class ScreeningService {
     handle: SqliteHandle,
     { entityType, query }: ScreenNameOptions,
   ): Record<NameOwner, PreparedName> {
+    const totalDesignations =
+      handle.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM designation').get()?.n ?? 0;
+    const commonLimit = Math.max(
+      COMMON_WORD_NAMES,
+      Math.ceil(totalDesignations * COMMON_DESIGNATION_SHARE),
+    );
     return readQuery(
       query,
-      (word) => this.isCommon(handle, word),
+      (word) => this.isCommon(handle, word, commonLimit),
       (readings) =>
         entityType === 'any' || entityType === 'unknown'
           ? writesInitials(readings, (word) => this.isCompanyWord(handle, word))
           : entityType === 'person',
+      (word) => isAddressPlace(handle, word),
+      (first, second) => isAddressPlacePair(handle, first, second),
     );
   }
 
-  /** Whether many listed names hold `word`, as published or romanized ({@link COMMON_WORD_NAMES}). */
-  private isCommon(handle: SqliteHandle, word: NamePart): boolean {
-    return holdMany(handle, NAME_SUPPLEMENT_FTS_TABLE, heldAs(word), COMMON_WORD_NAMES);
+  /** Whether more than `limit` distinct designations hold `word`, as published or romanized. */
+  private isCommon(handle: SqliteHandle, word: NamePart, limit = COMMON_WORD_NAMES): boolean {
+    return holdManyDesignations(handle, heldAs(word), limit);
   }
 
   /**
@@ -2431,12 +2706,18 @@ export class ScreeningService {
       // Only the name index can tell how many names hold a word. Without it none is known to
       // be rare, so none outweighs another or an acronym beside it.
       const entities = indexed ? ((await this.leiMirror.store.readState()).total ?? 0) : 0;
+      const placesIndexed = indexed && leiAddressPlacesIndexed(handle);
       const scoring = {
         queryTokens,
         minScore: opts.minScore ?? this.config.fuzzyMinScore,
         queries: readQuery(
           opts.query,
           (word) => !indexed || isCommonLeiWord(handle, word, entities),
+          () => false,
+          placesIndexed ? (word) => isLeiAddressPlace(handle, word) : () => false,
+          placesIndexed
+            ? (first, second) => isLeiAddressPlacePair(handle, first, second)
+            : () => false,
         ),
       };
       fuzzy = indexed
@@ -2997,6 +3278,24 @@ const holdMany = (handle: SqliteHandle, table: string, expression: string, limit
     .prepare(`SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT 1 OFFSET ?`)
     .get(expression, limit) != null;
 
+/** Whether more than `limit` distinct designations hold the names matching `expression`. */
+function holdManyDesignations(handle: SqliteHandle, expression: string, limit: number): boolean {
+  if (!holdMany(handle, NAME_SUPPLEMENT_FTS_TABLE, expression, limit)) return false;
+  return (
+    handle
+      .prepare(
+        `SELECT 1 FROM (
+           SELECT DISTINCT n.designation_id
+           FROM ${NAME_SUPPLEMENT_FTS_TABLE} f
+           CROSS JOIN ${NAME_TABLE} n ON n.rowid = f.rowid
+           WHERE ${NAME_SUPPLEMENT_FTS_TABLE} MATCH ?
+           LIMIT 1 OFFSET ?
+         )`,
+      )
+      .get(expression, limit) != null
+  );
+}
+
 /** The `MATCH` expression for the lists' names that hold `word`, as published or romanized. */
 const heldAs = ({ latin, text }: NamePart): string =>
   `comparison_normalized : (${[...new Set([text, latin])]
@@ -3005,16 +3304,179 @@ const heldAs = ({ latin, text }: NamePart): string =>
     .join(' OR ')})`;
 
 /**
+ * Extract standalone alphabetic one-word address segments and trailing alphabetic
+ * two-word city/country segments (`Hong Kong`, `Abu Dhabi`, `New York`, `St Petersburg`),
+ * excluding digits and street/floor/district terms. Linear in input length.
+ */
+export function extractAddressPlaces(addresses: readonly (string | undefined)[]): Set<string> {
+  const places = new Set<string>();
+  for (const address of addresses) {
+    if (!address) continue;
+    const alphaSegments: string[][] = [];
+    for (const raw of address.split(',')) {
+      const tokens = tokenize(fold(raw));
+      if (tokens.length === 0 || !tokens.every((token) => ADDRESS_ALPHA_TOKEN.test(token))) {
+        continue;
+      }
+      alphaSegments.push(tokens);
+      if (tokens.length === 1) {
+        const word = tokens[0] as string;
+        if (
+          word.length >= 3 &&
+          !ADDRESS_NON_PLACE_WORDS.has(word) &&
+          !ADDRESS_STANDALONE_QUALIFIERS.has(word)
+        ) {
+          places.add(word);
+        }
+      }
+    }
+    for (const tokens of alphaSegments.slice(-3)) {
+      if (tokens.length !== 2) continue;
+      const [first, second] = tokens as [string, string];
+      if (
+        first.length >= 2 &&
+        second.length >= 2 &&
+        !ADDRESS_NON_PLACE_WORDS.has(first) &&
+        !ADDRESS_NON_PLACE_WORDS.has(second) &&
+        second !== 'st'
+      ) {
+        places.add(`${first} ${second}`);
+      }
+    }
+  }
+  return places;
+}
+
+/** Distinct address-derived place keys from one designation's published addresses. */
+function designationAddressPlaces(addresses: readonly AddressRecord[]): Set<string> {
+  return extractAddressPlaces(addresses.flatMap(({ country, full }) => [full, country]));
+}
+
+/** Accumulate one record's distinct place keys into corpus counts. */
+function addAddressPlaceCounts(counts: Map<string, number>, places: ReadonlySet<string>): void {
+  for (const place of places) counts.set(place, (counts.get(place) ?? 0) + 1);
+}
+
+/** Bulk-insert accumulated place counts (`>= minCount`) into `table`. */
+function writeAddressPlaces(
+  handle: SqliteHandle,
+  table: string,
+  counts: ReadonlyMap<string, number>,
+  minCount = 1,
+): void {
+  const insert = handle.prepare(`INSERT INTO ${table} (place, count) VALUES (?, ?)`);
+  for (const [place, count] of counts) {
+    if (count >= minCount) insert.run(place, count);
+  }
+}
+
+interface AddressPlaceDeltaStatements {
+  decrement: SqliteStatement;
+  increment: SqliteStatement;
+  prune: SqliteStatement;
+}
+
+function prepareAddressPlaceDelta(
+  handle: SqliteHandle,
+  table: string,
+): AddressPlaceDeltaStatements {
+  return {
+    increment: handle.prepare(
+      `INSERT INTO ${table} (place, count) VALUES (?, 1) ON CONFLICT(place) DO UPDATE SET count = count + 1`,
+    ),
+    decrement: handle.prepare(`UPDATE ${table} SET count = count - 1 WHERE place = ?`),
+    prune: handle.prepare(`DELETE FROM ${table} WHERE place = ? AND count <= 0`),
+  };
+}
+
+function applyAddressPlaceDelta(
+  stmts: AddressPlaceDeltaStatements,
+  oldPlaces: ReadonlySet<string> | undefined,
+  newPlaces: ReadonlySet<string>,
+): void {
+  if (oldPlaces) {
+    for (const place of oldPlaces) {
+      if (!newPlaces.has(place)) {
+        stmts.decrement.run(place);
+        stmts.prune.run(place);
+      }
+    }
+  }
+  for (const place of newPlaces) {
+    if (!oldPlaces?.has(place)) stmts.increment.run(place);
+  }
+}
+
+function addressPlaceCount(handle: SqliteHandle, table: string, place: string): number {
+  return (
+    handle.prepare<{ count: number }>(`SELECT count FROM ${table} WHERE place = ?`).get(place)
+      ?.count ?? 0
+  );
+}
+
+/** Whether `word` is a mirror-derived place on sanctions (`addrSeg >= 5 && addrSeg >= distinctDesignations`). */
+function isAddressPlace(handle: SqliteHandle, word: NamePart): boolean {
+  const count =
+    word.latin && word.latin !== word.text
+      ? Math.max(
+          addressPlaceCount(handle, ADDRESS_PLACE_TABLE, word.text),
+          addressPlaceCount(handle, ADDRESS_PLACE_TABLE, word.latin),
+        )
+      : addressPlaceCount(handle, ADDRESS_PLACE_TABLE, word.text);
+  if (count < MIN_ADDRESS_PLACE_COUNT) return false;
+  return !holdManyDesignations(handle, heldAs(word), count);
+}
+
+/** Whether `first second` is a mirror-derived two-word place on sanctions (`addrSeg2 >= 5 && addrSeg2 >= min(des(a), des(b))`). */
+function isAddressPlacePair(handle: SqliteHandle, first: NamePart, second: NamePart): boolean {
+  const published = `${first.text} ${second.text}`;
+  const romanized = `${first.latin} ${second.latin}`;
+  const count =
+    first.latin && second.latin && romanized !== published
+      ? Math.max(
+          addressPlaceCount(handle, ADDRESS_PLACE_TABLE, published),
+          addressPlaceCount(handle, ADDRESS_PLACE_TABLE, romanized),
+        )
+      : addressPlaceCount(handle, ADDRESS_PLACE_TABLE, published);
+  if (count < MIN_ADDRESS_PLACE_COUNT) return false;
+  return (
+    !holdManyDesignations(handle, heldAs(first), count) ||
+    !holdManyDesignations(handle, heldAs(second), count)
+  );
+}
+
+/** Whether `word` is a mirror-derived place on GLEIF (`addrSeg >= 5 && addrSeg >= matchingNames`). */
+function isLeiAddressPlace(handle: SqliteHandle, { text }: NamePart): boolean {
+  const count = addressPlaceCount(handle, LEI_ADDRESS_PLACE_TABLE, text);
+  if (count < MIN_ADDRESS_PLACE_COUNT) return false;
+  return !holdMany(handle, LEI_NAME_FTS_TABLE, `normalized : "${text}"`, count);
+}
+
+/** Whether `first second` is a mirror-derived two-word place on GLEIF. */
+function isLeiAddressPlacePair(handle: SqliteHandle, first: NamePart, second: NamePart): boolean {
+  const count = addressPlaceCount(handle, LEI_ADDRESS_PLACE_TABLE, `${first.text} ${second.text}`);
+  if (count < MIN_ADDRESS_PLACE_COUNT) return false;
+  return (
+    !holdMany(handle, LEI_NAME_FTS_TABLE, `normalized : "${first.text}"`, count) ||
+    !holdMany(handle, LEI_NAME_FTS_TABLE, `normalized : "${second.text}"`, count)
+  );
+}
+
+/**
  * A query prepared to be held to each kind of name, `isCommon` telling the words many
- * listed names hold, and `areInitials` whether two letters it writes apart are a
- * person's rather than an acronym.
+ * listed names hold, `areInitials` whether two letters it writes apart are a person's
+ * rather than an acronym, and `isPlace`/`isPlacePair` telling mirror-derived places.
  */
 function readQuery(
   query: string,
   isCommon: (word: NamePart) => boolean,
   areInitials: (readings: Record<NameOwner, NameReading>) => boolean = () => false,
+  isPlace: (word: NamePart) => boolean = () => false,
+  isPlacePair: (first: NamePart, second: NamePart) => boolean = () => false,
 ): Record<NameOwner, PreparedName> {
-  const memo = new Map<string, boolean>();
+  const commonMemo = new Map<string, boolean>();
+  const placeMemo = new Map<string, boolean>();
+  const pairPlaceMemo = new Map<string, boolean>();
   const readings = { person: readName(query, 'person'), entity: readName(query, 'entity') };
   const initials = areInitials(readings);
   const prepare = (reading: NameReading) => {
@@ -3023,12 +3485,31 @@ function readQuery(
     if (words.length < 2 && !reading.own.some(isPair)) {
       return prepareName(reading, undefined, initials);
     }
-    for (const word of words) if (!memo.has(word.text)) memo.set(word.text, isCommon(word));
-    return prepareName(
-      reading,
-      new Set(words.map(({ text }) => text).filter((text) => memo.get(text))),
-      initials,
-    );
+    const common = new Set<string>();
+    const places = new Set<string>();
+    for (const word of words) {
+      if (!commonMemo.has(word.text)) commonMemo.set(word.text, isCommon(word));
+      if (commonMemo.get(word.text)) common.add(word.text);
+      if (!placeMemo.has(word.text)) placeMemo.set(word.text, isPlace(word));
+      if (placeMemo.get(word.text)) places.add(word.text);
+    }
+    for (let i = 0; i + 1 < reading.parts.length; i++) {
+      const first = reading.parts[i] as NamePart;
+      const second = reading.parts[i + 1] as NamePart;
+      if (
+        (first.kind !== 'word' && first.kind !== 'particle') ||
+        (second.kind !== 'word' && second.kind !== 'particle')
+      ) {
+        continue;
+      }
+      const key = `${first.text} ${second.text}`;
+      if (!pairPlaceMemo.has(key)) pairPlaceMemo.set(key, isPlacePair(first, second));
+      if (pairPlaceMemo.get(key)) {
+        if (first.kind === 'word') places.add(first.text);
+        if (second.kind === 'word') places.add(second.text);
+      }
+    }
+    return prepareName(reading, common, initials, places);
   };
   return { person: prepare(readings.person), entity: prepare(readings.entity) };
 }
@@ -3054,11 +3535,13 @@ function writesInitials(
 /**
  * The words that block a query's candidates: its own, as published and as
  * romanized, however its letters are read, and the rest, `beside` them, which
- * only narrow a block that did not fit.
+ * only narrow a block that did not fit. Joined two-letter lookups (`MZ`, `BG`)
+ * stay enabled whenever `includeJoined` is true (`entityType !== 'person'`).
  */
 function blockingWords(
   queries: Record<NameOwner, PreparedName>,
   queryTokens: readonly string[],
+  includeJoined = true,
 ): { beside: string[]; joined: string[]; published: string[]; romanized: string[] } {
   const own = [queries.person.reading, queries.entity.reading]
     .filter(({ hasWord }) => hasWord)
@@ -3067,9 +3550,9 @@ function blockingWords(
   const published = own.length > 0 ? [...new Set(own.map(({ text }) => text))] : [...queryTokens];
   return {
     published,
-    joined: queries.entity.initials
-      ? []
-      : queries.entity.reading.parts.filter(isPair).map((part) => part.text),
+    joined: includeJoined
+      ? queries.entity.reading.parts.filter(isPair).map((part) => part.text)
+      : [],
     romanized: [...new Set(own.map(({ latin }) => latin))].filter((text) => text !== ''),
     beside: queryTokens.filter((token) => !published.includes(token)),
   };
@@ -3329,6 +3812,21 @@ function writeLeiSignatureStamp(handle: SqliteHandle, stamp: string): void {
     .run(`v1:${stamp}`);
 }
 
+/** True when GLEIF address places have been built for the current typed-name stamp. */
+function leiAddressPlacesIndexed(handle: SqliteHandle): boolean {
+  const stamp = handle
+    .prepare<{ stamp: string }>(`SELECT stamp FROM ${LEI_ADDRESS_PLACE_STAMP_TABLE} WHERE id = 1`)
+    .get()?.stamp;
+  const names = leiNameStamp(handle);
+  return names !== undefined && stamp === `v1:${names}`;
+}
+
+function writeLeiAddressPlaceStamp(handle: SqliteHandle, stamp: string): void {
+  handle
+    .prepare(`INSERT OR REPLACE INTO ${LEI_ADDRESS_PLACE_STAMP_TABLE}(id, stamp) VALUES (1, ?)`)
+    .run(`v1:${stamp}`);
+}
+
 /**
  * A UN reference number as the UN list and the lists implementing it publish
  * one: a two-letter regime code, `e` (entity) or `i` (individual), a dot, and
@@ -3439,15 +3937,18 @@ function rebuildNameIndex(handle: SqliteHandle, stamp: string): void {
   dropNameIndex(handle);
   ensureDesignationAuxSchema(handle);
   const insert = prepareNameInsert(handle);
-  walkDesignations(handle, (row, payload) =>
-    writeNames(insert, row.id, row.primary_name, payload.aliases),
-  );
+  const placeCounts = new Map<string, number>();
+  walkDesignations(handle, (row, payload) => {
+    writeNames(insert, row.id, row.primary_name, payload.aliases);
+    addAddressPlaceCounts(placeCounts, designationAddressPlaces(payload.addresses));
+  });
+  writeAddressPlaces(handle, ADDRESS_PLACE_TABLE, placeCounts);
   rebuildRemovalNames(handle);
   writeNameIndexStamp(handle, stamp);
 }
 
 /** Stamp prefix for the current name-index build rules. */
-const NAME_STAMP_VERSION = 'v2:';
+const NAME_STAMP_VERSION = 'v3:';
 
 /**
  * True when the name index has to be rebuilt before it can be read: it carries
@@ -3492,20 +3993,23 @@ function compareFuzzyRank(a: Ranked<unknown>, b: Ranked<unknown>): number {
 }
 
 /**
- * The first four keys say something only of a query that mixes common and rare words.
- * Its rare word can be a place beside the name, so a listed name the query holds in full
- * goes first, then one that shares three of its words. Two common words are weaker
- * evidence than a rare one, and a lone one (`General` in `General Shoigu`) than either.
+ * The leading keys say something only of a query that mixes word tiers (rare > place > common).
+ * A listed name held in full goes first, then one that shares three of its words, then more
+ * rare words (exact before loose), then more place words, then an in-order full name. After
+ * score and letters-alone tie-break, more matched own words go first, exact before loose.
  */
 function compareNameMatch(a: NameMatch, b: NameMatch): number {
   return (
     b.fullNameWords - a.fullNameWords ||
     b.spelledPairs - a.spelledPairs ||
     b.rareWords - a.rareWords ||
+    b.exactRareWords - a.exactRareWords ||
+    b.placeWords - a.placeWords ||
     Number(b.fullNameInOrder) - Number(a.fullNameInOrder) ||
     b.score - a.score ||
     Number(a.lettersAlone) - Number(b.lettersAlone) ||
     b.rankWords - a.rankWords ||
+    b.exactWords - a.exactWords ||
     b.covered - a.covered ||
     a.phonetic - b.phonetic
   );

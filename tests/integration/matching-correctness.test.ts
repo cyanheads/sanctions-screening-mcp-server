@@ -20,6 +20,7 @@ import { SOURCE_CODES } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
 import {
   freshService,
+  restartGlobalService,
   type SeededService,
   seededGlobalService,
   seededService,
@@ -2276,5 +2277,328 @@ describe('transliterated-only records on a list a native-script strict hit settl
     ]);
     expect(text).toContain('**Entry ID:** BEL0166');
     expect(text).toContain('**Entry ID:** RUS1074');
+  });
+});
+
+describe('address places, exact full-name ranking, common-only order, and dotted-letter typos (issues #148, #154, #156, #157)', () => {
+  let harness: SeededService;
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+
+  const record = (
+    id: string,
+    entityType: NormalizedDesignation['entityType'],
+    primaryName: string,
+    extra: { aliases?: string[]; addresses?: string[] } = {},
+  ): NormalizedDesignation => {
+    const [source, sourceEntryId] = id.split(':') as [SourceCode, string];
+    return {
+      id,
+      source,
+      sourceEntryId,
+      entityType,
+      primaryName,
+      payload: {
+        aliases: (extra.aliases ?? []).map((name) => ({ name, nameType: 'aka' as const })),
+        identifiers: [],
+        addresses: (extra.addresses ?? []).map((full) => ({ full })),
+        datesOfBirth: [],
+        nationalities: [],
+      },
+    };
+  };
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>): string =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  it('ranks a one-word company ahead of city-only names using mirror-derived 1-word and 2-word address places (issue #148)', async () => {
+    harness = await seededGlobalService();
+    // Seed 6 records with addresses in Tehran, Dubai, Hong Kong, Abu Dhabi, New York, St Petersburg, and Shanghai.
+    // Use realistic postal/street prefixes so extraction proves it skips digits and street/floor/district terms.
+    const addrFillers = Array.from({ length: 6 }, (_, i) =>
+      record(`un:ADDR-${i}`, 'organization', `Unrelated Filler Entity ${i}`, {
+        addresses: [
+          `No. ${i + 1} Ferdowsi Ave, 3rd Floor, Tehran, 11365, Iran`,
+          `PO Box ${700 + i}, Abu Dhabi, United Arab Emirates`,
+          `480 Park Avenue, Apt. ${i + 1}B, New York, NY, 10022, United States`,
+          `2 Liter a Pl. Rastrelli, St. Petersburg, 191124, Russia`,
+          `Flat ${i + 1}, Ground Floor, Haidian District, Hong Kong, China`,
+          `No. ${i + 1} Nanjing Road, Shanghai, 200001, China`,
+        ],
+      }),
+    );
+    // Alias inflation: 120 Gazprom designations x 3 aliases = 360 name rows (> 200), still rare by distinct designations (#154 + #148).
+    const gazpromAliases = Array.from({ length: 120 }, (_, i) =>
+      record(`eu:GAZ-${i}`, 'organization', `Gazprom Subsidiary ${i}`, {
+        aliases: [`Gazprom Sub Alias A ${i}`, `Gazprom Sub Alias B ${i}`],
+      }),
+    );
+    await harness.service.ingestDesignations([
+      ...addrFillers,
+      ...gazpromAliases,
+      // Place-named competitors that sort ahead by list/ID if tied.
+      record('ofac_sdn:100', 'organization', 'MSP Kala Naft Co. Tehran'),
+      record('ofac_sdn:101', 'organization', 'Hong Kong Ltd'),
+      record('ofac_sdn:102', 'organization', 'Abu Dhabi LLC'),
+      record('ofac_sdn:103', 'organization', 'Rim Group Properties of New York'),
+      record('ofac_sdn:104', 'organization', 'Joint Stock Company The St. Petersburg Exchange'),
+      record('ofac_sdn:105', 'organization', 'Shanghai Electric'),
+      record('ofac_sdn:106', 'organization', 'Tehran Pishro Trading Co.'),
+      record('ofac_sdn:107', 'organization', 'Behran Trading Company'),
+      record('ofac_sdn:108', 'organization', 'Tehran Gostaresh'),
+      record('ofac_sdn:109', 'organization', 'Bank of Moscow'),
+      record('ofac_sdn:110', 'person', 'Sergei Borissovich Korolev'),
+      record('ofac_sdn:111', 'person', 'Sergei Ivanov'),
+      record('ofac_sdn:112', 'organization', 'Research Production Association North'),
+      // Targets sorting AFTER the place-only entries by list order (`uk` after `ofac_sdn`).
+      record('uk:200', 'organization', 'Huawei Technologies Co., Ltd.'),
+      record('uk:201', 'organization', 'VTB Bank PJSC'),
+      record('uk:202', 'organization', 'Rosneft Oil Company'),
+      // Common words for Tehran Trading Group, Bank of Moscow, Sergei Korolev, Research Production Association Shanghai.
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-T-${i}`, 'organization', `Trading Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-G-${i}`, 'organization', `Group Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-B-${i}`, 'organization', `Bank Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-S-${i}`, 'person', `Sergei Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-R-${i}`, 'organization', `Research Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-P-${i}`, 'organization', `Production Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-A-${i}`, 'organization', `Association Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:C-ABU-${i}`, 'person', `Abu Filler ${i}`),
+      ),
+      // 6 addresses in Korolev and Moscow so both are mirror-derived places.
+      ...Array.from({ length: 6 }, (_, i) =>
+        record(`un:KM-${i}`, 'organization', `Other Place Filler ${i}`, {
+          addresses: [`10 Main St, Korolev, Moscow, Russia`],
+        }),
+      ),
+    ]);
+
+    for (const [query, expectedPrefix] of [
+      ['Huawei Tehran', 'Huawei Technologies'],
+      ['Gazprom Tehran', 'Gazprom Subsidiary'],
+      ['Huawei Hong Kong', 'Huawei Technologies'],
+      ['VTB Abu Dhabi', 'VTB Bank'],
+      ['Gazprom New York', 'Gazprom Subsidiary'],
+      ['Rosneft St Petersburg', 'Rosneft Oil Company'],
+      ['Tehran Gostaresh', 'Tehran Gostaresh'],
+      ['Bank of Moscow', 'Bank of Moscow'],
+      ['Tehran Trading Group', 'Tehran Pishro Trading'],
+      ['Sergei Korolev', 'Sergei Borissovich Korolev'],
+    ] as const) {
+      const res = await runToolContract(screenNameTool, { name: query, limit: 5 });
+      const { hits } = res.structuredContent as { hits: { matchedName: string }[] };
+      expect(hits[0]?.matchedName, query).toContain(expectedPrefix);
+      expect(textOf(res), query).toContain(`### ${hits[0]?.matchedName}`);
+    }
+
+    // Single-word Shanghai-only hit is NOT admitted for Research Production Association Shanghai.
+    const rpa = await runToolContract(screenNameTool, {
+      name: 'Research Production Association Shanghai',
+      limit: 25,
+    });
+    const rpaHits = (rpa.structuredContent as { hits: { matchedName: string }[] }).hits;
+    expect(rpaHits[0]?.matchedName).toBe('Research Production Association North');
+    expect(rpaHits.map((h) => h.matchedName)).not.toContain('Shanghai Electric');
+
+    // Simulating an older v2: mirror rebuilds address_place automatically on reopen via NAME_STAMP_VERSION (v3:).
+    const raw = await harness.service.designations.raw();
+    raw.exec("DELETE FROM address_place; UPDATE name_index_stamp SET stamp = 'v2:older';");
+    harness = await restartGlobalService(harness);
+    const reopened = await runToolContract(screenNameTool, { name: 'Huawei Tehran', limit: 3 });
+    const reopenedHits = (reopened.structuredContent as { hits: { matchedName: string }[] }).hits;
+    expect(reopenedHits[0]?.matchedName).toContain('Huawei Technologies');
+    const reopenedRaw = await harness.service.designations.raw();
+    expect(
+      reopenedRaw.prepare<{ stamp: string }>('SELECT stamp FROM name_index_stamp').get()?.stamp,
+    ).toMatch(/^v3:/);
+    expect(
+      reopenedRaw
+        .prepare<{ count: number }>("SELECT count FROM address_place WHERE place = 'tehran'")
+        .get()?.count,
+    ).toBeGreaterThanOrEqual(6);
+  });
+
+  it('ranks exact rare words ahead of loose full names and guards loose-rare admission (issue #154)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      // Loose `Iran Air` sorts ahead by entry ID if tied.
+      record('ofac_sdn:100', 'organization', 'Iran Air'),
+      record('ofac_sdn:101', 'organization', 'Niru Battery Mfg. Co.'),
+      record('ofac_sdn:11195', 'organization', 'IRAN AIRCRAFT MANUFACTURING INDUSTRIAL COMPANY'),
+      // Noise candidates for Idmon.
+      record('eu:200', 'person', 'Lajonel Dimon'),
+      record('eu:201', 'organization', 'Valstybes Imone Keliu Prieziura'),
+      record(
+        'mdb_debarred:300',
+        'organization',
+        'Idmon Engineering and Construction Company Limited',
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:IR-${i}`, 'organization', `Iran Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:EN-${i}`, 'organization', `Engineering Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:CO-${i}`, 'organization', `Construction Filler ${i}`),
+      ),
+    ]);
+
+    const iran = await runToolContract(screenNameTool, {
+      name: 'Iran Aircraft Mfg. In. Co.',
+      limit: 5,
+    });
+    const iranHits = (
+      iran.structuredContent as { hits: { sourceEntryId: string; matchedName: string }[] }
+    ).hits;
+    expect(iranHits[0]?.sourceEntryId).toBe('11195');
+    expect(textOf(iran)).toContain('### IRAN AIRCRAFT MANUFACTURING INDUSTRIAL COMPANY');
+
+    const idmon = await runToolContract(screenNameTool, {
+      name: 'Idmon Engineering and Construction Company Limited',
+      sources: ['ofac_sdn', 'eu'],
+      limit: 25,
+    });
+    const idmonHits = (idmon.structuredContent as { hits: { matchedName: string }[] }).hits;
+    expect(idmonHits).toEqual([]);
+    expect(textOf(idmon)).toContain('No potential matches found');
+
+    // Near-exact rare typos on multi-word listed entities still match even beside common corporate words.
+    await harness.service.ingestDesignations([
+      record('ofac_sdn:16911', 'organization', 'Joint Stock Company Concern Kalashnikov'),
+      record('ofac_sdn:10762', 'organization', 'BELARUSIAN OIL TRADING HOUSE'),
+      record('ofac_sdn:49696', 'organization', 'Sino Trade Co. Ltd.'),
+      ...Array.from({ length: 6 }, (_, i) =>
+        record(`un:SG-${i}`, 'organization', `Singapore Addr Filler ${i}`, {
+          addresses: [`${i + 1} Marina Way, Singapore`],
+        }),
+      ),
+      ...Array.from({ length: 6 }, (_, i) =>
+        record(`un:NK-${i}`, 'organization', `DPRK Addr Filler ${i}`, {
+          addresses: [`Pyongyang, Korea, North`],
+        }),
+      ),
+      record('ofac_sdn:401', 'organization', 'North Drilling Company'),
+      record('ofac_sdn:402', 'organization', 'North Caucasus Logistics'),
+      record('ofac_sdn:403', 'organization', 'Dilligas Trading Co., Inc.'),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:OIL-${i}`, 'organization', `Oil Filler ${i}`),
+      ),
+      ...Array.from({ length: 201 }, (_, i) =>
+        record(`ca:TRD-${i}`, 'organization', `Trading Filler ${i}`),
+      ),
+    ]);
+
+    const kalashnikov = await runToolContract(screenNameTool, {
+      name: 'Kalashnikv Engineering Construction',
+      limit: 10,
+    });
+    expect(
+      (kalashnikov.structuredContent as { hits: { sourceEntryId: string }[] }).hits.some(
+        (h) => h.sourceEntryId === '16911',
+      ),
+    ).toBe(true);
+
+    // Exact common words (`Oil Trading`) beat double-typo loose place match (`Sino Trade` on `Singapore`).
+    const oilSg = await runToolContract(screenNameTool, {
+      name: 'Oil Trading Singapore',
+      limit: 5,
+    });
+    const oilSgHits = (oilSg.structuredContent as { hits: { sourceEntryId: string }[] }).hits;
+    expect(oilSgHits[0]?.sourceEntryId).toBe('10762');
+
+    // Inverted-comma `Korea, North` does not demote `North` into a place word.
+    const raw = await harness.service.designations.raw();
+    expect(
+      raw.prepare<{ count: number }>("SELECT count FROM address_place WHERE place = 'north'").get(),
+    ).toBeUndefined();
+  });
+
+  it('ranks a listed person with a rare word ahead of non-contiguous common-only names (issue #156)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      record('ofac_sdn:10', 'person', 'ABU ALI'),
+      record('ofac_sdn:11', 'person', "'ALI Abu"),
+      record('ofac_sdn:15692', 'person', 'AL-SAUDI Abu Maryam'),
+      ...Array.from({ length: 201 }, (_, i) => record(`ca:ABU-${i}`, 'person', `Abu Filler ${i}`)),
+      ...Array.from({ length: 201 }, (_, i) => record(`ca:ALI-${i}`, 'person', `Ali Filler ${i}`)),
+    ]);
+
+    const res = await runToolContract(screenNameTool, { name: 'Abu Maryam Ali', limit: 5 });
+    const { hits } = res.structuredContent as {
+      hits: { sourceEntryId: string; matchedName: string }[];
+    };
+    expect(hits[0]?.sourceEntryId).toBe('15692');
+    expect(textOf(res)).toContain('### AL-SAUDI Abu Maryam');
+    // Offset past end returns empty page cleanly.
+    const past = await runToolContract(screenNameTool, { name: 'Abu Maryam Ali', offset: 100 });
+    expect((past.structuredContent as { hits: unknown[] }).hits).toEqual([]);
+  });
+
+  it('finds dotted two-letter ships/companies with a typo via joined lookup while rejecting EP- aircraft on initials (issue #157)', async () => {
+    harness = await seededGlobalService();
+    // Crowd `ala` past FUZZY_POOL_BUDGET (2000) on ofac_sdn so `Alantis M.Z.` MUST rely on the joined `mz` block!
+    const alaCrowd = Array.from({ length: 2005 }, (_, i) =>
+      record(`ofac_sdn:CROWD-${i}`, 'organization', `Alabaster Crowd ${i}`),
+    );
+    await harness.service.ingestDesignations([
+      ...alaCrowd,
+      record('ofac_sdn:54542', 'vessel', 'Atlantis MZ'),
+      record('ofac_sdn:32111', 'organization', 'ADLER BG AD'),
+      record('ofac_sdn:15468', 'aircraft', 'EP-MNT'),
+      record('ofac_sdn:15469', 'aircraft', 'EP-MNG'),
+      record('ofac_sdn:15470', 'organization', 'EP Van den Berg'),
+    ]);
+
+    const alantis = await runToolContract(screenNameTool, { name: 'Alantis M.Z.', limit: 25 });
+    const alantisHits = (
+      alantis.structuredContent as { hits: { sourceEntryId: string; matchedName: string }[] }
+    ).hits;
+    expect(alantisHits.some((h) => h.sourceEntryId === '54542')).toBe(true);
+    expect(textOf(alantis)).toContain('### Atlantis MZ');
+
+    const aler = await runToolContract(screenNameTool, { name: 'Aler B.G. AD', limit: 25 });
+    const alerHits = (aler.structuredContent as { hits: { sourceEntryId: string }[] }).hits;
+    expect(alerHits.some((h) => h.sourceEntryId === '32111')).toBe(true);
+
+    // E.P. Montague returns ZERO EP- aircraft.
+    const montague = await runToolContract(screenNameTool, { name: 'E.P. Montague', limit: 25 });
+    const montagueHits = (montague.structuredContent as { hits: { matchedName: string }[] }).hits;
+    expect(montagueHits.filter((h) => /^EP-/i.test(h.matchedName))).toEqual([]);
+
+    // E.P. Vandenberg still finds EP Van den Berg via whole-name similarity of remaining words.
+    const vandenberg = await runToolContract(screenNameTool, {
+      name: 'E.P. Vandenberg',
+      limit: 25,
+    });
+    expect(
+      (vandenberg.structuredContent as { hits: { sourceEntryId: string }[] }).hits.some(
+        (h) => h.sourceEntryId === '15470',
+      ),
+    ).toBe(true);
+
+    // Explicit entityType: 'person' skips joined lookup and excludes Atlantis MZ.
+    const personOnly = await runToolContract(screenNameTool, {
+      name: 'Alantis M.Z.',
+      entityType: 'person',
+      limit: 25,
+    });
+    expect((personOnly.structuredContent as { hits: { sourceEntryId: string }[] }).hits).toEqual(
+      [],
+    );
   });
 });

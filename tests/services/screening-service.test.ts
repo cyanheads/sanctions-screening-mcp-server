@@ -1765,11 +1765,50 @@ describe('resolveEntity — query-token coverage ranking (issue #15)', () => {
     });
   });
 
-  it('keeps the LEI as the terminal key when score and coverage tie', async () => {
+  it('ranks two exact words ahead of one exact plus one loose word at equal coverage, and keeps LEI as the terminal tie-break', async () => {
+    const TIED_EXACT_LEI = '0000WEAKCOVERAGE0000';
+    await svc.ingestLeiEntities([
+      {
+        lei: TIED_EXACT_LEI,
+        legalName: 'Boreal Holdings Group Ltd',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+    ]);
     const res = await resolveFuzzy();
-    const tied = res.matches.filter((m) => m.score === 1 && m.queryTokenCoverage?.covered === 2);
-    expect(tied.length).toBeGreaterThan(1);
-    expect(tied.map((m) => m.lei)).toEqual([...tied.map((m) => m.lei)].sort());
+    const order = res.matches.map((m) => m.lei);
+    // Both TIED_EXACT_LEI and WEAK_LEI match 2/4 words exactly (Holdings, Group), so
+    // LEI order breaks their tie; both rank ahead of 529900T8BM49AURSDO55 (1 exact + 1 loose).
+    expect(order.indexOf(TIED_EXACT_LEI)).toBeLessThan(order.indexOf(WEAK_LEI));
+    expect(order.indexOf(WEAK_LEI)).toBeLessThan(order.indexOf('529900T8BM49AURSDO55'));
+  });
+
+  it('keeps higher word coverage ahead of fewer words with more exact matches', async () => {
+    const TWO_EXACT_LEI = '1111TWOEXACTWORDS011';
+    await svc.ingestLeiEntities([
+      {
+        lei: TWO_EXACT_LEI,
+        legalName: 'Aurora Holding Group Ltd',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+    ]);
+    // 4/4 words (1 exact "Group" + 3 typos) must still outrank 2/4 words (2 exact "Holding", "Group").
+    const res = await svc.resolveEntity(
+      {
+        query: 'Testlandia Maritim Holding Group',
+        matchMode: 'fuzzy',
+        status: 'any',
+        limit: 25,
+      },
+      ctx,
+    );
+    const full = res.matches.findIndex((m) => m.lei === FULL_LEI);
+    const twoExact = res.matches.findIndex((m) => m.lei === TWO_EXACT_LEI);
+    expect(full).toBe(0);
+    expect(twoExact).toBeGreaterThan(full);
   });
 
   it('reports the coverage of the same name it reports the score for', async () => {

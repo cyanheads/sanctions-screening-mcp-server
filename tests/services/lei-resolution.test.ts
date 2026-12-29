@@ -1417,3 +1417,179 @@ describe('fuzzy LEI coverage is one-to-one, forms aside, with a distinct-word fl
     expect(hit?.queryTokenCoverage).toEqual({ covered: 5, total: 7 });
   });
 });
+
+describe('GLEIF address places, exact full-name ranking, and common-only order (issues #148, #154, #156)', () => {
+  it('ranks a company ahead of place-only entities once GLEIF address places are indexed, and degrades cleanly without them (issue #148)', async () => {
+    const addrFillers = Array.from({ length: 6 }, (_, i) => ({
+      lei: lei(`AFILL${i}`),
+      legalName: `Unrelated Holding ${i} Ltd`,
+      otherNames: [],
+      jurisdiction: 'AE',
+      status: 'ISSUED',
+      legalAddress: `PO Box ${100 + i}, Dubai, AE`,
+      headquartersAddress: `10 Kongens Nytorv, Copenhagen, 1050, DK`,
+    }));
+    await svc.ingestLeiEntities([
+      ...addrFillers,
+      // Place-only entities whose LEIs sort ahead of the target companies.
+      {
+        lei: lei('AAA01'),
+        legalName: 'COMMERCIAL BANK OF DUBAI',
+        otherNames: [],
+        jurisdiction: 'AE',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('AAA02'),
+        legalName: 'Dubai Ltd',
+        otherNames: [],
+        jurisdiction: 'AE',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('AAA03'),
+        legalName: 'Copenhagen Bicycles ApS',
+        otherNames: [],
+        jurisdiction: 'DK',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('AAA04'),
+        legalName: 'Copenhagen Infrastructure Growth Markets Fund II',
+        otherNames: [],
+        jurisdiction: 'DK',
+        status: 'ISSUED',
+      },
+      // Target companies sorting AFTER `AAA*`.
+      {
+        lei: lei('ZZZ01'),
+        legalName: 'PAO Gazprom',
+        otherNames: [],
+        jurisdiction: 'RU',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('ZZZ02'),
+        legalName: 'Maersk A/S',
+        otherNames: [],
+        jurisdiction: 'DK',
+        status: 'ISSUED',
+      },
+    ]);
+    await svc.indexLeiFuzzyNames();
+
+    const gazprom = await resolve({ query: 'Gazprom Dubai', matchMode: 'fuzzy' });
+    expect(gazprom.matches[0]?.lei).toBe(lei('ZZZ01'));
+
+    const maersk = await resolve({ query: 'Maersk Copenhagen', matchMode: 'fuzzy' });
+    expect(maersk.matches[0]?.lei).toBe(lei('ZZZ02'));
+
+    // Without the GLEIF place index (as on an upgraded 0.9.2 mirror), resolution degrades cleanly without error.
+    const handle = await svc.leiEntities.raw();
+    handle.exec('DELETE FROM lei_address_place; DELETE FROM lei_address_place_stamp;');
+    expect(await svc.leiAddressPlacesIndexed()).toBe(false);
+    const degraded = await resolve({ query: 'Gazprom Dubai', matchMode: 'fuzzy' });
+    expect(degraded.matches.some((m) => m.lei === lei('ZZZ01'))).toBe(true);
+    // Out-of-band indexLeiFuzzyNames() rebuilds lei_address_place and restores ranking.
+    await svc.indexLeiFuzzyNames();
+    expect(await svc.leiAddressPlacesIndexed()).toBe(true);
+    const restored = await resolve({ query: 'Gazprom Dubai', matchMode: 'fuzzy' });
+    expect(restored.matches[0]?.lei).toBe(lei('ZZZ01'));
+
+    // Incremental delta replacing addresses updates lei_address_place counts accurately.
+    const beforeDubai = handle
+      .prepare<{ count: number }>("SELECT count FROM lei_address_place WHERE place = 'dubai'")
+      .get()?.count;
+    expect(beforeDubai).toBe(6);
+    await svc.ingestLeiEntities([
+      {
+        lei: lei('AFILL0'),
+        legalName: 'Unrelated Holding 0 Ltd',
+        otherNames: [],
+        jurisdiction: 'SG',
+        status: 'ISSUED',
+        legalAddress: '10 Marina Bay, Singapore, SG',
+        headquartersAddress: '10 Marina Bay, Singapore, SG',
+      },
+    ]);
+    const afterDubai = handle
+      .prepare<{ count: number }>("SELECT count FROM lei_address_place WHERE place = 'dubai'")
+      .get()?.count;
+    expect(afterDubai).toBe(5);
+  });
+
+  it('ranks exact rare company matches ahead of loose full names and out-of-order common-only names (issues #154, #156)', async () => {
+    const commonFillers = (word: string) =>
+      Array.from({ length: 201 }, (_, i) => ({
+        lei: lei(`C${word.slice(0, 3).toUpperCase()}${String(i).padStart(3, '0')}`),
+        legalName: `${word} Filler ${i} Ltd`,
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      }));
+    await svc.ingestLeiEntities([
+      ...commonFillers('International'),
+      ...commonFillers('Trading'),
+      ...commonFillers('Group'),
+      // Loose competitors sorting ahead by LEI.
+      {
+        lei: lei('AAA01'),
+        legalName: 'NEWSTONE INTERNATIONAL LIMITED',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('AAA02'),
+        legalName: 'NEST TRADING LIMITED',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('AAA03'),
+        legalName: 'MEARS GROUP PLC',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('AAA04'),
+        legalName: 'MAES GROUP S.R.L.',
+        otherNames: [],
+        jurisdiction: 'IT',
+        status: 'ISSUED',
+      },
+      // Non-contiguous / out-of-order common-only name (#156).
+      {
+        lei: lei('AAA05'),
+        legalName: 'Group Trading S.R.L.',
+        otherNames: [],
+        jurisdiction: 'IT',
+        status: 'ISSUED',
+      },
+      // Targets sorting AFTER `AAA*`.
+      {
+        lei: lei('ZZZ01'),
+        legalName: 'NESTLE UK LTD.',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('ZZZ02'),
+        legalName: 'Maersk A/S',
+        otherNames: [],
+        jurisdiction: 'DK',
+        status: 'ISSUED',
+      },
+    ]);
+    await svc.indexLeiFuzzyNames();
+
+    const nestle = await resolve({ query: 'Nestle International Trading', matchMode: 'fuzzy' });
+    expect(nestle.matches[0]?.lei).toBe(lei('ZZZ01'));
+
+    const maersk = await resolve({ query: 'Maersk Trading Group', matchMode: 'fuzzy' });
+    expect(maersk.matches[0]?.lei).toBe(lei('ZZZ02'));
+  });
+});

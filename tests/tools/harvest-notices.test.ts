@@ -624,3 +624,69 @@ describe('a list an earlier release harvested', () => {
     ).toBe(`${behind('eu').replace('2026-12-01', '2026-12-02')} ${EU_UNREAD}`);
   });
 });
+
+describe('withheld-removals and local-copy notices on tools (#152, #159)', () => {
+  it('surfaces mutable-ID withheld wording on ca and lasting-ID wording on eu across list_sources and screen_name', async () => {
+    const service = await currentMirror();
+    await recordRun(
+      service,
+      DAY_2,
+      'complete',
+      harvested(DAY_2).map((outcome) =>
+        outcome.source === 'ca' || outcome.source === 'eu' ? { ...outcome, withheld: 50 } : outcome,
+      ),
+    );
+    const sources = (await runToolContract(listSourcesTool, {})).structuredContent as {
+      coverageNotice?: string;
+    };
+    expect(sources.coverageNotice).toContain(
+      'eu still holds 50 entries that its latest document leaves out, kept because they were more than half of the list, so a match on eu may be a party it no longer lists.',
+    );
+    expect(sources.coverageNotice).toContain(
+      'ca still holds 50 entries that its latest document leaves out, kept because they were more than half of the list, so a match on ca may be an earlier copy under another ID or a party it no longer lists.',
+    );
+
+    const screenCa = await runToolContract(screenNameTool, {
+      name: 'Fictional ca Party',
+      sources: ['ca'],
+    });
+    expect(noticeOf(screenCa)).toBe(
+      'ca still holds 50 entries that its latest document leaves out, kept because they were more than half of the list, so a match on ca may be an earlier copy under another ID or a party it no longer lists.',
+    );
+  });
+
+  it('reports fromLocalCopy on list_sources and emits the behind notice when an unchanged local copy fails', async () => {
+    const service = await currentMirror();
+    const copy = { mtimeMs: Date.parse('2026-03-01T12:00:00.000Z'), sha256: 'f'.repeat(64) };
+    await recordRun(
+      service,
+      DAY_1,
+      'complete',
+      harvested(DAY_1).map((o) =>
+        o.source === 'ca' ? { ...o, harvestedAt: '2026-03-01T12:00:00.000Z', localCopy: copy } : o,
+      ),
+    );
+    const rest = SOURCE_CODES.filter((code) => code !== 'ca');
+    await recordRun(service, DAY_2, 'error', [...harvested(DAY_2, rest), ...failed('ca')]);
+
+    const listResult = await runToolContract(listSourcesTool, {});
+    const payload = listResult.structuredContent as {
+      sources: { code: string; fromLocalCopy?: true; lastHarvestedAt?: string }[];
+    };
+    expect(payload.sources.find((s) => s.code === 'ca')).toMatchObject({
+      lastHarvestedAt: '2026-03-01T12:00:00.000Z',
+      fromLocalCopy: true,
+    });
+    expect(textOf(listResult)).toContain(
+      '**Last harvested:** 2026-03-01T12:00:00.000Z (from a local copy)',
+    );
+
+    const screenResult = await runToolContract(screenNameTool, {
+      name: 'Fictional ca Party',
+      sources: ['ca'],
+    });
+    expect(noticeOf(screenResult)).toBe(
+      'ca was last harvested 2026-03-01 and its latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.',
+    );
+  });
+});

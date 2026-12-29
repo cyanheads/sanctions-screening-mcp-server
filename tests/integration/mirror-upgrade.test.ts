@@ -218,7 +218,7 @@ describe('a 0.2.0 mirror opened by the current service', () => {
     expect(releasedStrictHits(handle, 'Rosneft')).toEqual([]);
     expect(
       handle.prepare<{ stamp: string }>('SELECT stamp FROM name_index_stamp').get()?.stamp,
-    ).toMatch(/^v2:/);
+    ).toMatch(/^v3:/);
     expect(handle.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM name').get()?.n).toBe(1);
   });
   it('serves existing name-hit fields and corroborating details from a 0.2.0 mirror', async () => {
@@ -815,7 +815,7 @@ describe('a 0.7.0 mirror opened by the current service', () => {
     const { startedAt, completedAt } = await store.readState();
     expect(startedAt).toBeDefined();
     const handle = await store.raw();
-    handle.prepare('UPDATE name_index_stamp SET stamp = ?').run(`v2:${startedAt}|${completedAt}`);
+    handle.prepare('UPDATE name_index_stamp SET stamp = ?').run(`v3:${startedAt}|${completedAt}`);
     handle
       .prepare('UPDATE designation_identifier_stamp SET stamp = ?')
       .run(`v1:${startedAt}|${completedAt}`);
@@ -1121,6 +1121,61 @@ describe('a 0.8.0 mirror opened by the current service', () => {
           )
           .all(),
       ).toHaveLength(1);
+    });
+
+    it('adds local_copy_stamp to a 0.9.2 mirror in place and stays rollback-safe for 0.9.2 (#159)', async () => {
+      other.exec('PRAGMA busy_timeout = 0');
+      other.exec('ALTER TABLE source_harvest DROP COLUMN local_copy_stamp');
+      expect(await markedHit()).toEqual(MARKED_HIT);
+      expect(
+        other
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('source_harvest') WHERE name = 'local_copy_stamp'",
+          )
+          .all(),
+      ).toHaveLength(1);
+
+      // Record a local-copy harvest on ca, then simulate 0.9.2 rewriting the row without local_copy_stamp.
+      const started1 = '2026-09-24T04:00:00.000Z';
+      const harvested1 = '2026-03-01T12:00:00.000Z';
+      const mtimeMs = Date.parse(harvested1);
+      const sha256 = 'b'.repeat(64);
+      other
+        .prepare(
+          `INSERT OR REPLACE INTO source_harvest
+           (source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp, local_copy_stamp)
+           VALUES ('ca', ?, NULL, ?, 'harvested', NULL, NULL, ?)`,
+        )
+        .run(harvested1, started1, `${mtimeMs}:${sha256}:${harvested1}|${started1}`);
+      setRun('complete', started1);
+      expect(
+        (await getScreeningService().sanctionsFreshness()).sources.find((s) => s.code === 'ca'),
+      ).toMatchObject({ lastHarvestedAt: harvested1, fromLocalCopy: true });
+
+      // 0.9.2 updates source_harvest without touching local_copy_stamp.
+      const started2 = '2026-09-25T04:00:00.000Z';
+      const harvested2 = '2026-09-25T04:01:00.000Z';
+      other
+        .prepare(
+          `INSERT INTO source_harvest
+           (source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp)
+           VALUES ('ca', ?, NULL, ?, 'harvested', NULL, NULL)
+           ON CONFLICT(source) DO UPDATE SET
+             harvested_at = excluded.harvested_at,
+             published_at = excluded.published_at,
+             attempt_started_at = excluded.attempt_started_at,
+             attempt_status = excluded.attempt_status,
+             parser_stamp = excluded.parser_stamp,
+             withheld_stamp = excluded.withheld_stamp`,
+        )
+        .run(harvested2, started2);
+      setRun('complete', started2);
+
+      const afterRollback = (await getScreeningService().sanctionsFreshness()).sources.find(
+        (s) => s.code === 'ca',
+      );
+      expect(afterRollback?.lastHarvestedAt).toBe(harvested2);
+      expect(afterRollback?.fromLocalCopy).toBeUndefined();
     });
 
     it('checks nothing again until another process commits', async () => {

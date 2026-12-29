@@ -12,19 +12,29 @@ import {
   SOUND_MIN_SIMILARITY,
   soundKeys,
 } from '@/services/screening/name-scoring.js';
+import { extractAddressPlaces } from '@/services/screening/screening-service.js';
 import { jaroWinkler } from '@/services/screening/text-matching.js';
+import { expectLinearTime } from './_linear-time.js';
 
 interface Options {
   common?: string[];
   initials?: boolean;
   minScore?: number;
   owner?: NameOwner;
+  places?: string[];
   sound?: boolean;
 }
 const match = (query: string, name: string, options: Options = {}) => {
-  const { common = [], initials, minScore = 0.85, owner = 'entity', sound = true } = options;
+  const {
+    common = [],
+    initials,
+    minScore = 0.85,
+    owner = 'entity',
+    places = [],
+    sound = true,
+  } = options;
   return matchName(
-    prepareName(readName(query, owner), new Set(common), initials),
+    prepareName(readName(query, owner), new Set(common), initials, new Set(places)),
     prepareName(readName(name, owner)),
     minScore,
     sound ? soundKeys() : undefined,
@@ -164,6 +174,21 @@ describe('letters', () => {
       covered: 2,
       rankWords: 2,
     });
+    // Whole-name similarity never rides on the joined initials alone (issue #157).
+    expect(match('E.P. Montague', 'EP-MNT', { initials })).toBeUndefined();
+    expect(match('E.P. Montague', 'EP-MNG', { initials })).toBeUndefined();
+    // A typo in the other word beside matching joined letters still admits.
+    expect(match('Alantis M.Z.', 'Atlantis MZ', { initials })).toMatchObject({
+      covered: 3,
+      rankWords: 1,
+    });
+    expect(match('Aler B.G. AD', 'ADLER BG AD', { initials })).toMatchObject({
+      rankWords: 1,
+    });
+    // Spacing variants on the remaining words stay admitted even when initials are stripped.
+    expect(match('E.P. Vandenberg', 'EP Van den Berg', { initials })?.score).toBeCloseTo(0.9611, 4);
+    // When initials is set with no two-letter pair in the query, whole-name matching is unchanged.
+    expect(match('Vandenberg', 'Van den Berg', { initials })?.score).toBeCloseTo(0.9611, 4);
   });
 
   it('are all a company holds of the query beside words few names hold', () => {
@@ -281,13 +306,16 @@ describe('common words', () => {
     ['Group PAO Singapore', 'PJSC Group', 1, true],
     ['Group PAO Singapore', 'Group', 0, false],
     ['Group PAO Singapore', 'Group LLC', 0, false],
-    // Two words or more, common or rare, in the query's order or out of it.
+    // Two words or more: exact rare words stay in full in any order; common-only requires contiguous order or a shared form (#156).
     ['Oil Trading Singapore', 'Oil Trading', 2, true],
-    ['Oil Trading Singapore', 'Trading Oil Ltd', 2, false],
+    // Common-only and out of order with no shared legal form: excluded from inFull under #156.
+    ['Oil Trading Singapore', 'Trading Oil Ltd', 0, false],
+    // Common-only out of order WITH a shared legal form stays inFull under #156.
+    ['Oil Trading Singapore Ltd', 'Trading Oil Ltd', 2, false],
     ['Alrosa International Trading Group', 'Alrosa Trading', 2, false],
     ['Alrosa International Trading Singapore', 'Alrosa International Trading', 3, true],
-    // One spelled loosely, beside one spelled exactly; never both, nor one alone.
-    ['Alrossa International Trading', 'Alrosa International', 2, false],
+    // Every own word of the listed name must pair exactly for inFull under #154 (`Alrossa`~`Alrosa` is loose).
+    ['Alrossa International Trading', 'Alrosa International', 0, false],
     ['Alrossa Internationl Trading', 'Alrosa International', 0, false],
     ['Alrossa International Trading', 'Alrosa', 0, false],
     // A name with another word of its own is not held in full.
@@ -297,6 +325,81 @@ describe('common words', () => {
       fullNameWords,
       fullNameInOrder: inOrder,
     });
+  });
+
+  it('excludes non-contiguous common-only names from inFull while keeping contiguous and rare-holding names (issue #156)', () => {
+    const personCommon = ['abu', 'ali', 'muhammad', 'abdul', 'ansar', 'bank'];
+    expect(
+      match('Abu Maryam Ali', 'ABU ALI', { common: personCommon, owner: 'person' }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      fullNameInOrder: false,
+    });
+    expect(
+      match('Abu Maryam Ali', "'ALI Abu", { common: personCommon, owner: 'person' }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      fullNameInOrder: false,
+    });
+    expect(
+      match('Yunus Muhammad Abdul', 'Abu Muhammad', { common: personCommon, owner: 'person' }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      fullNameInOrder: false,
+      exactWords: 1,
+      rankWords: 2,
+    });
+    expect(
+      match('Yunus Muhammad Abdul', 'Abdul Muhammad', { common: personCommon, owner: 'person' }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      fullNameInOrder: false,
+      exactWords: 2,
+    });
+    expect(match('Ansar Bank Tehran', 'Ansar Bank', { common: personCommon })).toMatchObject({
+      fullNameWords: 2,
+      fullNameInOrder: true,
+    });
+    expect(
+      match('Bank Alrosa Trading', 'Trading Alrosa', { common: ['bank', 'trading'] }),
+    ).toMatchObject({
+      fullNameWords: 2,
+      fullNameInOrder: false,
+    });
+  });
+
+  it('rejects multi-word loose-only rare matches under rare-word admission while keeping exact and short matches (issue #154)', () => {
+    const engCommon = ['engineering', 'construction'];
+    // Loose-only rare match (`idmon`~`dimon` 0.9333, `idmon`~`imone` 0.8800) with extra unmatched words is rejected.
+    expect(
+      match('Idmon Engineering and Construction Company Limited', 'Lajonel Dimon', {
+        common: engCommon,
+      }),
+    ).toBeUndefined();
+    expect(
+      match(
+        'Idmon Engineering and Construction Company Limited',
+        'Valstybes Imone Keliu Prieziura',
+        {
+          common: engCommon,
+        },
+      ),
+    ).toBeUndefined();
+    // Exact rare match with extra words is still admitted.
+    expect(
+      match('Idmon Engineering and Construction Company Limited', 'Idmon Holdings', {
+        common: engCommon,
+      }),
+    ).toMatchObject({ rareWords: 1 });
+    // Single-word loose rare match (holdsNoOther) and 2-word loose+common match (spelled >= 2) stay admitted.
+    expect(
+      match('Idmon Engineering and Construction Company Limited', 'Dimon', { common: engCommon }),
+    ).toMatchObject({ rareWords: 1 });
+    expect(
+      match('Idmon Engineering and Construction Company Limited', 'Dimon Construction', {
+        common: engCommon,
+      }),
+    ).toMatchObject({ rareWords: 1, rankWords: 2 });
   });
 
   it('does not take a common word for the rare one it is loosely alike to', () => {
@@ -346,4 +449,230 @@ it('matches nothing where either name has no word', () => {
   expect(match('', 'Acme')).toBeUndefined();
   expect(match('Acme', '...')).toBeUndefined();
   expect(match('', '')).toBeUndefined();
+});
+
+describe('exactRareWords, exactWords, and three-tier place ranking (issues #148, #154)', () => {
+  it('distinguishes exact rare and exact word matches from loose spelling pairs (issue #154)', () => {
+    const iranCommon = ['iran'];
+    expect(match('Iran Aircraft Mfg. In. Co.', 'Iran Air', { common: iranCommon })).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 1,
+      exactRareWords: 0,
+      exactWords: 1,
+    });
+    expect(
+      match('Iran Aircraft Mfg. In. Co.', 'Iran Aircraft Manufacturing Industrial Company', {
+        common: iranCommon,
+      }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 1,
+      exactRareWords: 1,
+      exactWords: 2,
+    });
+    const gleifCommon = ['international', 'trading'];
+    expect(
+      match('Nestle International Trading', 'NEWSTONE INTERNATIONAL LIMITED', {
+        common: gleifCommon,
+      }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 1,
+      exactRareWords: 0,
+      exactWords: 1,
+    });
+    expect(
+      match('Nestle International Trading', 'NESTLE FINANCE INTERNATIONAL LTD.', {
+        common: gleifCommon,
+      }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 1,
+      exactRareWords: 1,
+      exactWords: 2,
+    });
+  });
+
+  it('orders rare > place > common, keeps place-only names out of inFull beside rare words, and never admits on places alone (issue #148)', () => {
+    // Non-place rare word beats place word; place-only name gets fullNameWords = 0.
+    expect(match('Huawei Tehran', 'Huawei Technologies', { places: ['tehran'] })).toMatchObject({
+      rareWords: 1,
+      exactRareWords: 1,
+      placeWords: 0,
+    });
+    expect(
+      match('Huawei Tehran', 'MSP Kala Naft Co. Tehran', { places: ['tehran'] }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 0,
+      exactRareWords: 0,
+      placeWords: 1,
+    });
+    expect(match('Huawei Tehran', 'Tehran Ltd', { places: ['tehran'] })).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 0,
+      placeWords: 1,
+    });
+    expect(match('Huawei Hong Kong', 'Hong Kong Ltd', { places: ['hong', 'kong'] })).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 0,
+      placeWords: 2,
+    });
+    expect(
+      match('VTB Abu Dhabi', 'Abu Dhabi LLC', { common: ['abu'], places: ['abu', 'dhabi'] }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 0,
+      placeWords: 1,
+    });
+    // Place beats common when no non-place rare word exists, and never triggers rare-word admission.
+    expect(
+      match('Tehran Trading Group', 'Tehran Pishro Trading Co.', {
+        common: ['trading', 'group'],
+        places: ['tehran'],
+      }),
+    ).toMatchObject({ rareWords: 0, placeWords: 1, exactWords: 2 });
+    expect(
+      match('Sergei Korolev', 'Sergei Borissovich Korolev', {
+        common: ['sergei'],
+        places: ['korolev'],
+        owner: 'person',
+      }),
+    ).toMatchObject({ rareWords: 0, placeWords: 1, exactWords: 2 });
+    expect(
+      match('Research Production Association Shanghai', 'Shanghai Electric', {
+        common: ['research', 'production', 'association'],
+        places: ['shanghai'],
+      }),
+    ).toBeUndefined();
+    expect(
+      match('Research Production Association Shanghai', 'Research Production Association North', {
+        common: ['research', 'production', 'association'],
+        places: ['shanghai'],
+      }),
+    ).toMatchObject({ spelledPairs: 3, placeWords: 0 });
+    // Crimea Ports keeps Crimean Ports at rareWords=1 (loose place does not claim placeWords=1).
+    expect(match('Crimea Ports', 'Crimean Ports', { places: ['crimea'] })).toMatchObject({
+      rareWords: 1,
+      exactRareWords: 1,
+      placeWords: 0,
+      rankWords: 2,
+    });
+    // Loose place pairings (`sino`~`singapore`, `tehrik`~`tehran`, `mehran`~`tehran`) stay at placeWords=0
+    // so they cannot outrank exact common-word hits or exact place hits.
+    expect(
+      match('Oil Trading Singapore', 'Sino Trade Co. Ltd.', {
+        common: ['oil', 'trading'],
+        places: ['singapore'],
+      }),
+    ).toMatchObject({ rareWords: 0, placeWords: 0, exactWords: 0 });
+    expect(
+      match('Tehran Group', 'Tehrik-e-Taliban-Tariq Gidar Group', {
+        common: ['group'],
+        places: ['tehran'],
+      }),
+    ).toMatchObject({ rareWords: 0, placeWords: 0, exactWords: 1 });
+    expect(
+      match('Tehran Shipping', 'Mehran Shipping Company Limited', {
+        common: ['shipping'],
+        places: ['tehran'],
+      }),
+    ).toMatchObject({ rareWords: 0, placeWords: 0, exactWords: 1 });
+  });
+
+  it('admits multi-word near-exact rare typos (>= 0.94) while dropping low-similarity loose-rare noise (issue #154)', () => {
+    const corpCommon = ['international', 'group', 'oil', 'trading', 'engineering', 'construction'];
+    // Genuine 1-char typos on multi-word listed entities stay admitted.
+    expect(
+      match('Kalashnikv International Group', 'Joint Stock Company Concern Kalashnikov', {
+        common: corpCommon,
+      }),
+    ).toMatchObject({ rareWords: 1, exactRareWords: 0, rankWords: 1 });
+    expect(
+      match('Gazprmo Oil Trading', 'Public Joint Stock Company Gazprom Neft', {
+        common: corpCommon,
+      }),
+    ).toMatchObject({ rareWords: 1, exactRareWords: 0, rankWords: 1 });
+    // Low-similarity single-word loose matches (< 0.94) on multi-word names are still rejected.
+    expect(
+      match('Idmon Engineering and Construction Company Limited', 'Lajonel Dimon', {
+        common: corpCommon,
+      }),
+    ).toBeUndefined();
+    expect(
+      match(
+        'Idmon Engineering and Construction Company Limited',
+        'Valstybes Imone Keliu Prieziura',
+        { common: corpCommon },
+      ),
+    ).toBeUndefined();
+    // An explicit minScore above 0.94 still takes precedence over near-pair admission.
+    expect(
+      match('Gazprmo Oil Trading', 'Public Joint Stock Company Gazprom Neft', {
+        common: corpCommon,
+        minScore: 0.98,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('extracts 1-word and trailing 2-word alphabetic places while excluding digits, street terms, and standalone qualifiers', () => {
+    expect(
+      extractAddressPlaces([
+        '480 Park Avenue, Apt. 10B, New York, NY, 10022, United States',
+        '2 Liter a Pl. Rastrelli, St. Petersburg, 191124, Russia',
+        'Flat 6, 2/F, Ground Floor, Haidian District, Ajeltake Road, Shariati St, Hong Kong, China',
+        'PO Box 700, Abu Dhabi, United Arab Emirates',
+        'Pyongyang, Korea, North',
+        'Tortola, Virgin Islands, British',
+        'Seoul, Korea, South',
+        'Pyongyang, North Korea',
+        'Johannesburg, South Africa',
+        'Juba, South Sudan',
+        'Goma, North Kivu',
+        'Vancouver, British Columbia',
+        'Naberezhnaya Presnenskaya, Moscow, Russia',
+        'Bulvar Tverskoi, Moscow, Russia',
+        'Ploshchad Shokina, Moscow, Russia',
+        'Dmitrovskoe Shosse, Moscow, Russia',
+      ]),
+    ).toEqual(
+      new Set([
+        'new york',
+        'united states',
+        'st petersburg',
+        'russia',
+        'hong kong',
+        'china',
+        'abu dhabi',
+        'pyongyang',
+        'korea',
+        'tortola',
+        'virgin islands',
+        'seoul',
+        'north korea',
+        'johannesburg',
+        'south africa',
+        'juba',
+        'south sudan',
+        'goma',
+        'north kivu',
+        'vancouver',
+        'british columbia',
+        'moscow',
+      ]),
+    );
+  });
+
+  it('extracts address places in linear time on worst-case inputs', { timeout: 0 }, async () => {
+    const shapes: ((n: number) => string)[] = [
+      (n) => ','.repeat(n),
+      (n) => '  \r\n'.repeat(Math.ceil(n / 4)),
+      (n) => `${'('.repeat(n)}tehran`,
+      (n) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`,
+      (n) => 'New York, 10022, '.repeat(Math.ceil(n / 17)),
+    ];
+    for (const shape of shapes) {
+      await expectLinearTime((text) => extractAddressPlaces([text]), shape, 80_000, 150);
+    }
+  });
 });

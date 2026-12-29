@@ -40,6 +40,8 @@ export const NAME_BLOCKING_FTS_TABLE = 'name_blocking_fts';
 export const NAME_SUPPLEMENT_FTS_TABLE = 'name_supplement_fts';
 /** One row: the sync-state stamp of the designation data the name index was last built from. */
 export const NAME_INDEX_STAMP_TABLE = 'name_index_stamp';
+/** Distinct designation counts for standalone alphabetic address segments, rebuilt with the name index. */
+export const ADDRESS_PLACE_TABLE = 'address_place';
 /** Per-identifier exact-lookup index, projected from `designation.payload.identifiers`. */
 export const IDENTIFIER_TABLE = 'designation_identifier';
 /** One row: the sync-state stamp of the designation data the identifier index was built from. */
@@ -82,6 +84,9 @@ export const LEI_NAME_NORMALIZED_INDEX = 'lei_name_normalized_idx';
 export const LEI_SIGNATURE_TABLE = 'lei_name_signature';
 export const LEI_SIGNATURE_FTS_TABLE = 'lei_name_signature_fts';
 export const LEI_SIGNATURE_STAMP_TABLE = 'lei_name_signature_stamp';
+/** Out-of-band-built GLEIF address-place counts and their completion stamp. */
+export const LEI_ADDRESS_PLACE_TABLE = 'lei_address_place';
+export const LEI_ADDRESS_PLACE_STAMP_TABLE = 'lei_address_place_stamp';
 
 /**
  * `sqliteMirrorStore` spec for the sanctions designation mirror. Columns mirror
@@ -223,7 +228,9 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * the row it was written with (`parser_stamp`, see `source-harvest`; null when a
  * release through 0.8.0 wrote the row), and, tied the same way, how many entries
  * that harvest kept although its document dropped them (`withheld_stamp`; null for
- * none, and when a release through 0.8.2 wrote the row). A failed attempt leaves
+ * none, and when a release through 0.8.2 wrote the row), and the fingerprint of a
+ * local `file:` copy (`local_copy_stamp`; null for HTTP harvests and when a
+ * release through 0.9.2 wrote the row). A failed attempt leaves
  * the two harvest columns as the last success wrote them. Idempotent.
  *
  * `name_fts` indexes `normalized` (the name's fold tokens) alone, in the shape
@@ -295,6 +302,11 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       stamp TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS ${ADDRESS_PLACE_TABLE} (
+      place TEXT PRIMARY KEY NOT NULL,
+      count INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
     CREATE VIRTUAL TABLE IF NOT EXISTS ${NAME_SUPPLEMENT_FTS_TABLE}
       USING fts5(comparison_normalized, comparison_phonetic, signatures,
                  content='${NAME_TABLE}', content_rowid='rowid',
@@ -336,7 +348,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       attempt_started_at TEXT,
       attempt_status     TEXT NOT NULL CHECK (attempt_status IN ('harvested', 'failed')),
       parser_stamp       TEXT,
-      withheld_stamp     TEXT
+      withheld_stamp     TEXT,
+      local_copy_stamp   TEXT
     );
 
     CREATE TABLE IF NOT EXISTS ${DESIGNATION_RELATIONSHIP_TABLE} (
@@ -431,7 +444,9 @@ function missingHarvestColumns(handle: SqliteHandle): string[] {
       .all()
       .map((column) => column.name),
   );
-  return ['parser_stamp', 'withheld_stamp'].filter((column) => !columns.has(column));
+  return ['parser_stamp', 'withheld_stamp', 'local_copy_stamp'].filter(
+    (column) => !columns.has(column),
+  );
 }
 
 /**
@@ -442,21 +457,21 @@ function missingHarvestColumns(handle: SqliteHandle): string[] {
  */
 export function designationAuxSchemaIncomplete(handle: SqliteHandle): boolean {
   const table = handle.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
-  const missing = [DESIGNATION_RELATIONSHIP_TABLE, OFAC_REMOVAL_TABLE].some(
+  const missing = [ADDRESS_PLACE_TABLE, DESIGNATION_RELATIONSHIP_TABLE, OFAC_REMOVAL_TABLE].some(
     (name) => !table.get(name),
   );
   return missing || missingHarvestColumns(handle).length > 0;
 }
 
 /**
- * Drop the name index, its FTS indexes, and their triggers, for
- * {@link ensureDesignationAuxSchema} to recreate. `CREATE … IF NOT EXISTS` never
- * alters an existing table, so a name index in another shape — one an earlier
- * release wrote, without `suffix_terms` — is rebuilt from scratch.
+ * Drop the name index, its FTS indexes, their triggers, and the address-place
+ * index for {@link ensureDesignationAuxSchema} to recreate. `CREATE … IF NOT
+ * EXISTS` never alters an existing table, so a name index in another shape — one
+ * an earlier release wrote, without `suffix_terms` — is rebuilt from scratch.
  */
 export function dropNameIndex(handle: SqliteHandle): void {
   handle.exec(
-    `DROP TABLE IF EXISTS ${NAME_SUPPLEMENT_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_BLOCKING_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_TABLE};`,
+    `DROP TABLE IF EXISTS ${NAME_SUPPLEMENT_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_BLOCKING_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_FTS_TABLE}; DROP TABLE IF EXISTS ${NAME_TABLE}; DROP TABLE IF EXISTS ${ADDRESS_PLACE_TABLE};`,
   );
 }
 
@@ -571,6 +586,15 @@ export function ensureLeiAuxSchema(handle: SqliteHandle): void {
     END;
     CREATE TABLE IF NOT EXISTS ${LEI_SIGNATURE_STAMP_TABLE} (
       id INTEGER PRIMARY KEY CHECK (id = 1), stamp TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ${LEI_ADDRESS_PLACE_TABLE} (
+      place TEXT PRIMARY KEY NOT NULL,
+      count INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ${LEI_ADDRESS_PLACE_STAMP_TABLE} (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      stamp TEXT NOT NULL
     );
   `);
 }

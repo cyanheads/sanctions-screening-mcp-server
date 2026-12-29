@@ -206,7 +206,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Potential matches: exact, then strong, then approximate. When common and rare words mix, four things rank approximate hits before the score: a listed name the query holds in full (two or more words, or one that is rare or beside a shared legal form), more words first; three or more words matched, more first; more rare words matched; and a full name whose words stand together and in order in the query. Next come score, name words matched by spelling or sound, queryTokenCoverage, then fewer tokens matched by sound alone. At the same score, a name that shares only a two-letter acronym comes last, unless the query has a common word. List and entry ID break remaining ties without implying relevance.',
+        'Potential matches: exact, then strong, then approximate. When rare, place, and common words mix, approximate hits rank before the score by: a listed name whose own words all match the query exactly (an exact rare word, an exact place word when none is rare, a shared legal form, or two or more words in order when none is rare; place-only names excluded beside a rare word), more words first; three or more words matched, more first; more rare words matched, exact before loose; more exact place words matched; and a full name whose words stand together in order. Next come score, name words matched by spelling or sound (exact before loose), queryTokenCoverage, then fewer tokens matched by sound alone. At the same score, a name that shares only a two-letter acronym comes last beside a rare word. List and entry ID break remaining ties without implying relevance.',
       ),
     ofacRemovals: z
       .array(RemovedNameSchema)

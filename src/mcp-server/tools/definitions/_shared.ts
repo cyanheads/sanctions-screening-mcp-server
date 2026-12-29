@@ -456,12 +456,13 @@ export async function buildSourcesPayload(svc: ScreeningService): Promise<Source
     entityStatusLoaded,
     sources: [
       ...counts.map((s) => {
-        const { lastHarvestedAt, publishedAt } = harvests.get(s.code) ?? {};
+        const { fromLocalCopy, lastHarvestedAt, publishedAt } = harvests.get(s.code) ?? {};
         return {
           code: s.code,
           label: SOURCE_LABELS[s.code],
           recordCount: s.recordCount,
           ...(lastHarvestedAt ? { lastHarvestedAt } : {}),
+          ...(fromLocalCopy ? { fromLocalCopy } : {}),
           ...(publishedAt ? { publishedAt } : {}),
           url: urlFor[s.code],
           license: SOURCE_LICENSES[s.code],

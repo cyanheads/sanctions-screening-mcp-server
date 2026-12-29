@@ -1730,6 +1730,35 @@ describe('sanctions_list_sources format()', () => {
     expect(gleifSection).not.toContain('Last harvested');
   });
 
+  it('marks a list harvested from a local copy and rejects false (#159)', () => {
+    const text = render(listSourcesTool, {
+      ...ready,
+      sources: [
+        {
+          ...source,
+          code: 'ca',
+          label: 'Consolidated Canadian Autonomous Sanctions List',
+          lastHarvestedAt: '2026-03-01T12:00:00.000Z',
+          fromLocalCopy: true,
+        },
+        { ...uk, lastHarvestedAt: '2026-11-19T04:01:03.000Z', publishedAt: '2026-11-17' },
+      ],
+    });
+    expect(text).toContain(
+      '**Last harvested:** 2026-03-01T12:00:00.000Z (from a local copy) | **Document date:** none read from the document\n',
+    );
+    expect(text).toContain(
+      '**Last harvested:** 2026-11-19T04:01:03.000Z | **Document date:** 2026-11-17\n',
+    );
+    expect(text.match(/\(from a local copy\)/g)).toHaveLength(1);
+    expect(() =>
+      render(listSourcesTool, {
+        ...ready,
+        sources: [{ ...source, lastHarvestedAt: '2026-03-01T12:00:00.000Z', fromLocalCopy: false }],
+      }),
+    ).toThrow();
+  });
+
   it('states how to read a list with no recorded harvest, never borrowing sanctionsAsOf as its date (#88)', () => {
     const none = render(listSourcesTool, { ...ready, sources: [source, uk, gleif] });
     expect(none).toContain(

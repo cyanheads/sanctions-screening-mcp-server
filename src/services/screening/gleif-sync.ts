@@ -285,11 +285,18 @@ export async function loadGleifGoldenCopies(
   };
 
   const rejections = createRejections();
-  const entities = await load('lei2', entityPub.full, rejections);
-  await service.clearLeiRelationships();
-  const relationships = await load('rr', relationshipPub.full);
-  await service.clearReportingExceptions();
-  const exceptions = await load('repex', exceptionPub.full);
+  let entities: { contentDate: string; records: number };
+  let relationships: { contentDate: string; records: number };
+  let exceptions: { contentDate: string; records: number };
+  try {
+    entities = await load('lei2', entityPub.full, rejections);
+    await service.clearLeiRelationships();
+    relationships = await load('rr', relationshipPub.full);
+    await service.clearReportingExceptions();
+    exceptions = await load('repex', exceptionPub.full);
+  } finally {
+    service.endLeiLoad();
+  }
 
   const checkpoint: GleifCheckpoint = {
     lei2: entities.contentDate,
@@ -303,6 +310,7 @@ export async function loadGleifGoldenCopies(
     entityStatusLoaded: true,
     namesIndexed: true,
   });
+  await service.indexLeiAddressPlaces();
   return {
     checkpoint,
     entities: entities.records,

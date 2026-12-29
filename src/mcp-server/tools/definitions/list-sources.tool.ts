@@ -95,7 +95,7 @@ export const SourcesPayloadSchema = z.object({
     .string()
     .optional()
     .describe(
-      'Lists that hold no records, so nothing is searched on them, and lists that kept entries their latest document leaves out, so a match may be a party no longer listed. Absent when there are neither.',
+      'Lists that hold no records, so nothing is searched on them, and lists that kept entries their latest document leaves out, so a match may be an earlier copy under another ID or a party no longer listed. Absent when there are neither.',
     ),
   sanctionsReady: z
     .boolean()
@@ -156,7 +156,13 @@ export const SourcesPayloadSchema = z.object({
             .string()
             .optional()
             .describe(
-              "When this list's last successful harvest completed (UTC ISO 8601; every source but gleif). Absent until this server records a successful harvest of the list — so on a mirror an earlier server version wrote, until its next refresh — which means unknown, not stale. sanctionsAsOf is the mirror-wide value, not this list's.",
+              "When this list's last successful harvest completed (UTC ISO 8601; every source but gleif). When fromLocalCopy is true, this is the local file's modification time (clamped at harvest time) rather than when the refresh ran. Absent until this server records a successful harvest of the list — so on a mirror an earlier server version wrote, until its next refresh — which means unknown, not stale. sanctionsAsOf is the mirror-wide value, not this list's.",
+            ),
+          fromLocalCopy: z
+            .literal(true)
+            .optional()
+            .describe(
+              "True when this list's stored entries were harvested from an operator-supplied local file copy, whose lastHarvestedAt is the file's modification time (clamped at harvest time). Absent when harvested over HTTP or when no harvest is recorded.",
             ),
           publishedAt: z
             .string()
@@ -282,7 +288,7 @@ export const listSourcesTool = tool('sanctions_list_sources', {
         lines.push(
           s.lastHarvestedAt === undefined
             ? '**Last harvested:** not recorded'
-            : `**Last harvested:** ${s.lastHarvestedAt} | **Document date:** ${s.publishedAt ?? 'none read from the document'}`,
+            : `**Last harvested:** ${s.lastHarvestedAt}${s.fromLocalCopy ? ' (from a local copy)' : ''} | **Document date:** ${s.publishedAt ?? 'none read from the document'}`,
         );
       }
       if (s.reportingExceptionCount !== undefined) {

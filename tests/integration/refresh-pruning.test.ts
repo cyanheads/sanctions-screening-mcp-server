@@ -14,10 +14,16 @@
  * @module tests/integration/refresh-pruning.test
  */
 
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { type ErrorContract, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_SOURCE_URLS } from '@/config/server-config.js';
+import { DEFAULT_SOURCE_URLS, resetServerConfig } from '@/config/server-config.js';
+import { sourcesResource } from '@/mcp-server/resources/definitions/sources.resource.js';
+import type { SourcesPayload } from '@/mcp-server/tools/definitions/_shared.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
@@ -25,6 +31,18 @@ import { NAME_TABLE } from '@/services/screening/schema.js';
 import type { SourceCode } from '@/services/screening/types.js';
 import { cslDocument } from '../services/_csl-fixture.js';
 import { DOCUMENT_BODIES } from '../services/_documents/all.js';
+import { CA_SHIP, caDocument } from '../services/_documents/ca.js';
+import { responses as uflpaResponses } from '../services/_documents/dhs_uflpa.js';
+import {
+  BLANK,
+  dated,
+  FOOTNOTES,
+  fincenPage,
+  row as fincenRow,
+  HEADER,
+  MEXC_GLOBAL,
+} from '../services/_documents/fincen_sm.js';
+import { MDB_ROW, mdbDocument } from '../services/_documents/mdb_debarred.js';
 import { emptyGlobalService, type SeededService } from '../services/_helpers.js';
 import type { XmlSource } from '../services/_lookup-corpus.js';
 
@@ -551,5 +569,316 @@ describe('a failing source does not stop the sources after it', () => {
     expect(await counts()).toEqual({ ...BASELINE_COUNTS, ofac_sdn: 1 });
     expect(await indexedNames('ofac_sdn:SDN-2')).toEqual([]);
     expect((await harness.service.sanctionsReadiness()).completedAt).toBe(initAsOf);
+  });
+});
+
+// ─── #152: Net-shrinkage pruning for whole-document lists ─────────────────────
+
+function caScheduleXml(schedule: string, count: number): string {
+  const people = Array.from({ length: count - 1 }, (_, idx) => ({
+    Country: 'Russia / Russie',
+    TitleOrShipType: 'Official',
+    LastName: 'Testov',
+    GivenName: `Person${idx + 1}`,
+    Aliases: `Alias${idx + 1} Testov`,
+    DateOfBirthOrShipBuildDate: '1970-01-01',
+    Schedule: schedule,
+    Item: String(idx + 1),
+    DateOfListing: '2026-01-01',
+  }));
+  return caDocument([{ ...CA_SHIP, Schedule: schedule, Item: String(count) }, ...people]);
+}
+
+describe('whole-document lists bound net shrinkage on relabel (#152)', () => {
+  it('replaces a relabelled Canadian list shrinking 100 -> 99 in one refresh with zero withheld', async () => {
+    const first = feeds();
+    first.set(DEFAULT_SOURCE_URLS.caSanctions, caScheduleXml('1, Part 1', 100));
+    await cycle('init', first);
+    expect((await counts()).ca).toBe(100);
+
+    const relabelled = feeds();
+    relabelled.set(DEFAULT_SOURCE_URLS.caSanctions, caScheduleXml('1, Part 1A', 99));
+    await cycle('refresh', relabelled);
+
+    expect((await counts()).ca).toBe(99);
+    const sources = await listSourcesTool.handler(
+      listSourcesTool.input.parse({}),
+      ctxFor(listSourcesTool.errors),
+    );
+    expect(sources.coverageNotice).toBeUndefined();
+    const hits = await screen('Person2 Testov');
+    expect(hits.ids.filter((id) => id.startsWith('ca:'))).toEqual(['ca:russia-1-part-1a-2']);
+  });
+
+  it('still withholds a whole-document list shrinking past 50% (100 -> 49) and recovers on 100', async () => {
+    const first = feeds();
+    first.set(DEFAULT_SOURCE_URLS.caSanctions, caScheduleXml('1, Part 1', 100));
+    await cycle('init', first);
+
+    const shrunk = feeds();
+    shrunk.set(DEFAULT_SOURCE_URLS.caSanctions, caScheduleXml('1, Part 1A', 49));
+    await cycle('refresh', shrunk);
+
+    expect((await counts()).ca).toBe(149);
+    const sources = await listSourcesTool.handler(
+      listSourcesTool.input.parse({}),
+      ctxFor(listSourcesTool.errors),
+    );
+    expect(sources.coverageNotice).toBe(
+      'ca still holds 100 entries that its latest document leaves out, kept because they were more than half of the list, so a match on ca may be an earlier copy under another ID or a party it no longer lists.',
+    );
+    const screenResult = await runToolContract(screenNameTool, {
+      name: 'Person2 Testov',
+      sources: ['ca'],
+    });
+    expect((screenResult.structuredContent as { notice?: string }).notice).toContain(
+      'an earlier copy under another ID or a party it no longer lists',
+    );
+
+    const recovered = feeds();
+    recovered.set(DEFAULT_SOURCE_URLS.caSanctions, caScheduleXml('1, Part 1A', 100));
+    await cycle('refresh', recovered);
+    expect((await counts()).ca).toBe(100);
+    const after = await listSourcesTool.handler(
+      listSourcesTool.input.parse({}),
+      ctxFor(listSourcesTool.errors),
+    );
+    expect(after.coverageNotice).toBeUndefined();
+  });
+});
+
+// ─── #159: Local file: copy dating, fromLocalCopy, and unchanged-copy staleness ─
+
+describe('local file: copies date from mtime, flag fromLocalCopy, and fail when unchanged (#159)', () => {
+  let copyDir: string;
+
+  beforeEach(async () => {
+    copyDir = await mkdtemp(join(tmpdir(), 'local-copy-159-'));
+  });
+
+  afterEach(async () => {
+    delete process.env.CA_SANCTIONS_URL;
+    delete process.env.DHS_UFLPA_URL;
+    delete process.env.FINCEN_SM_URL;
+    delete process.env.MDB_DEBARRED_URL;
+    resetServerConfig();
+    await rm(copyDir, { recursive: true, force: true });
+  });
+
+  const OLD_DATE = '2026-03-01T12:00:00.000Z';
+  const OLD_TIME = new Date(OLD_DATE);
+
+  async function writeCopy(name: string, content: string, at: Date = OLD_TIME): Promise<string> {
+    const filePath = join(copyDir, name);
+    await writeFile(filePath, content, 'utf8');
+    await utimes(filePath, at, at);
+    return filePath;
+  }
+
+  it.each([
+    [
+      'ca',
+      'CA_SANCTIONS_URL',
+      'ca-copy.xml',
+      () => DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.caSanctions) as string,
+      () => caScheduleXml('1, Part 2', 3),
+    ],
+    [
+      'dhs_uflpa',
+      'DHS_UFLPA_URL',
+      'uflpa-copy.html',
+      () =>
+        (uflpaResponses.get(DEFAULT_SOURCE_URLS.dhsUflpa) as string).replace(
+          '10/28/2026',
+          '02/15/2026',
+        ),
+      () =>
+        (uflpaResponses.get(DEFAULT_SOURCE_URLS.dhsUflpa) as string)
+          .replace('10/28/2026', '02/20/2026')
+          .replace('Esquel Group', 'Esquel Holdings Group'),
+    ],
+    [
+      'fincen_sm',
+      'FINCEN_SM_URL',
+      'fincen-copy.html',
+      () => DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.fincenSm) as string,
+      () =>
+        fincenPage(
+          HEADER,
+          MEXC_GLOBAL,
+          fincenRow('Second Special Bank', BLANK, BLANK, dated('02/10/2026'), BLANK),
+          FOOTNOTES,
+        ),
+    ],
+    [
+      'mdb_debarred',
+      'MDB_DEBARRED_URL',
+      'mdb-copy.json',
+      () => DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.mdbDebarred) as string,
+      () => mdbDocument([MDB_ROW, { ...MDB_ROW, _id: 100357, Title: 'Second Debarred Co' }]),
+    ],
+  ] as const)(
+    '%s: dates from mtime, marks fromLocalCopy, fails unchanged, recovers on mtime/content/HTTP, and leaks no path',
+    async (source, envVar, filename, initialBody, editedBody) => {
+      const filePath = await writeCopy(filename, initialBody());
+      process.env[envVar] = pathToFileURL(filePath).href;
+      resetServerConfig();
+      await harness.cleanup();
+      harness = await emptyGlobalService();
+
+      await cycle('init', feeds());
+      const initSources = await listSourcesTool.handler(
+        listSourcesTool.input.parse({}),
+        ctxFor(listSourcesTool.errors),
+      );
+      const initText = (listSourcesTool.format?.(initSources) ?? [])
+        .map((b) => ('text' in b ? b.text : ''))
+        .join('\n');
+      const initRow = initSources.sources.find((s) => s.code === source);
+      expect(initRow).toMatchObject({ lastHarvestedAt: OLD_DATE, fromLocalCopy: true });
+      if (initRow?.publishedAt) expect(initRow.publishedAt <= '2026-03-01').toBe(true);
+      expect(initText).toContain(`**Last harvested:** ${OLD_DATE} (from a local copy)`);
+      expect(initText).not.toContain(copyDir);
+      expect(JSON.stringify(initSources)).not.toContain(copyDir);
+
+      const resourcePayload = (await sourcesResource.handler(
+        {},
+        ctxFor(sourcesResource.errors),
+      )) as SourcesPayload;
+      expect(resourcePayload.sources.find((s) => s.code === source)).toMatchObject({
+        lastHarvestedAt: OLD_DATE,
+        fromLocalCopy: true,
+      });
+
+      const handle = await harness.service.designations.raw();
+      const dbRow = handle
+        .prepare<{ harvested_at: string; local_copy_stamp: string }>(
+          'SELECT harvested_at, local_copy_stamp FROM source_harvest WHERE source = ?',
+        )
+        .get(source);
+      expect(dbRow?.harvested_at).toBe(OLD_DATE);
+      expect(dbRow?.local_copy_stamp).not.toContain(copyDir);
+
+      // Refresh 2 over the exact same untouched file fails without mutating rows or advancing sanctionsAsOf.
+      const initAsOf = initSources.sanctionsAsOf;
+      const beforeIds = (await storedIds()).filter((id) => id.startsWith(`${source}:`));
+      serve(feeds());
+      const err2 = await harness.service
+        .syncSanctions('refresh', new AbortController().signal)
+        .then(
+          () => undefined,
+          (err: Error) => err,
+        );
+      expect(err2).toBeDefined();
+      expect(err2?.message).toContain(source);
+      expect(err2?.message).not.toContain(copyDir);
+      expect((await storedIds()).filter((id) => id.startsWith(`${source}:`))).toEqual(beforeIds);
+
+      const afterFail = await listSourcesTool.handler(
+        listSourcesTool.input.parse({}),
+        ctxFor(listSourcesTool.errors),
+      );
+      expect(afterFail.sanctionsAsOf).toBe(initAsOf);
+      expect(afterFail.lastRefresh).toMatchObject({ status: 'error', failedSources: [source] });
+      expect(afterFail.sources.find((s) => s.code === source)).toMatchObject({
+        lastHarvestedAt: OLD_DATE,
+        fromLocalCopy: true,
+      });
+
+      const screenRes = await runToolContract(screenNameTool, {
+        name: 'Nonexistent Probe Party',
+        sources: [source],
+      });
+      const screenNotice = (screenRes.structuredContent as { notice?: string }).notice;
+      expect(screenNotice).toContain(`${source} was last harvested 2026-03-01`);
+      expect(screenNotice).not.toContain(copyDir);
+
+      // Refresh 3a: same bytes with a newer mtime (e.g. daily curl -o) succeeds and advances date.
+      const newerDate = '2026-03-02T12:00:00.000Z';
+      await utimes(filePath, new Date(newerDate), new Date(newerDate));
+      await cycle('refresh', feeds());
+      const afterTouch = await listSourcesTool.handler(
+        listSourcesTool.input.parse({}),
+        ctxFor(listSourcesTool.errors),
+      );
+      expect(afterTouch.sources.find((s) => s.code === source)).toMatchObject({
+        lastHarvestedAt: newerDate,
+        fromLocalCopy: true,
+      });
+
+      // Refresh 3b: same mtime with different bytes (same-tick edit) succeeds.
+      await writeCopy(filename, editedBody(), new Date(newerDate));
+      await cycle('refresh', feeds());
+      const afterEdit = await listSourcesTool.handler(
+        listSourcesTool.input.parse({}),
+        ctxFor(listSourcesTool.errors),
+      );
+      expect(afterEdit.sources.find((s) => s.code === source)).toMatchObject({
+        lastHarvestedAt: newerDate,
+        fromLocalCopy: true,
+      });
+
+      // Refresh 4: switch back to HTTP on the same mirror clears fromLocalCopy and advances harvestedAt.
+      delete process.env[envVar];
+      resetServerConfig();
+      await cycle('refresh', feeds());
+      const afterHttp = await listSourcesTool.handler(
+        listSourcesTool.input.parse({}),
+        ctxFor(listSourcesTool.errors),
+      );
+      const httpRow = afterHttp.sources.find((s) => s.code === source);
+      expect(httpRow?.fromLocalCopy).toBeUndefined();
+      expect(httpRow?.lastHarvestedAt).not.toBe(newerDate);
+      expect(afterHttp.lastRefresh).toBeUndefined();
+    },
+  );
+
+  it('clears fromLocalCopy when switching back to HTTP and clamps future mtimes while still catching unchanged copies', async () => {
+    const futureTime = new Date('2035-06-15T00:00:00.000Z');
+    const filePath = await writeCopy(
+      'future-ca.xml',
+      DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.caSanctions) as string,
+      futureTime,
+    );
+    process.env.CA_SANCTIONS_URL = pathToFileURL(filePath).href;
+    resetServerConfig();
+    await harness.cleanup();
+    harness = await emptyGlobalService();
+
+    const beforeNow = Date.now();
+    await cycle('init', feeds());
+    const afterNow = Date.now();
+
+    const first = await listSourcesTool.handler(
+      listSourcesTool.input.parse({}),
+      ctxFor(listSourcesTool.errors),
+    );
+    const caFirst = first.sources.find((s) => s.code === 'ca');
+    expect(caFirst?.fromLocalCopy).toBe(true);
+    const harvestedMs = Date.parse(caFirst?.lastHarvestedAt ?? '');
+    expect(harvestedMs).toBeGreaterThanOrEqual(beforeNow - 1000);
+    expect(harvestedMs).toBeLessThanOrEqual(afterNow + 1000);
+
+    // Second refresh over the same untouched future-dated file STILL fails as unchanged.
+    serve(feeds());
+    await expect(
+      harness.service.syncSanctions('refresh', new AbortController().signal),
+    ).rejects.toThrow(/\bca:/);
+
+    // Switch back to HTTP on the SAME mirror: clears fromLocalCopy.
+    delete process.env.CA_SANCTIONS_URL;
+    resetServerConfig();
+    await cycle('refresh', feeds());
+    const httpAfter = await listSourcesTool.handler(
+      listSourcesTool.input.parse({}),
+      ctxFor(listSourcesTool.errors),
+    );
+    const caHttp = httpAfter.sources.find((s) => s.code === 'ca');
+    expect(caHttp?.fromLocalCopy).toBeUndefined();
+    expect(caHttp?.lastHarvestedAt).toBeDefined();
+    const httpText = (listSourcesTool.format?.(httpAfter) ?? [])
+      .map((b) => ('text' in b ? b.text : ''))
+      .join('\n');
+    expect(httpText).not.toContain('(from a local copy)');
   });
 });
