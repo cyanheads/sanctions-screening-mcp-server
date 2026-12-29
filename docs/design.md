@@ -176,7 +176,7 @@ An annex is read when the first line under its title says it lists legal persons
 
 Measures by annex: III, V, VI, XII, and XIII restrict capital-market access and lending; IV bans exports of dual-use and Annex VII goods and technology; XV is a broadcasting ban; XLII a port access and services ban; XLVI a landing and overflight ban; XIV, XIX, XLIII to XLV, XLVII, XLIX, L, and LIV to LVI are transaction bans.
 
-The list fails when the text is cut or is another act or language, when Annex IV, XIV, XLII, XLIV, or XLV has no table or lacks a column the reader needs, when a row does not fit its columns, or when over 1% of vessels have no seven-digit IMO number.
+The list fails when the text is cut or is another act or language, when a known party annex has no blocks or heading, when Annex IV, XIV, XLII, XLIV, or XLV has no table or lacks a column the reader needs, when a tabular annex has a line beside its table that is neither a `Part`, a heading, nor `[…]`, when a row does not fit its columns, or when over 1% of vessels have no seven-digit IMO number.
 
 **Canada (`ca`)**
 
@@ -201,10 +201,10 @@ Columns are known by the English half of their names, before the hyphen (`Countr
 | Program, designation date | The sections that list the company (`Section 2(d)(2)(B)(ii)`), joined with `; `; the earliest effective date |
 | Aliases | The parentheses that end the name cell |
 | Features | Each section's description, and its own effective date |
-| Remarks | The whole name cell, where the listing also covers unnamed subsidiaries or affiliates, or the cell states a number of aliases that was not met |
+| Remarks | The whole name cell, where the row names subsidiaries or included parties, covers unnamed subsidiaries or affiliates, holds non-name bracket text, or states a number of aliases that was not met |
 | `publishedAt` | The page's `Last Updated` date |
 
-A company in several tables is one entry. A subsidiary that a row names is an entry of its own.
+A company in several tables is one entry. Subsidiaries and `includes` clauses that a row names — whether via `and its subsidiaries:` (comma- or colon-separated) or in closing parentheses (including comma-separated lists and aliases inside `includes`) — become entries of their own. Closing-parenthesis clauses with non-name labels never become aliases and keep the published cell in `remarks`.
 
 **Section 1260H (`dod_1260h`)**
 
@@ -225,9 +225,9 @@ A company in several tables is one entry. A subsidiary that a row names is an en
 | Type | `unknown`: the table does not say what a row is |
 | Program, designation date | The latest stage with a date (`Finding`, `Notice of Proposed Rulemaking`, or `Final Rule`), and the first date in that column. The stage does not say whether the measure is in effect |
 | Features | Every date and link under its column name, with its note, and the row's footnote |
-| Remarks | The name cell, where it says more than the name and a short name |
+| Remarks | The name cell, where it was corrected, names more than one party, holds non-name bracket text, or states a number of aliases that was not met |
 
-Rescinded rows are left out, and so are countries and classes of transactions, which are not parties to screen. A row that names two banks is two entries. The page carries no date, so `publishedAt` stays absent.
+Rescinded rows are left out, and so are countries and classes of transactions, which are not parties to screen. Bracketed subsidiaries and `includes` clauses (including comma-separated lists and aliases) emit entries of their own, while non-name bracket labels never become aliases and keep the published cell in `remarks`. Identical same-content entries collapse to one entry, and distinct multi-row parties that share a name key are disambiguated with a content-hash suffix. The page carries no date, so `publishedAt` stays absent.
 
 **Development bank debarments (`mdb_debarred`)**
 
@@ -290,6 +290,8 @@ One row per name and alias.
 
 `name_fts` stays on one column because an earlier release searches all of its columns. With phonetic keys in it, a rolled-back release returns strong hits it should not: `al` reached 3,790 designations instead of 2,345.
 
+A companion `address_place` table counts distinct designations per standalone or trailing alphabetic address segment and is rebuilt with the name index (`NAME_STAMP_VERSION` `v3:`).
+
 ### `designation_identifier`
 
 One row per published identifier: `designation_id`, `category`, `key`, `number_key`, and the published `type`, `value`, `country`, and `validity`.
@@ -326,16 +328,17 @@ OFAC's links between profiles: `source`, `relationship_id`, `from_entry_id`, `to
 | `lei_entity` | `lei`, `legal_name`, `normalized_name`, `other_names`, `jurisdiction`, `status` (GLEIF's `RegistrationStatus`), `legal_address`, `headquarters_address`, `registration_authority_id`, `registration_authority_entity_id`, `last_update`, and `payload`, which adds typed alternate names, `entityStatus`, and `successors` |
 | `lei_name` | One row per distinct folded name of an entity, legal and alternate, with its GLEIF type. Its index `lei_name_fts` covers `normalized`, `suffix_terms`, and `jurisdiction_terms` |
 | `lei_name_signature` | The typo signatures of each name, with an index of their own |
+| `lei_address_place` | Distinct entity counts (at least 5) for standalone and trailing alphabetic address segments, with its completion stamp `lei_address_place_stamp` |
 | `lei_relationship` | `child_lei`, `parent_lei`, `relationship_type`, `relationship_status`, `relationship_period`, indexed from both ends |
 | `lei_reporting_exception` | The reasons an entity gives for naming no parent, per LEI and parent level |
 
 ### Indexes record which run and rules built them
 
-The name and identifier indexes are copies of what `payload` holds, so they are rebuilt and never altered in place. Each carries a stamp with its rules version and the sync run it was built for. A stamp that does not match the stored data triggers a rebuild before the next read, which needs no download. An index from before a rollback would otherwise answer from missing rows, and a missing hit reads as a clearance.
+The name, address-place, and identifier indexes are copies of what `payload` holds, so they are rebuilt and never altered in place. Each carries a stamp with its rules version and the sync run it was built for (`NAME_STAMP_VERSION` `v3:` for `name` and `address_place`). A stamp that does not match the stored data triggers a rebuild before the next read, which needs no download. An index from before a rollback would otherwise answer from missing rows, and a missing hit reads as a clearance.
 
 The check runs again whenever another process has written to the file, which SQLite's `PRAGMA data_version` reports in about 3 µs. A check at startup alone misses an older release that opens the same file and rebuilds the index in its own shape. In that case `7831000122` fell from three matches to two with no error.
 
-The GLEIF indexes cover about four million names. The `mirror` commands build them, never a request or the schedule, and later writes keep them current. Until one is built, resolution works without it.
+The GLEIF indexes (`lei_name_normalized_idx`, `lei_name_signature`, and `lei_address_place`) cover about four million names and their addresses. The `mirror` commands (`mirror init`, `mirror refresh`, and `mirror seed`) build them out of band, never a request or the schedule, and later delta writes keep them current incrementally. Until one is built, resolution degrades cleanly without it, and an earlier release ignores the added tables on rollback.
 
 ### A new `designation` column needs a migration
 
@@ -355,7 +358,7 @@ Together they hold tens of thousands of entries, few enough to read again each t
 
 ### The 1260H list is rebuilt from its notices
 
-The Defense Department publishes no data file. The list is the newest annual notice with every later notice about it applied in order, same-day notices in document order. A notice about the list, a paragraph, or a footnote that the reader does not know fails the list, because any of them could change who is listed.
+The Defense Department publishes no data file. The list is the newest annual notice with every later notice about it applied in order, same-day notices in document order. A notice about the list, a paragraph, or a footnote that the reader does not know fails the list, because any of them could change who is listed. The stray-paragraph check runs both before the introduction and after the closing paragraph, failing on any element outside headings and prose (plus signatures after), any bulleted `<P>` line, or any extra list or removal introduction; non-name bracket labels and `includes` clauses inside company paragraphs fail the same way.
 
 One printed name is corrected before it is stored, and only where the text is exactly this (`RUN_TOGETHER` in `dod-1260h-ingest.ts`): `COMAC America Corporation Shanghai Aircraft Design and Research Institute` is two subsidiaries with no comma between them, and each becomes an entry. No rule could divide such names, because `China South Industries Group Corporation No. 59 Research Institute Co., Ltd.` is one company.
 
@@ -379,7 +382,7 @@ When a harvest finishes, entries the document no longer holds are deleted. Wrong
 
 - The harvest succeeded.
 - The document's root element closed, with nothing but whitespace, comments, or processing instructions after it. A cut transfer can end without an error, and half of a UN file reads as a complete, shorter list (479 of 1,011 records).
-- The deletion removes at most half of the stored list (`MAX_PRUNE_SHARE`). A complete file can still be a test file, a delta, or a new schema whose records are rejected. Over the limit, nothing is deleted and the list still counts as harvested. The log and every result over the list give the count, because a match there may be a party the list has dropped. A real mass delisting is applied by loading a new, empty mirror.
+- The deletion stays within the 50% guard (`MAX_PRUNE_SHARE`). For the six whole-document lists (`eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, `mdb_debarred`), whose entry IDs derive from published text and can all change at once on a schedule or column relabel, the guard bounds net shrinkage against the pre-upsert stored count (`before - kept <= 0.5 * before`, with at least one entry kept) so a relabel replaces old rows in one refresh while a drop of more than half still withholds removals. For the other eleven lists (`ofac_*`, `eu`, `uk`, `un`, and the six CSL lists), the guard bounds the stale-ID share (`stale <= 0.5 * (kept + stale)`). A complete file can still be a test file, a delta, or a new schema whose records are rejected. Over the limit, nothing is deleted and the list still counts as harvested. The log and every result over the list give the count, warning that a match may be a party the list has dropped — or, on a list whose entry IDs can change, an earlier copy under another ID. A real mass delisting is applied by loading a new, empty mirror.
 
 An entry that is still published but can no longer be read is deleted like a delisted one. The mirror holds what the latest document supports. OFAC's links between profiles are replaced under the same conditions.
 
@@ -393,7 +396,7 @@ The index rebuild and each list's outcome are written in one transaction, before
 
 ### Every run has a time limit
 
-`init` stops after 8 hours and a refresh after 4. A stalled run would otherwise block every later scheduled one. A download must send its headers within 120 seconds; after that only the run's limit applies, because a healthy transfer can outlast any fixed limit.
+`init` stops after 8 hours and a refresh after 4. A stalled run would otherwise block every later scheduled one. A download must send its headers within 120 seconds; after that only the run's limit applies, because a healthy transfer can outlast any fixed limit. Under Bun, `fetch` advertises TLS ALPN `http/1.1`, which origins such as Canada's `www.international.gc.ca` reset with `ECONNRESET`; on `https:` URLs under Bun, a network-layer `ECONNRESET` falls back to `node:https` within the same attempt (`node:https` omits ALPN and preserves timeouts, aborts, redirects, and decompression, though it does not read `HTTPS_PROXY`).
 
 ### Scheduled refreshes run in a child process
 
@@ -403,7 +406,7 @@ SQLite writes are synchronous and would block the server's event loop. WAL mode 
 
 The lists say nothing of an entry once it is gone. OFAC's change files do: `action="remove"` on an `<entity>` means the entry left every OFAC list, and the element holds its record. The same attribute on one of its lists, names, or other values is a change to a listed entry and not a removal. A removal is dated by the file's publication date, not by the archive's upload time.
 
-`mirror init`, `mirror refresh`, and the scheduled refresh read the archive after the lists. Each file is read once, newest first, and marked read in the transaction that stores its removals, so an interrupted load goes on where it stopped and a cut file stores nothing. A file that fails is tried again by a later run, after those not yet tried. A run stops after three failures in a row, or after 30 minutes. An archive that cannot be read fails nothing: the lists are current without it, the run logs and reports it, and screens and failed lookups over an OFAC list say that removals are missing or behind. The archive's first publication is a copy of the lists, not a change, and is skipped. A change to how the files are read must set every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
+`mirror init`, `mirror refresh`, and the scheduled refresh read the archive after the lists. Each file is read once, newest first, and marked read in the transaction that stores its removals, so an interrupted load goes on where it stopped and a cut file stores nothing. A file that fails is marked `failed_at` and tried again by a later run, after those not yet tried; three such failures in a row stop the run. Explicit `HTTP 429` responses carrying a numeric `Retry-After` header are logged and waited out automatically within the 30-minute run limit (`runLimitMs`) without setting `failed_at`, stopping early only if a pause would reach or pass that limit or after three consecutive rate-limit waits without progress (`MAX_RATE_LIMIT_WAITS_IN_A_ROW`), so the next refresh resumes from the unread files in order. An archive that cannot be read fails nothing: the lists are current without it, the run logs and reports it, and screens and failed lookups over an OFAC list say that removals are missing or behind. The archive's first publication is a copy of the lists, not a change, and is skipped. A change to how the files are read must set every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
 
 ### Removed entries have their own tables
 
@@ -427,6 +430,8 @@ A list harvested by an earlier release may lack fields this one reads. `source_h
 ### Dates mean what their field says
 
 `lastHarvestedAt` is this server's own harvest of one list. `publishedAt` is the date the publisher put on that document, as published. It does not say when the list last changed: the UN's date moves every day.
+
+For the four lists that accept a `file:` address (`ca`, `dhs_uflpa`, `fincen_sm`, `mdb_debarred`), the file's modification time and bytes are read through one open handle so `mtime` and SHA-256 come from the same inode. `lastHarvestedAt` is that modification time clamped at read time, never the refresh clock; `source_harvest` ties the `(mtimeMs, sha256)` fingerprint to the harvest row (`local_copy_stamp`, cleared on an HTTP harvest), `sanctions_list_sources` sets `fromLocalCopy: true` (`(from a local copy)`) while keeping the publisher's default URL, and `mirror verify` prints `(local copy)`. Refreshing over an unchanged copy (same `mtime` and SHA-256) fails that list before upserting or pruning, leaves stored entries untouched, holds `sanctionsAsOf`, and emits the `behind` notice on screens and lookups until the file is replaced or switched back to HTTP. No local file path is ever exposed.
 
 ## Lookups and results
 
@@ -521,7 +526,7 @@ A screened name does not say whose it is, and two letters that spell no form can
 - Nothing else is in the name, or it has a legal form that could not itself be initials: `Ltd`, but not `S.A.`.
 - Another of its words is held by at least three differently named companies, vessels, and aircraft, and by more such entries than people's. `trading` is in 801 entries for companies and none for a person, `hassan` in 6 and 275. The three are counted by primary name, because one company or ship is an entry on several lists. The comparison with people counts entries, because the EU publishes a company's name in many languages: counted by every name, foundations called after Akhmat Kadyrov, one of them listed in ten translations, outnumber the people called Kadyrov.
 
-Otherwise, and always with `entityType: person`, they are initials. Read as an acronym in every query, the letters matched every aircraft registered `EP-…` ahead of Eric Ruohimbere, and gave a person on no list a mean of 11.7 hits instead of 1.7.
+Otherwise, and always with `entityType: person`, they are initials. Read as an acronym in every query, the letters matched every aircraft registered `EP-…` ahead of Eric Ruohimbere, and gave a person on no list a mean of 11.7 hits instead of 1.7. When two separate letters read as initials (`query.initials`) and no word pairs by spelling against an entity name (`spelled === 0`), `matchName()` also strips those two-letter `isPair` parts (and any matching joined word on the candidate) before testing whole-name similarity, so `E.P. Montague` does not leak `EP-MNT` or `EP-MNG` through whole-name scoring.
 
 A word held by fewer companies, or by no list, counts as a person's, since most people screened are on no list. The cost is a company typed as `B.P. Kwinana`, which is found only with `entityType: organization` or as `BP Kwinana`. One company or ship is not enough to make a word a company's, because a ship named in three lists turned the letters of an unlisted `E.P. Kelly` into the `EP-` of 148 aircraft. Asking for three names halves the surnames read as a company's and loses no query that one company finds:
 
@@ -562,21 +567,21 @@ Russian letters are mapped by the fixed table `RUSSIAN_LATIN` in `text-matching.
 
 A name is admitted in one of two ways:
 
-- **The whole names are alike.** Without their legal forms they score at least `minScore`, and the shorter is at least half as long as the longer. This catches spacing, such as `Van den Berg` and `Vandenberg`. Without the length rule, Jaro-Winkler's bonus for a shared start gives `nicolas` and `nicolas maduroo moros` 0.87, above the default floor of 0.85. False matches measured a length ratio of 0.375 or less, real spacing variants 0.83 or more.
+- **The whole names are alike.** Without their legal forms they score at least `minScore`, and the shorter is at least half as long as the longer. This catches spacing, such as `Van den Berg` and `Vandenberg`. Without the length rule, Jaro-Winkler's bonus for a shared start gives `nicolas` and `nicolas maduroo moros` 0.87, above the default floor of 0.85. False matches measured a length ratio of 0.375 or less, real spacing variants 0.83 or more. When a query's two separate letters read as initials (`query.initials`) against an entity name and no word pairs by spelling (`spelled === 0`), those two-letter `isPair` parts (and matching joined words on the candidate) are stripped before testing `whole >= minScore`.
 - **A word matches, and enough of the query is accounted for.** One of the query's own words matches at `minScore` or more, and one of these holds:
   - The name accounts for half of the query's parts, or for all of its own words when those are fewer. A legal form counts as a part here, so `Rosneft Oil Company` has three, and a name that shares only `Oil` is left out.
   - Every own word of the listed name pairs by spelling, and there are at least half as many pairs as distinct words in the query, excluding initials, articles and forms. In `TRINITI JSC Singapore`, the two words are `TRINITI` and `Singapore`. A listing for `TRINITI` qualifies. A listing for `TRINITI Industries` still has to meet another rule.
-  - The name holds every rarer word of a query that mixes them with common ones.
+  - The name pairs every non-place rare word of a mixed-tier query by spelling (`exact`, `near` at 0.94 or more, or looser `spelling` at `minScore` or more). Exact or near-exact matches (≥ 0.94, preserving single-character typos on multi-word organizations such as `Kalashnikv` → `Kalashnikov` or `Gazprmo` → `Gazprom`) admit any candidate; a weaker loose-only rare match (< 0.94, such as `idmon` ~ `imone` at 0.88 or `idmon` ~ `dimon` at 0.9333) also requires the candidate to hold no other own words (`holdsNoOther`) or to pair at least two words by spelling (`spelled >= 2`). Place words never trigger rare-word admission.
 
 ### Common words do not outweigh the name
 
-A word held by more than 200 listed names is common. That is 126 words on the OFAC, EU, UK, and UN lists, which hold 100,534 names, from `abu` and `group` down to `oil`. The count is read from the index for each query, so there is no list of such words to maintain. For GLEIF the limit is one entity in 500, and at least 200. A query's only word is never common, unless a two-letter acronym stands beside it.
+A word held by more than `Math.max(200, Math.ceil(totalDesignations / 250))` distinct designations (`COMMON_WORD_NAMES` and `COMMON_DESIGNATION_SHARE` in `screening-service.ts`) is common — 200 on 11 lists, 206 on 51,359 designations across 17 lists. Counting distinct designations rather than alias rows keeps heavily aliased brands (`gazprom`, `vtb`) rare while keeping generic words (`oil`, `energy`, `group`, `construction`) common, and scaling above 50,000 designations keeps the cutoff proportional as lists grow. The count is read from the index for each query, so there is no list of such words to maintain. For GLEIF the limit is one entity in 500 (`COMMON_LEI_WORD_SHARE`), and at least 200. A query's only word is never common, unless a two-letter acronym stands beside it.
 
 `Surgutnfetegas Group` ranked the listed company about 622nd of 727, below every name that holds `Group`, and `Fidesys Oil Group` did not find Fidesys. With 25 misspelled names followed by `Group`, the right company is now in the first ten 24 times instead of 3. At a limit of 400, `oil` is no longer common and Fidesys is missed again. At 100, names on no list return a fifth more hits and nothing more is found.
 
 ### Each word is used once
 
-The query's own words and the name's are paired one to one, so `yong` cannot stand for both `young` and `yong`. Pairs by spelling are made first, as many as fit, then initials, then sound. A later pair can move an earlier one to another word it matches in the same way, but never undo it, so weak evidence does not displace strong.
+The query's own words and the name's are paired one to one, so `yong` cannot stand for both `young` and `yong`. Exact spelling pairs are made first (`'exact'` before `'near'` at 0.94 or more, then looser `'spelling'` at `minScore` or more in `PAIRINGS`), as many as fit, then initials, then sound. A later pair can move an earlier one to another word it matches in the same way, but never undo it, so weak evidence does not displace strong.
 
 ### Initials stand for a person's names, on either side
 
@@ -588,14 +593,20 @@ Two words with the same Double-Metaphone key, of three characters or more, pair 
 
 ### The order of approximate hits
 
-Exact and strong hits come first. When the query mixes common and rare words, compare approximate hits on four things before the score. The first two pair words by spelling at the score floor, one of them exactly.
+Exact and strong hits come first. Own words in a multi-word query fall into three disjoint tiers — **rare** (`!common && !place`) > **place** (`!common && place`) > **common** — and a query mixes tiers when it combines rare with place or common, or place with common.
 
-1. A listed name the query holds in full, forms aside, more words first. It has two or more words, or one that is rare or stands beside a form both names have. `Alrosa International Trading` finds the company listed as `Alrosa`, and `Gazprom PAO Singapore` favors `PJSC Gazprom` over a company sharing only the place. A listing for `Général` gets no such preference in `General Shoigu`.
-2. A name that matches three or more words, more first. `Research Production Association Shanghai` finds the association listed with one more word of its own ahead of names that share only the place.
-3. More rare words matched. This keeps a distinctive misspelling ahead of a match on `Group` alone, and a rare word ahead of two common ones.
-4. A name in full whose words stand together in the query, in the same order.
+Place words are derived from the mirror's own published addresses rather than a static gazetteer: `address_place` on sanctions (rebuilt on open and sync with the name index via `NAME_STAMP_VERSION` `v3:`) and `lei_address_place` with `lei_address_place_stamp` on GLEIF (built out of band by `mirror init`, `mirror refresh`, and `mirror seed`, updated incrementally on delta writes, and degrading cleanly with no words marked as places until built). Extraction splits each address on commas, drops segments containing digits, excludes street, building, unit, district, and commercial terms (`ADDRESS_NON_PLACE_WORDS`), excludes standalone directional and inverted-comma qualifiers (`ADDRESS_STANDALONE_QUALIFIERS`, such as `north` in `Korea, North` or `british` in `Virgin Islands, British`) from one-word segments only so two-word places like `North Korea`, `South Africa`, `South Sudan`, `North Kivu`, and `British Columbia` stay intact, and counts standalone alphabetic one-word segments (length ≥ 3) plus trailing alphabetic two-word segments from the last three alphabetic segments (`alphaSegments.slice(-3)`, each word length ≥ 2, second word not `st`). A one-word query token counts as a place when its address count is at least 5 (`MIN_ADDRESS_PLACE_COUNT`) and at least as large as the distinct designations holding it (or matching names on GLEIF); an adjacent two-word query pair (words or particles, such as `Hong Kong` or `Abu Dhabi`) counts as a place when its count is at least 5 and at least `min(des(a), des(b))` (the smaller of its two words' designation counts on sanctions, or name counts on GLEIF).
 
-For all queries, the remaining order is higher score, more own words matched by spelling or sound, more query tokens covered (including forms, initials and articles), then fewer tokens matched by sound alone. Before the own words are counted, a name that shares only a two-letter acronym goes behind the others with its score, unless the query has a common word: `A.N. Tupolev` with `entityType: organization` ranks the Tupolev companies above `AN …`, and `B.P. Trading` still ranks `BP …` first. List and entry ID, or LEI, break ties.
+When a query mixes tiers, `compareNameMatch()` compares approximate hits on six keys before the score:
+
+1. **`fullNameWords`**: a listed name whose own words all pair **exactly** (`exact === name.words.length`) with words of the query, more words first. Beside a non-place rare word, a place-only listed name (`Hong Kong Ltd`, `Abu Dhabi LLC`) never qualifies. A one-word name requires an exact rare word, an exact place word (when the query has no rare word), or a shared legal form; a two-or-more-word name holding no exact rare or place word requires contiguous in-order placement in the query (`fullNameInOrder`) or a shared legal form. `Alrosa International Trading` finds `Alrosa`, and `Gazprom PAO Singapore` favors `PJSC Gazprom` over a company sharing only the place. A listing for `Général` gets no such preference in `General Shoigu`.
+2. **`spelledPairs`**: a name that pairs three or more own words by spelling at `minScore` or more, at least one of them exact, more first. `Research Production Association Shanghai` finds the association listed with one more word of its own ahead of names that share only the place.
+3. **`rareWords`**: more non-place rare words matched (by spelling or sound). Keeps a distinctive misspelling ahead of a match on `Group` or a city alone, and a rare word ahead of two common ones.
+4. **`exactRareWords`**: more of those rare words paired by exact spelling (`similarity === 1`).
+5. **`placeWords`**: more non-common place words paired by exact spelling (`similarity === 1`).
+6. **`fullNameInOrder`**: a full name whose words stand together in the query, in the same order.
+
+For all queries, the remaining order in `compareNameMatch()` is: higher `score`; `lettersAlone` (a name sharing only a two-letter acronym beside a rare word in a non-mixed query goes behind others at the same score: `A.N. Tupolev` with `entityType: organization` ranks the Tupolev companies above `AN …`, while `B.P. Trading` still ranks `BP …` first); more `rankWords` (own words matched by spelling or sound); more `exactWords` (own words paired by exact spelling); more `covered` query tokens (including shared forms, initials, and articles); fewer `phonetic` tokens matched by sound alone; then list and entry ID (or LEI) to break ties.
 
 Two alternatives to the first two were rejected. Counting any two matched words ahead of the rare one put `Alrosa International Trading` behind 88 names that hold `International` and `Trading`. Counting them only for a name in full moved the association above from second to 318th of 486.
 
@@ -605,7 +616,7 @@ The 0.9.0 matching rules were compared with those of 0.8.2 on the OFAC, EU, UK, 
 
 ### Fuzzy candidates are pooled in whole blocks, per list
 
-For a two-letter acronym written apart, the index also looks for the joined word. `B.P. Trading` can therefore reach `BP Holdings` without a shared `Trading` block. That lookup requires the whole word `BP`. It is not made for two letters read as a person's initials, and does not turn a legal form into a name word.
+For two separate letters written apart, `blockingWords()` keeps the joined two-letter lookup whenever `entityType` is not `person`, even when the query's letters read as initials (`Alantis M.Z.`, `Aler B.G. AD`), so a company typed with dotted letters beside a misspelled or unlisted word still enters the candidate pool. `B.P. Trading` can therefore reach `BP Holdings` without a shared `Trading` block. That lookup requires the whole joined word, is omitted for `entityType: person`, and never turns a legal form into a name word; `matchName()` then prevents whole-name leaks such as `EP-MNT` or `EP-MNG` by stripping those two-letter parts when `query.initials` is true and no word pairs by spelling.
 
 Each own word's prefix and phonetic key is one index lookup, and the names it finds are a block. Blocks are added whole, smallest first, up to 2,000 names per list. The names two left-out blocks share are then added the same way, through at most 28 more lookups. A legal form or an article gets no block of its own and only narrows one that did not fit. A fixed number of rows per lookup keeps whichever rows come first, so a match on a later list is never scored. One limit for all lists lets one list crowd out another. Over 600 misspelled names, the pool held the right one 597 times, against 410 with a row limit. The cost is scoring: a query of 64 common words takes two to three seconds on a busy machine. Ranking matches with bm25 found about as many but cannot be bounded on GLEIF, where 64 common prefixes match 2.5 million names.
 

@@ -142,7 +142,7 @@ All three are also reachable through the tools, for clients that don't surface r
 
 ### `sanctions_list_sources` <sub>tool</sub>
 
-- No input. Returns each list's record count, source URL, license, `lastHarvestedAt` (when this server last loaded it), and `publishedAt` (the publisher's date on the file, which can move when nothing in the list changed). `ofacRemovals` gives the dates the removal records cover and the change files not read yet
+- No input. Returns each list's record count, source URL, license, `lastHarvestedAt` (when this server last loaded it, or the file's modification time clamped at read time when `fromLocalCopy` is true), and `publishedAt` (the publisher's date on the file, which can move when nothing in the list changed). `ofacRemovals` gives the dates the removal records cover and the change files not read yet
 - Works before any data is loaded: `sanctionsReady` and `leiReady` say what can be searched, and `lastRefresh` appears while a refresh is running or after one failed
 
 ---
@@ -219,7 +219,7 @@ For other clients, add this to the MCP config file:
 }
 ```
 
-`SANCTIONS_INIT_SKIP_GLEIF=1` loads the lists and OFAC's removals without GLEIF, which is enough to screen names and identifiers. This first load can take about 20 minutes, because of OFAC's removals. The three company tools (`sanctions_resolve_entity`, `sanctions_get_entity`, `sanctions_trace_ownership`) also need GLEIF: run `mirror init` without the variable, and expect hours and several gigabytes of disk. For updates, Docker, or a source build, see [Running the server](#running-the-server).
+`SANCTIONS_INIT_SKIP_GLEIF=1` loads the lists and OFAC's removals without GLEIF, which is enough to screen names and identifiers. This first load can take 25–30 minutes, because of OFAC's removals. The three company tools (`sanctions_resolve_entity`, `sanctions_get_entity`, `sanctions_trace_ownership`) also need GLEIF: run `mirror init` without the variable, and expect hours and several gigabytes of disk. For updates, Docker, or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
@@ -252,7 +252,7 @@ Every source is keyless, so nothing here is required.
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
-`CA_SANCTIONS_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` also take the `file:` address of a saved copy. Replace the copy before each refresh: the server cannot tell how old it is, and dates the list by the refresh.
+`CA_SANCTIONS_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` also take the `file:` address of a saved copy, for restricted networks or proxies. For a local copy, `lastHarvestedAt` is the file's modification time (clamped at read time), `sanctions_list_sources` sets `fromLocalCopy: true` (`(from a local copy)` in formatted output, cleared on an HTTP harvest), and `mirror verify` prints `(local copy)`; no file path is ever exposed. Replace the copy before each refresh: refreshing over an unchanged file (same modification time and SHA-256) fails that list without changing its stored entries, holds `sanctionsAsOf`, and emits the `behind` notice on screens and lookups until the file is replaced or switched back to HTTP.
 
 See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
 
@@ -283,7 +283,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 The commands and the server read the same `SANCTIONS_MIRROR_PATH`, so they find the same files from any directory. An HTTP server refreshes itself on `SANCTIONS_REFRESH_CRON`. A stdio server does not, so schedule `mirror refresh` yourself, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you never loaded GLEIF.
 
-If a list fails to download, the rest still load and the command exits 1. After a first load, nothing can be screened until the OFAC, EU, UK, UN, BIS, and State lists have all loaded; a failure on one of the other six does not block screening, and results name the list that was not searched. Run `mirror refresh` to retry, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF. Under Bun, the Docker image included, Canada's host can close the connection, so `ca` fails while every other list loads: download the file with `curl` and set `CA_SANCTIONS_URL` to its `file:` address, again before each refresh.
+If a list fails to download, the rest still load and the command exits 1. After a first load, nothing can be screened until the OFAC, EU, UK, UN, BIS, and State lists have all loaded; a failure on one of the other six does not block screening, and results name the list that was not searched. Run `mirror refresh` to retry, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF.
 
 After upgrading the server, run `mirror refresh` once so the stored records gain any fields the new version reads. [docs/mirror.md](./docs/mirror.md) covers older versions, failed sources, rollbacks, and disk use.
 

@@ -24,11 +24,13 @@ Each command prints the path it uses.
 
 ### OFAC removals
 
-`init` and `refresh`, the scheduled one included, read OFAC's change files for the entries it has removed since 26 September 2022: 546 publications on 2026-12-28, the first of which is a copy of the lists and is skipped. A first load can take up to 20 minutes. On a fast connection OFAC refuses requests after about 200 files, which ends the run: wait five minutes and run `refresh` again, until it no longer reports unread files. Each run continues where the last one stopped, newest files first, and later refreshes read only new files. If OFAC's archive fails, the lists stay current, the command prints a warning and still exits 0 when nothing else failed, and the next refresh tries again. `OFAC_CHANGES_URL` sets the archive's address.
+`init` and `refresh`, the scheduled one included, read OFAC's change files for the entries it has removed since 26 September 2022: 546 publications on 2026-12-28, the first of which is a copy of the lists and is skipped. A first load can take 25–30 minutes. Explicit `HTTP 429` responses carrying a numeric `Retry-After` header are logged and waited out automatically within the 30-minute run limit; a run stops early only if a pause would reach or pass the 30-minute limit or after three consecutive rate-limit waits without progress, leaving unread files unmarked so the next `refresh` resumes from them in order. Each run continues where the last one stopped, newest files first, and later refreshes read only new files. If OFAC's archive fails, the lists stay current, the command prints a warning and still exits 0 when nothing else failed, and the next refresh tries again. `OFAC_CHANGES_URL` sets the archive's address.
 
-### Canada's list under Bun
+### Local file copies
 
-Under Bun, the Docker image included, Canada's host can close the connection, so `ca` fails while every other list loads. Download the file with `curl` and set `CA_SANCTIONS_URL` to its `file:` address, inside the container if there is one. Download it again before each refresh: the file carries no date, so an old copy is reported as harvested that day. Until `ca` loads, every refresh exits with 1 and `sanctionsAsOf` stays where it was, though the other lists are refreshed.
+`ca` loads from its default URL under both Bun (the Docker image included) and Node: under Bun, an `https:` `ECONNRESET` falls back to `node:https` within the same attempt. Because `node:https` does not read `HTTPS_PROXY`, environments behind an outbound proxy or restricted network can still use a saved file.
+
+`CA_SANCTIONS_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` accept a `file:` address. For a local copy, `lastHarvestedAt` comes from the file's modification time (clamped at read time), `sanctions_list_sources` sets `fromLocalCopy: true` (`(from a local copy)` in formatted output, cleared on an HTTP harvest), and `mirror verify` prints `(local copy)`; no file path is ever exposed. Replace the file before each refresh: refreshing over an unchanged copy (same modification time and SHA-256) fails that list without modifying its stored entries, holds `sanctionsAsOf`, and emits the `behind` notice on screens and lookups until the file is replaced or switched back to HTTP.
 
 ## Commands
 
@@ -37,7 +39,7 @@ Run each as `mirror <command>` from npm, or `bun run mirror:<command>` in the im
 | Command | What it does |
 |:--|:--|
 | `init` | Loads everything in full. Safe to run again; an interrupted run starts over, except OFAC's removals, which resume. Stops after 8 hours |
-| `refresh` | Reloads the lists, reads what OFAC has removed since, then applies the GLEIF changes published since the last load. Builds the two GLEIF name indexes, for exact names and for typos, if they are missing. Stops after 4 hours |
+| `refresh` | Reloads the lists, reads what OFAC has removed since, then applies the GLEIF changes published since the last load. Builds the GLEIF exact-name, typo, and address-place indexes if they are missing. Stops after 4 hours |
 | `verify` | Reports what is loaded, how current each list is, and which lists failed last time. Loads nothing, but upgrades a mirror from an earlier release when it opens it |
 | `seed` | Loads a few invented records for a smoke test. Refuses a mirror that holds real data |
 
@@ -66,8 +68,9 @@ If another process is already refreshing the lists, `mirror refresh` fails witho
 | An OFAC, EU, UK, UN, BIS, or State list failed during the first `init` | GLEIF still loads, but no list can be searched until all of these have loaded. The command exits with 1 | Run `refresh`, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF |
 | `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` failed during the first `init` | The other lists can be screened, and results name the missing one. The command exits with 1 | Run `refresh` again |
 | A page, notice, or file of one of those six changed its layout | The list keeps its old entries until a release reads the new layout. `sanctionsAsOf` does not move for any list, while each other list's `lastHarvestedAt` does | Upgrade the server when a release covers it |
-| OFAC's change archive could not be read | The lists are current. Screens and failed lookups over an OFAC list say that removals are missing or behind. The command still exits with 0 | Run `refresh` again after five minutes, or wait for the schedule |
-| The log warns that a removal was withheld | The new document dropped more than half of a list, so nothing was removed from it. It still counts as refreshed, and every result over it says that a match may be a party no longer listed | Check the source URL and the document. If the delisting is real, [reload the lists](#reload-the-lists-from-nothing) |
+| A local `file:` copy was unchanged during `refresh` | Its stored entries and `lastHarvestedAt` are untouched, `sanctionsAsOf` does not move, and screens and lookups report the list as behind. The command exits with 1 | Replace the saved file so its modification time or content changes, or switch the URL back to HTTP, then run `refresh` |
+| OFAC's change archive could not be read, or hit its 30-minute or rate-limit stop | The lists are current. Explicit `HTTP 429` `Retry-After` pauses are waited out automatically up to the 30-minute limit, and rate-limited files stay unmarked. Screens and failed lookups over an OFAC list say that removals are missing or behind. The command still exits with 0 | Run `refresh` again to resume from unread files, or wait for the schedule |
+| The log warns that a removal was withheld | The harvest crossed the 50% pruning guard (net shrinkage against the stored count for `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred`; stale-ID share for the other eleven), so nothing was removed from it. It still counts as refreshed, and every result over it says that a match may be a party no longer listed (or, on a list whose entry IDs can change, an earlier copy under another ID) | Check the source URL and the document. If the delisting is real, [reload the lists](#reload-the-lists-from-nothing) |
 | GLEIF failed part way | `leiAsOf` has not moved | Run `refresh` again; it starts from the same point |
 | `refresh` says GLEIF cannot be caught up from delta files | GLEIF is unchanged. The last load is more than a month old, or was never recorded | Run `init` |
 | The last refresh stays `in_progress` | One is running, or was killed | Run `refresh`; the next run that finishes clears it |
@@ -81,6 +84,8 @@ If another process is already refreshing the lists, `mirror refresh` fails witho
 ## Upgrading
 
 After any upgrade, run `mirror refresh` once. The first start upgrades the files in place, which takes seconds. Fields that a new version reads from the lists arrive only with a refresh. A refresh without a failure covers every version below except where `init` is named.
+
+**From 0.9.2 or earlier**, the first open of `sanctions.db` rebuilds the sanctions name index and its `address_place` table in place from stored records, with no download. Run `refresh` once so GLEIF builds its `lei_address_place` index if GLEIF is loaded (until then company resolution still runs without address-place ranking); lists configured with a `file:` copy begin recording their `fromLocalCopy` fingerprint on that harvest.
 
 **From 0.9.1 or earlier**, run `refresh` once. Until then the `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` lists and OFAC's removals are not loaded, and screens say so. The existing files open without a reload. To be able to [go back](#rolling-back), stop the server before that refresh and copy `sanctions.db`, with the `sanctions.db-wal` file beside it when that is not empty.
 

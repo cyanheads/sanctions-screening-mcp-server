@@ -4,7 +4,7 @@ description: Gates and identifier chains for the sanctions_* tools over OFAC, EU
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.6"
+  version: "1.7"
 ---
 
 ## Scope
@@ -54,10 +54,10 @@ Entry IDs can change when a record is edited, on every list but `ofac_*`, `eu`, 
 
 ### Before reporting no match
 
-- Write "no match on these lists as of this date", with the names and numbers you searched. Never write "clear". Take the dates from `sanctions_list_sources`.
-- Read `notice` on every result, hits included. It names each list that is behind, was never loaded, was read by an older version of the server, or kept entries that its latest document dropped (so a hit on that list may be a party no longer listed). Carry those gaps into the answer.
+- Write "no match on these lists as of this date", with the names and numbers you searched. Never write "clear". Take the dates from `sanctions_list_sources`; when a list carries `fromLocalCopy: true`, its `lastHarvestedAt` is the saved file's modification time rather than a live download from the publisher.
+- Read `notice` on every result, hits included. It names each list that is behind (including a local `file:` copy that was not replaced before a refresh), was never loaded, was read by an older version of the server, or kept entries that its latest document dropped (so a hit on that list may be a party no longer listed, or on a list whose entry IDs can change, an earlier copy under another ID). Carry those gaps into the answer.
 - Search each name separately: legal, former, and trading names. Pass the name alone, without titles or job descriptions, because strict matching needs every word.
-- Search a company typed as two separate letters and a word (`B.P. Kwinana`) again with `entityType: organization`, or with the letters joined (`BP Kwinana`). Otherwise they can be read as a person's initials, which finds nothing by those letters.
+- Search a company typed as two separate letters and a word (`B.P. Kwinana`) again with `entityType: organization`, or with the letters joined (`BP Kwinana`). Otherwise they can be read as a person's initials, which finds nothing by those letters alone.
 - A miss does not cover what a list leaves out. `mdb_debarred` omits other banks' debarments of a year or less, those the IDB does not enforce, and every other bank, so it never shows "not debarred". `eu_833` misses amendments made after its `publishedAt`, the date of the consolidated text, and parties the regulation names only in an article, such as the Russian Direct Investment Fund. `ca` holds the listings under Canada's two autonomous sanctions acts, not its listed terrorist entities or its United Nations measures. `dhs_uflpa` and `dod_1260h` cover companies they do not name, and `fincen_sm` omits affiliates named only in an order.
 - Before saying OFAC never removed an entry, check `ofacRemovals` in `sanctions_list_sources`: the dates covered, and the change files not read yet.
 - Search a name from another script in both scripts. Only the Russian alphabet is converted to Latin letters for matching, so an Arabic or Chinese name reaches just the spellings a list publishes.
