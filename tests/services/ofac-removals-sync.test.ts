@@ -27,6 +27,21 @@ import {
 import { DAY_1, harvested, recordRun } from './_harvests.js';
 import { freshService, type SeededService } from './_helpers.js';
 
+const sleepMock = vi.hoisted(() => ({
+  impl: undefined as
+    | ((ms?: number, value?: unknown, options?: { signal?: AbortSignal }) => Promise<unknown>)
+    | undefined,
+}));
+
+vi.mock('node:timers/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:timers/promises')>();
+  return {
+    ...actual,
+    setTimeout: (ms?: number, value?: unknown, options?: { signal?: AbortSignal }) =>
+      sleepMock.impl ? sleepMock.impl(ms, value, options) : actual.setTimeout(ms, value, options),
+  };
+});
+
 const THIS_YEAR = new Date().getUTCFullYear();
 const YEARS = Array.from({ length: THIS_YEAR - 2022 }, (_, at) => `history/${2023 + at}`);
 
@@ -42,6 +57,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  sleepMock.impl = undefined;
   vi.useRealTimers();
   vi.restoreAllMocks();
   await seeded.cleanup();
@@ -469,5 +485,374 @@ describe('an entry removed twice', () => {
     expect(names.map((row) => row.name)).toEqual(['QUILLMARSH LATER']);
     expect(identifiers.map((row) => row.value)).toEqual(['LATER-1']);
     expect(await svc.unreadChangeFiles()).toEqual([]);
+  });
+});
+
+describe('rate-limited archive (HTTP 429)', () => {
+  const rateLimited = (retryAfter?: string) => (res: ServerResponse) => {
+    res.writeHead(429, retryAfter === undefined ? {} : { 'retry-after': retryAfter }).end();
+  };
+
+  async function failedAtByPublication(): Promise<Map<number, string | null>> {
+    const handle = await svc.designations.raw();
+    const rows = handle
+      .prepare<{ failed_at: string | null; publication_id: number }>(
+        'SELECT publication_id, failed_at FROM ofac_change_file ORDER BY publication_id',
+      )
+      .all();
+    return new Map(rows.map((row) => [row.publication_id, row.failed_at]));
+  }
+
+  function installFastSleep(): { ms: number; hasSignal: boolean }[] {
+    const waits: { ms: number; hasSignal: boolean }[] = [];
+    sleepMock.impl = async (ms = 0, _value, options) => {
+      options?.signal?.throwIfAborted();
+      waits.push({ ms, hasSignal: Boolean(options?.signal) });
+      vi.setSystemTime(Date.now() + ms);
+    };
+    return waits;
+  }
+
+  it('waits Retry-After delta-seconds, logs at info, retries without double-retrying, resets on progress, and never marks failed_at', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    const infoLogs = vi.spyOn(logger, 'info');
+
+    for (const id of [11, 12, 13, 14]) publish(id, `2024-01-${id}`);
+    const body13 = archive.files.get(13)?.body as string;
+    const body11 = archive.files.get(11)?.body as string;
+    let hits13 = 0;
+    let hits11 = 0;
+    archive.files.set(13, {
+      uploadedAt: '2024-01-13T10:00:00',
+      body: (res) => {
+        hits13 += 1;
+        if (hits13 <= 2) rateLimited('300')(res);
+        else res.writeHead(200, { 'content-type': 'text/xml' }).end(body13);
+      },
+    });
+    archive.files.set(11, {
+      uploadedAt: '2024-01-11T10:00:00',
+      body: (res) => {
+        hits11 += 1;
+        if (hits11 <= 2) rateLimited('300')(res);
+        else res.writeHead(200, { 'content-type': 'text/xml' }).end(body11);
+      },
+    });
+
+    expect(await load()).toEqual({ filesRead: 4, filesUnread: 0, removals: 4 });
+    expect(hits13).toBe(3);
+    expect(hits11).toBe(3);
+    expect(waits).toEqual([
+      { ms: 300_000, hasSignal: true },
+      { ms: 300_000, hasSignal: true },
+      { ms: 300_000, hasSignal: true },
+      { ms: 300_000, hasSignal: true },
+    ]);
+    expect(infoLogs).toHaveBeenCalledWith(
+      expect.stringContaining('300s'),
+      expect.objectContaining({
+        extra: expect.objectContaining({
+          publicationId: 13,
+          retryAfterSeconds: 300,
+          waitMs: 300_000,
+          url: `${archive.url}/13`,
+        }),
+      }),
+    );
+    expect(await failedAtByPublication()).toEqual(
+      new Map([
+        [11, null],
+        [12, null],
+        [13, null],
+        [14, null],
+      ]),
+    );
+  });
+
+  it('waits Retry-After HTTP-date (both future and past dates) and retries cleanly', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    for (const id of [11, 12]) publish(id, `2024-01-${id}`);
+    const body12 = archive.files.get(12)?.body as string;
+    const body11 = archive.files.get(11)?.body as string;
+    let hits12 = 0;
+    let hits11 = 0;
+    archive.files.set(12, {
+      uploadedAt: '2024-01-12T10:00:00',
+      body: (res) => {
+        hits12 += 1;
+        if (hits12 === 1) rateLimited(new Date(Date.now() + 300_000).toUTCString())(res);
+        else res.writeHead(200, { 'content-type': 'text/xml' }).end(body12);
+      },
+    });
+    archive.files.set(11, {
+      uploadedAt: '2024-01-11T10:00:00',
+      body: (res) => {
+        hits11 += 1;
+        if (hits11 === 1) rateLimited(new Date(Date.now() - 60_000).toUTCString())(res);
+        else res.writeHead(200, { 'content-type': 'text/xml' }).end(body11);
+      },
+    });
+
+    expect(await load()).toEqual({ filesRead: 2, filesUnread: 0, removals: 2 });
+    expect(waits.map((w) => w.ms)).toEqual([300_000, 0]);
+    expect(await failedAtByPublication()).toEqual(
+      new Map([
+        [11, null],
+        [12, null],
+      ]),
+    );
+  });
+
+  it('stops with time_limit without sleeping or marking failed_at when wait exceeds remaining runLimitMs, preserving queue order', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    for (const id of [11, 12, 13]) publish(id, `2024-01-${id}`);
+    const body13 = archive.files.get(13)?.body as string;
+    const body12 = archive.files.get(12)?.body as string;
+    archive.files.set(13, {
+      uploadedAt: '2024-01-13T10:00:00',
+      body: (res) => {
+        vi.setSystemTime(Date.now() + 250_000);
+        res.writeHead(200, { 'content-type': 'text/xml' }).end(body13);
+      },
+    });
+    archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: rateLimited('300') });
+
+    expect(await load({ runLimitMs: 500_000 })).toEqual({
+      filesRead: 1,
+      filesUnread: 2,
+      removals: 1,
+      stopped: 'time_limit',
+    });
+    expect(waits).toEqual([]);
+    expect(await failedAtByPublication()).toEqual(
+      new Map([
+        [11, null],
+        [12, null],
+        [13, null],
+      ]),
+    );
+
+    archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: body12 });
+    archive.requested.length = 0;
+    expect(await load()).toEqual({ filesRead: 2, filesUnread: 0, removals: 2 });
+    expect(archive.requested.filter((path) => !path.startsWith('history'))).toEqual(['12', '11']);
+  });
+
+  it('stops with time_limit without sleeping when wait equals remaining runLimitMs', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    publish(12, '2024-01-12');
+    archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: rateLimited('300') });
+
+    expect(await load({ runLimitMs: 300_000 })).toEqual({
+      filesRead: 0,
+      filesUnread: 1,
+      removals: 0,
+      stopped: 'time_limit',
+    });
+    expect(waits).toEqual([]);
+    expect(await failedAtByPublication()).toEqual(new Map([[12, null]]));
+  });
+
+  it.each([
+    [
+      'cancelled',
+      new DOMException('Interrupted by SIGTERM.', 'AbortError'),
+      JsonRpcErrorCode.RequestCancelled,
+      "The load of OFAC's removed entries was cancelled.",
+    ],
+    [
+      'out of time',
+      new DOMException('The run exceeded its 4-hour time bound and was stopped.', 'TimeoutError'),
+      JsonRpcErrorCode.Timeout,
+      "The load of OFAC's removed entries did not finish. The run exceeded its 4-hour time bound and was stopped.",
+    ],
+  ])(
+    'wakes immediately during a real Retry-After sleep when %s, keeps stored files, and leaves failed_at null',
+    async (_what, reason, code, message) => {
+      for (const id of [11, 12, 13]) publish(id, `2024-01-${id}`);
+      const body12 = archive.files.get(12)?.body as string;
+      const controller = new AbortController();
+      archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: rateLimited('300') });
+      const infoOrig = logger.info.bind(logger);
+      vi.spyOn(logger, 'info').mockImplementation((msg, ctx) => {
+        infoOrig(msg, ctx);
+        if (msg.includes('429')) setImmediate(() => controller.abort(reason));
+      });
+
+      await expect(load({}, controller.signal)).rejects.toMatchObject({ code, message });
+      expect(await storedIds()).toEqual(['9013']);
+      expect(await failedAtByPublication()).toEqual(
+        new Map([
+          [11, null],
+          [12, null],
+          [13, null],
+        ]),
+      );
+
+      archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: body12 });
+      archive.requested.length = 0;
+      expect(await load()).toEqual({ filesRead: 2, filesUnread: 0, removals: 2 });
+      expect(archive.requested.filter((path) => !path.startsWith('history'))).toEqual(['12', '11']);
+    },
+  );
+
+  it('caps consecutive 429 waits on Retry-After: 0 and stops with archive_unavailable without marking failed_at', async () => {
+    for (const id of [11, 12]) publish(id, `2024-01-${id}`);
+    archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: rateLimited('0') });
+
+    const result = await load();
+    expect(result).toEqual({
+      filesRead: 0,
+      filesUnread: 2,
+      removals: 0,
+      stopped: 'archive_unavailable',
+      problem: expect.stringMatching(/429/),
+    });
+    expect(archive.requested.filter((path) => path === '12')).toHaveLength(4);
+    expect(archive.requested).not.toContain('11');
+    expect(await failedAtByPublication()).toEqual(
+      new Map([
+        [11, null],
+        [12, null],
+      ]),
+    );
+  });
+
+  it('handles short Retry-After (<= 30s) in one layer without withRetry double-retrying', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    for (const id of [11, 12]) publish(id, `2024-01-${id}`);
+    archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: rateLimited('5') });
+
+    const result = await load();
+    expect(result).toEqual({
+      filesRead: 0,
+      filesUnread: 2,
+      removals: 0,
+      stopped: 'archive_unavailable',
+      problem: expect.stringMatching(/429/),
+    });
+    expect(archive.requested.filter((path) => path === '12')).toHaveLength(4);
+    expect(waits.map((w) => w.ms)).toEqual([5_000, 5_000, 5_000]);
+    expect(await failedAtByPublication()).toEqual(
+      new Map([
+        [11, null],
+        [12, null],
+      ]),
+    );
+  });
+
+  it.each([
+    ['absent', undefined],
+    ['unparseable', 'soon'],
+  ])(
+    'keeps withRetry backoff and marks failed_at when 429 has %s Retry-After',
+    async (_label, retryAfter) => {
+      for (const id of [11, 12]) publish(id, `2024-01-${id}`);
+      archive.files.set(12, { uploadedAt: '2024-01-12T10:00:00', body: rateLimited(retryAfter) });
+
+      const result = await load();
+      expect(result).toEqual({
+        filesRead: 1,
+        filesUnread: 1,
+        removals: 1,
+        problem: expect.stringMatching(/429/),
+      });
+      expect(archive.requested.filter((path) => path === '12')).toHaveLength(4);
+      const failedAt = await failedAtByPublication();
+      expect(failedAt.get(12)).not.toBeNull();
+      expect(failedAt.get(11)).toBeNull();
+    },
+  );
+
+  it('recovers after two non-429 failures when the third file hits 429 and succeeds after waiting', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    for (const id of [11, 12, 13, 14]) publish(id, `2024-01-${id}`);
+    const body12 = archive.files.get(12)?.body as string;
+    let hits12 = 0;
+    archive.files.set(14, { uploadedAt: '2024-01-14T10:00:00', body: answer(404) });
+    archive.files.set(13, { uploadedAt: '2024-01-13T10:00:00', body: answer(404) });
+    archive.files.set(12, {
+      uploadedAt: '2024-01-12T10:00:00',
+      body: (res) => {
+        hits12 += 1;
+        if (hits12 === 1) rateLimited('300')(res);
+        else res.writeHead(200, { 'content-type': 'text/xml' }).end(body12);
+      },
+    });
+    archive.files.set(11, { uploadedAt: '2024-01-11T10:00:00', body: answer(404) });
+
+    const result = await load();
+    expect(result).toEqual({
+      filesRead: 1,
+      filesUnread: 3,
+      removals: 1,
+      problem: expect.stringMatching(/404/),
+    });
+    expect(waits.map((w) => w.ms)).toEqual([300_000]);
+    const failedAt = await failedAtByPublication();
+    expect(failedAt.get(14)).not.toBeNull();
+    expect(failedAt.get(13)).not.toBeNull();
+    expect(failedAt.get(12)).toBeNull();
+    expect(failedAt.get(11)).not.toBeNull();
+  });
+
+  it('uses the same bounded Retry-After wait when listing archive history', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    publish(700, '2025-06-30');
+    let historyHits = 0;
+    archive.history = (res) => {
+      historyHits += 1;
+      if (historyHits === 1) {
+        rateLimited('300')(res);
+        return;
+      }
+      archive.history = undefined;
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify([{ publicationID: 700, datePublished: '2025-06-30T10:00:00' }]));
+    };
+
+    expect(await load()).toEqual({ filesRead: 1, filesUnread: 0, removals: 1 });
+    expect(waits.map((w) => w.ms)).toEqual([300_000]);
+  });
+
+  it('stops with time_limit when listing history gets a Retry-After exceeding runLimitMs', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(THIS_YEAR, 11, 28, 12, 0, 0) });
+    const waits = installFastSleep();
+    publish(700, '2025-06-30');
+    archive.history = rateLimited('300');
+
+    expect(await load({ runLimitMs: 100_000 })).toEqual({
+      filesRead: 0,
+      filesUnread: 0,
+      removals: 0,
+      stopped: 'time_limit',
+    });
+    expect(waits).toEqual([]);
+  });
+
+  it('caps consecutive 429s when listing archive history and stops with archive_unavailable', async () => {
+    const infoLogs = vi.spyOn(logger, 'info');
+    publish(700, '2025-06-30');
+    archive.history = rateLimited('0');
+
+    expect(await load()).toEqual({
+      filesRead: 0,
+      filesUnread: 0,
+      removals: 0,
+      stopped: 'archive_unavailable',
+      problem: expect.stringMatching(/429/),
+    });
+    expect(archive.requested.filter((path) => path === 'history/2023')).toHaveLength(4);
+    expect(
+      infoLogs.mock.calls.filter(([msg]) => typeof msg === 'string' && msg.includes('429')),
+    ).toHaveLength(3);
   });
 });
