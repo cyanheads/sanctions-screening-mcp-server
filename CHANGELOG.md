@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.3](changelog/0.9.x/0.9.3.md) — 2026-12-29
+
+Ranks approximate matches by rare, address-place, and common words, tightens document parsing and pruning, loads Canada's list over Bun via node:https fallback, waits out OFAC 429 limits, and tracks local file copy freshness.
+
 ## [0.9.2](changelog/0.9.x/0.9.2.md) — 2026-12-28
 
 Screens six more lists (EU Regulation 833/2014, Canada, UFLPA, Section 1260H, FinCEN, development banks), shows entries OFAC has removed, and ranks approximate name matches by the words that tell parties apart.
