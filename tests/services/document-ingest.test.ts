@@ -6,8 +6,9 @@
  * @module tests/services/document-ingest.test
  */
 
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -20,6 +21,7 @@ import {
   type DocumentSourceSpec,
   entryKey,
   fetchDocument,
+  fetchDocumentContent,
   type ListDocument,
 } from '@/services/screening/document-ingest.js';
 import type { NormalizedDesignation } from '@/services/screening/types.js';
@@ -145,6 +147,23 @@ describe('buildDocumentIngester', () => {
       }
     }).rejects.toMatchObject({ name: 'AbortError' });
     expect(ids).toEqual(['ca:a']);
+  });
+
+  it('flags wholeDocument and propagates localCopy onto report before the first entry is consumed (#152, #159)', async () => {
+    const localCopy = {
+      harvestedAt: '2026-03-01T12:00:00.000Z',
+      mtimeMs: Date.parse('2026-03-01T12:00:00.000Z'),
+      sha256: 'c'.repeat(64),
+    };
+    const ingester = ingesterOf(async () => listDocument({ localCopy }));
+    expect(ingester.wholeDocument).toBe(true);
+    const iter = ingester.harvest(new AbortController().signal);
+    const first = await iter.next();
+    expect(first.done).toBe(false);
+    expect(ingester.report().localCopy).toEqual(localCopy);
+    expect(ingester.report().accepted).toBe(0);
+    await iter.return(undefined);
+    expect(ingester.report().accepted).toBe(0);
   });
 });
 
@@ -291,6 +310,52 @@ describe('fetchDocument', () => {
     it('reads nothing once the run is aborted', async () => {
       await writeFile(join(folder, 'list.xml'), '<data-set/>');
       await expect(read('list.xml', AbortSignal.abort())).rejects.toThrow();
+    });
+
+    it('returns mtime, sha256, and clamped harvestedAt for a local copy, and no localCopy over HTTP (#159)', async () => {
+      const content = '<data-set>Montréal</data-set>';
+      const expectedSha = createHash('sha256').update(content, 'utf8').digest('hex');
+      const filePath = join(folder, 'dated.xml');
+      const past = new Date('2026-03-01T12:00:00.000Z');
+      await writeFile(filePath, content, 'utf8');
+      await utimes(filePath, past, past);
+
+      const pastDoc = await fetchDocumentContent(pathToFileURL(filePath).href, {
+        headers: {},
+        signal: new AbortController().signal,
+        source: 'ca',
+      });
+      expect(pastDoc).toEqual({
+        text: content,
+        localCopy: {
+          harvestedAt: '2026-03-01T12:00:00.000Z',
+          mtimeMs: past.getTime(),
+          sha256: expectedSha,
+        },
+      });
+
+      const future = new Date('2036-06-01T00:00:00.000Z');
+      await utimes(filePath, future, future);
+      const before = Date.now();
+      const futureDoc = await fetchDocumentContent(pathToFileURL(filePath).href, {
+        headers: {},
+        signal: new AbortController().signal,
+        source: 'ca',
+      });
+      const after = Date.now();
+      expect(futureDoc.localCopy?.mtimeMs).toBe(future.getTime());
+      expect(futureDoc.localCopy?.sha256).toBe(expectedSha);
+      const clampedMs = Date.parse(futureDoc.localCopy?.harvestedAt ?? '');
+      expect(clampedMs).toBeGreaterThanOrEqual(before - 1000);
+      expect(clampedMs).toBeLessThanOrEqual(after + 1000);
+
+      answers = [{ status: 200, body: '<html></html>' }];
+      const httpDoc = await fetchDocumentContent(url, {
+        headers: { Accept: 'text/html' },
+        signal: new AbortController().signal,
+        source: 'dhs_uflpa',
+      });
+      expect(httpDoc).toEqual({ text: '<html></html>' });
     });
   });
 });

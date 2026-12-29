@@ -831,18 +831,112 @@ describe('a damaged or unknown notice', () => {
     [
       'with a company joined to another by no label',
       () => june('(and Huawei Holding subsidiary: Huawei Technologies', '(and Huawei Technologies'),
-      /has “and Huawei Technologies Co\., Ltd\.” where a company's name/,
+      /has “and Huawei Technologies Co\., Ltd\. \(Huawei\)” where a company's name/,
     ],
     [
       'with a label it does not know',
       () =>
         june('(and Huawei Holding subsidiary: Huawei', '(and its wholly owned subsidiary Huawei'),
-      /has “and its wholly owned subsidiary Huawei Technologies Co\., Ltd\.” where a company's name/,
+      /has “and its wholly owned subsidiary Huawei Technologies Co\., Ltd\. \(Huawei\)” where a company's name/,
     ],
     [
       'listing no company',
       () => file('2026-11571', '2026-06-10', ANNUAL, LISTS, ...JUNE_END),
       /names no company/,
+    ],
+    [
+      'with a first group under another introduction before its list',
+      () =>
+        june(
+          LISTS,
+          `<P>The following companies are designated under Part I:</P>${fp('First Group Co., Ltd. (First Group)')}${bullet('First Group is owned by SASAC.')}${LISTS}`,
+        ),
+      /“First Group Co\., Ltd\. \(First Group\)” before its list/,
+    ],
+    [
+      'with a plain bulleted company before its list',
+      () =>
+        june(
+          LISTS,
+          `<P>Plain Para Co., Ltd.</P>${bullet('Plain Para is owned by SASAC.')}${LISTS}`,
+        ),
+      /before its list/,
+    ],
+    [
+      'with a plain bulleted company after its list',
+      () =>
+        june(
+          '<P>Reconsideration Process</P>',
+          `<P>Reconsideration Process</P><P>Plain Para Co., Ltd.</P>${bullet('Plain Para is owned by SASAC.')}`,
+        ),
+      /after its list/,
+    ],
+    [
+      'with a table before its list',
+      () => june(LISTS, `<GPOTABLE><ROW><ENT>Hidden Table Corp.</ENT></ROW></GPOTABLE>${LISTS}`),
+      /“Hidden Table Corp\.” before its list/,
+    ],
+    [
+      'with a table after its list',
+      () =>
+        june(
+          '<P>Reconsideration Process</P>',
+          '<P>Reconsideration Process</P><GPOTABLE><ROW><ENT>Hidden Table Corp.</ENT></ROW></GPOTABLE>',
+        ),
+      /“Hidden Table Corp\.” after its list/,
+    ],
+    [
+      'with a footnote before its list',
+      () => june(LISTS, `<FTNT><P>Example Co. remains listed.</P></FTNT>${LISTS}`),
+      /“Example Co\. remains listed\.” before its list/,
+    ],
+    [
+      'with a second list introduction after its closing paragraph',
+      () =>
+        june(
+          '<P>Reconsideration Process</P>',
+          `<P>Reconsideration Process</P>${LISTS}<P>Late Added Corp.</P>`,
+        ),
+      /after its list/,
+    ],
+    [
+      'with a stray removal introduction before its list',
+      () => june(LISTS, `${DROPS}${LISTS}`),
+      /before its list/,
+    ],
+    [
+      'with a signature before its list',
+      () => june(LISTS, `<SIG><NAME>Early Signer</NAME></SIG>${LISTS}`),
+      /“Early Signer” before its list/,
+    ],
+    [
+      'with an includes clause in a company cell',
+      () => june('Baidu, Inc. (Baidu)', 'Baidu, Inc. (includes Other Co., Ltd.)'),
+      /has “Other Co\., Ltd\.” where a company's name/,
+    ],
+    [
+      'with multiple included companies in a company cell',
+      () => june('Baidu, Inc. (Baidu)', 'Baidu, Inc. (includes Other Co., Ltd., Third Co., Ltd.)'),
+      /has “Other Co\., Ltd\.” where a company's name/,
+    ],
+    [
+      'with an unnamed subsidiaries parenthesis in a company cell',
+      () => june('Baidu, Inc. (Baidu)', 'Baidu, Inc. (and its subsidiaries)'),
+      /has “and its subsidiaries” where a company's name/,
+    ],
+    [
+      'with a bare including clause in a company cell',
+      () => june('Baidu, Inc. (Baidu)', 'Baidu, Inc. (including Tau Co., Ltd. and Rho Co., Ltd.)'),
+      /has “including Tau Co\., Ltd\. and Rho Co\., Ltd\.” where a company's name/,
+    ],
+    [
+      'with a nested non-name parenthesis on a subsidiary',
+      () =>
+        june(
+          'Huawei Technologies Co., Ltd. (Huawei)',
+          'Huawei Technologies Co., Ltd. (and its affiliates)',
+        ),
+      /has “and its affiliates” where a company's name/,
     ],
   ])('fails, with nothing stored, when %s', async (_damage, damaged, message) => {
     const { entries, error, report } = await harvest([damaged()]);
@@ -872,6 +966,40 @@ describe('a damaged or unknown notice', () => {
     expect(error).toMatchObject(
       failure(/notice 2027-00100 has a P paragraph, “The Deputy Secretary/),
     );
+  });
+
+  it('fails when a removal notice lists a company before its removals', async () => {
+    const addedBefore = file(
+      '2027-00100',
+      '2027-01-20',
+      REMOVAL,
+      LISTS,
+      fp('Phantom Added Corp. (Phantom)'),
+      bullet('Phantom is owned by SASAC.'),
+      DELISTS,
+      fp('Baidu, Inc.'),
+      MANDARIN,
+    );
+    const { entries, error } = await harvest([addedBefore, ...CURRENT]);
+    expect(entries.size).toBe(0);
+    expect(error).toMatchObject(failure(/notice 2027-00100 has .* before its list/));
+  });
+
+  it('allows benign headings and prose before and after its list', async () => {
+    const withHeadings = june(
+      LISTS,
+      `<HD SOURCE="HD1">Background</HD><P>Statutory context.</P>${LISTS}`,
+    );
+    const withAfterHeading = {
+      ...withHeadings,
+      xml: withHeadings.xml.replace(
+        '<P>Reconsideration Process</P>',
+        '<P>Reconsideration Process</P><HD SOURCE="HD2">Contact Information</HD>',
+      ),
+    };
+    const { entries, error } = await harvest([NOVOGENE, WUXI, withAfterHeading]);
+    expect(error).toBeUndefined();
+    expect(entries.size).toBe(32);
   });
 
   it('accepts the smallest list the shared tests serve', async () => {

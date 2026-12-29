@@ -278,6 +278,116 @@ describe('FinCEN’s table', () => {
     expect(new Set(ids).size).toBe(2);
   });
 
+  it('stores bracketed subsidiaries and multi-company includes with their aliases and remarks', async () => {
+    const subCell =
+      'Example Bank (EB) (and subsidiaries: Second Bank (SB), Third Bank (formerly Old Third), Fourth Bank (and its affiliates))';
+    const incCell = 'Parent Bank (includes Included One (IO), Included Two (formerly Old Two))';
+    const subEntries = await entriesOf(final(subCell));
+    expect(
+      subEntries.map(({ sourceEntryId, primaryName, payload }) => ({
+        id: sourceEntryId,
+        name: primaryName,
+        aliases: payload.aliases,
+        remarks: payload.remarks,
+      })),
+    ).toEqual([
+      {
+        id: 'example-bank',
+        name: 'Example Bank',
+        aliases: [{ name: 'EB', nameType: 'aka' }],
+        remarks: subCell,
+      },
+      {
+        id: 'second-bank',
+        name: 'Second Bank',
+        aliases: [{ name: 'SB', nameType: 'aka' }],
+        remarks: subCell,
+      },
+      {
+        id: 'third-bank',
+        name: 'Third Bank',
+        aliases: [{ name: 'Old Third', nameType: 'fka' }],
+        remarks: subCell,
+      },
+      {
+        id: 'fourth-bank',
+        name: 'Fourth Bank',
+        aliases: [],
+        remarks: subCell,
+      },
+    ]);
+
+    const incEntries = await entriesOf(final(incCell));
+    expect(
+      incEntries.map(({ sourceEntryId, primaryName, payload }) => ({
+        id: sourceEntryId,
+        name: primaryName,
+        aliases: payload.aliases,
+        remarks: payload.remarks,
+      })),
+    ).toEqual([
+      { id: 'parent-bank', name: 'Parent Bank', aliases: [], remarks: incCell },
+      {
+        id: 'included-one',
+        name: 'Included One',
+        aliases: [{ name: 'IO', nameType: 'aka' }],
+        remarks: incCell,
+      },
+      {
+        id: 'included-two',
+        name: 'Included Two',
+        aliases: [{ name: 'Old Two', nameType: 'fka' }],
+        remarks: incCell,
+      },
+    ]);
+  });
+
+  it.each<[string, { name: string; nameType: string }[]]>([
+    ['Example Bank (and its subsidiaries)', []],
+    ['Example Bank (and affiliates)', []],
+    ['Example Bank (including Second Bank and Third Bank)', []],
+    ['Example Bank (also known as EB; and its subsidiaries)', [{ name: 'EB', nameType: 'aka' }]],
+  ])('keeps non-name bracket text out of aliases and in remarks for %j', async (cell, aliases) => {
+    const entries = await entriesOf(final(cell));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      sourceEntryId: 'example-bank',
+      primaryName: 'Example Bank',
+      payload: { aliases, remarks: cell },
+    });
+  });
+
+  it('deduplicates identical same-row entries while still telling apart distinct rows of one name', async () => {
+    const sameRowInc = await entriesOf(final('Alpha Bank (Includes Alpha Bank)'));
+    expect(
+      sameRowInc.map(({ sourceEntryId, payload }) => [sourceEntryId, payload.remarks]),
+    ).toEqual([['alpha-bank', 'Alpha Bank (Includes Alpha Bank)']]);
+
+    const sameRowSub = await entriesOf(
+      final('Alpha Bank (and subsidiaries: Second Bank, Second Bank)'),
+    );
+    expect(sameRowSub.map(({ sourceEntryId }) => sourceEntryId)).toEqual([
+      'alpha-bank',
+      'second-bank',
+    ]);
+
+    const distinctRows = await entriesOf(
+      final(
+        'Commercial Bank of Syria (Includes Syrian Lebanese Commercial Bank)',
+        dated('6/25/2025'),
+      ),
+      final('Syrian Lebanese Commercial Bank', dated('7/9/2025')),
+    );
+    const slcbIds = distinctRows
+      .filter(({ primaryName }) => primaryName === 'Syrian Lebanese Commercial Bank')
+      .map(({ sourceEntryId }) => sourceEntryId);
+    expect(slcbIds).toEqual([
+      expect.stringMatching(/^syrian-lebanese-commercial-bank-[0-9a-f]{8}$/),
+      expect.stringMatching(/^syrian-lebanese-commercial-bank-[0-9a-f]{8}$/),
+    ]);
+    expect(new Set(slcbIds).size).toBe(2);
+  });
+
   const good = fincenPage(HEADER, MEXC_GLOBAL, final('PM2BTC'), FOOTNOTES);
   it.each<[string, string, RegExp]>([
     ['is cut inside the table', good.slice(0, good.indexOf('PM2BTC')), /ended before <\/html>/],

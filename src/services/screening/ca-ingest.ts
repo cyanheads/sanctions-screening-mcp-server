@@ -15,7 +15,7 @@ import type { ServerConfig } from '@/config/server-config.js';
 import {
   buildDocumentIngester,
   entryKey,
-  fetchDocument,
+  fetchDocumentContent,
   type ListDocument,
   layoutChanged,
 } from '@/services/screening/document-ingest.js';
@@ -65,7 +65,12 @@ export function buildCaIngester(config: ServerConfig): SanctionsIngester {
     url,
     read: async (signal) => {
       const headers = { Accept: 'application/xml, text/xml, */*' };
-      return readList(await fetchDocument(url(), { source: 'ca', headers, signal }));
+      const { text, localCopy } = await fetchDocumentContent(url(), {
+        source: 'ca',
+        headers,
+        signal,
+      });
+      return { ...(await readList(text)), ...(localCopy ? { localCopy } : {}) };
     },
   });
 }

@@ -44,6 +44,7 @@ import { requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { buildCaIngester } from '@/services/screening/ca-ingest.js';
 import { createCslPreparation } from '@/services/screening/csl-ingest.js';
+import type { LocalCopyFingerprint, LocalCopyInfo } from '@/services/screening/document-ingest.js';
 import { buildDod1260hIngester } from '@/services/screening/dod-1260h-ingest.js';
 import { buildEu833Ingester } from '@/services/screening/eu833-ingest.js';
 import { buildFincenIngester } from '@/services/screening/fincen-ingest.js';
@@ -96,6 +97,8 @@ export interface DeferredColumns {
 export interface SourceHarvestReport {
   /** Normalized designations the harvest emitted. */
   accepted: number;
+  /** Present when the harvest read from an operator-supplied `file:` copy. */
+  localCopy?: LocalCopyInfo;
   /**
    * The publisher's date on the document the harvest read, as {@link
    * isoDocumentDate} keeps it; absent when the document carried none that reads
@@ -133,6 +136,12 @@ export interface SanctionsIngester {
   source: SourceCode;
   /** Source file URL (for provenance). */
   url(): string;
+  /**
+   * True for lists validated and read whole before yielding (`buildDocumentIngester`).
+   * Their pruning guard bounds net shrinkage against the pre-upsert stored count
+   * rather than stale-ID share.
+   */
+  wholeDocument?: true;
 }
 
 /** Designations accumulated per yielded sync page — bounds one page's memory. */
@@ -2396,6 +2405,8 @@ export interface SourceSyncFailure {
 export type HarvestOutcome =
   | {
       harvestedAt: string;
+      /** Present when harvested from a local `file:` copy; absent for HTTP harvests. */
+      localCopy?: LocalCopyFingerprint;
       publishedAt?: string;
       source: SourceCode;
       status: 'harvested';
@@ -2449,6 +2460,11 @@ export interface SanctionsSyncOptions {
   /** Designations (or removed ids) per yielded page. Defaults to {@link SYNC_PAGE_SIZE}. */
   pageSize?: number;
   /**
+   * The local-copy fingerprint recorded for `source`'s last harvest, when it came
+   * from a `file:` copy. Used to fail unchanged copies before upserting or pruning.
+   */
+  previousLocalCopy?(source: SourceCode): Promise<LocalCopyFingerprint | undefined>;
+  /**
    * Atomically replace all stored relationships for `source` once its harvest
    * completed normally within {@link MAX_PRUNE_SHARE}. Only invoked for sources
    * whose ingester tracks relationships (OFAC SDN and Consolidated); a failed
@@ -2469,6 +2485,13 @@ export interface SanctionsSyncOptions {
    * by id; an id with no stored row, or none stored, is absent.
    */
   storedDeferredFields(ids: readonly string[]): Promise<ReadonlyMap<string, DeferredColumns>>;
+  /**
+   * How many designations `source` holds before its harvest upserts any page.
+   * Used by whole-document ingesters ({@link SanctionsIngester.wholeDocument}) to
+   * bound net shrinkage rather than stale-ID share; falls back to stale-ID share
+   * when omitted.
+   */
+  storedDesignationCount?(source: SourceCode): Promise<number>;
 }
 
 /**
@@ -2552,9 +2575,31 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
       for (const ingester of ingesters) {
         if (ctx.signal.aborted) return;
         try {
+          const beforeCount =
+            ingester.wholeDocument && options.storedDesignationCount
+              ? await options.storedDesignationCount(ingester.source)
+              : undefined;
           const kept = new Set<string>();
           let page: Record<string, string | number | null>[] = [];
+          let checkedLocalCopy = false;
           for await (const designation of ingester.harvest(ctx.signal)) {
+            if (!checkedLocalCopy) {
+              checkedLocalCopy = true;
+              const currentCopy = ingester.report().localCopy;
+              if (currentCopy && options.previousLocalCopy) {
+                const previous = await options.previousLocalCopy(ingester.source);
+                if (
+                  previous &&
+                  previous.mtimeMs === currentCopy.mtimeMs &&
+                  previous.sha256 === currentCopy.sha256
+                ) {
+                  throw serviceUnavailable(
+                    `the local copy has not changed since its last harvest (dated ${currentCopy.harvestedAt}).`,
+                    { source: ingester.source, reason: 'local_copy_unchanged' },
+                  );
+                }
+              }
+            }
             kept.add(designation.id);
             page.push(toDesignationRow(designation));
             if (page.length >= pageSize) {
@@ -2572,9 +2617,15 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
           }
 
           const stale = await options.staleDesignationIds(ingester.source, kept);
-          // Every kept id was just upserted, so the source now stores kept + stale rows.
-          // A document that yielded no record would remove all of them, so it never passes.
-          const withinBound = stale.length <= MAX_PRUNE_SHARE * (kept.size + stale.length);
+          // Whole-document lists derive entry IDs from published text, so a
+          // relabel can replace every ID at once; bound their net shrinkage
+          // against the pre-upsert stored count instead of stale-ID share.
+          // Every other source checks stale-ID share over kept + stale rows.
+          const withinBound =
+            beforeCount !== undefined
+              ? beforeCount === 0 ||
+                (kept.size > 0 && beforeCount - kept.size <= MAX_PRUNE_SHARE * beforeCount)
+              : stale.length <= MAX_PRUNE_SHARE * (kept.size + stale.length);
           const relationships = ingester.relationships?.();
           if (relationships && withinBound) {
             await options.replaceRelationships?.(ingester.source, relationships);
@@ -2588,7 +2639,15 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
           outcomes.push({
             source: ingester.source,
             status: 'harvested',
-            harvestedAt: new Date().toISOString(),
+            harvestedAt: report.localCopy ? report.localCopy.harvestedAt : new Date().toISOString(),
+            ...(report.localCopy
+              ? {
+                  localCopy: {
+                    mtimeMs: report.localCopy.mtimeMs,
+                    sha256: report.localCopy.sha256,
+                  },
+                }
+              : {}),
             ...(report.publishedAt ? { publishedAt: report.publishedAt } : {}),
             ...(withheld > 0 ? { withheld } : {}),
           });

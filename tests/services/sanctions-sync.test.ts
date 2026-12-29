@@ -19,6 +19,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SOURCE_URLS, resetServerConfig } from '@/config/server-config.js';
 import { CSL_SOURCE_CODES } from '@/services/screening/csl-ingest.js';
+import { buildDocumentIngester } from '@/services/screening/document-ingest.js';
 import {
   buildSanctionsIngesters,
   createSanctionsSync,
@@ -521,6 +522,148 @@ describe('createSanctionsSync — pruning', () => {
     expect(reports.find((r) => r.source === 'eu')).toMatchObject({ pruned: 0, withheld: 2 });
     // The withheld source's own records still landed.
     expect(pages.flatMap((p) => p.records.map((r) => r.id))).toContain('eu:EU-1');
+  });
+
+  it('bounds whole-document lists by net shrinkage against pre-upsert stored count (#152)', async () => {
+    const makeDocIngester = (count: number, prefix: string) =>
+      buildDocumentIngester({
+        source: 'ca',
+        url: () => 'https://offline.test/ca.xml',
+        read: async () => ({
+          designations: Array.from({ length: count }, (_, i) => ({
+            id: `ca:${prefix}-${i}`,
+            source: 'ca',
+            sourceEntryId: `${prefix}-${i}`,
+            entityType: 'organization',
+            primaryName: `Entity ${i}`,
+            payload: {
+              addresses: [],
+              aliases: [],
+              datesOfBirth: [],
+              features: [],
+              identifiers: [],
+              nationalities: [],
+            },
+          })),
+          rejected: { missingIdentifier: 0, unusableName: 0 },
+        }),
+      });
+
+    const stale100 = Array.from({ length: 100 }, (_, i) => `ca:old-${i}`);
+    for (const [keptCount, expectedPruned, expectedWithheld] of [
+      [99, 100, 0],
+      [50, 100, 0],
+      [49, 0, 100],
+    ] as const) {
+      const reports: SourceSyncReport[] = [];
+      const pages = await drainSync(
+        createSanctionsSync({
+          ...NO_MIRROR,
+          ingesters: [makeDocIngester(keptCount, 'new')],
+          storedDesignationCount: async () => 100,
+          staleDesignationIds: async () => stale100,
+          onSourceReport: (report) => reports.push(report),
+        }),
+      );
+      expect(reports[0], `100 -> ${keptCount}`).toMatchObject({
+        accepted: keptCount,
+        pruned: expectedPruned,
+        withheld: expectedWithheld,
+      });
+      expect(pages.flatMap((p) => p.tombstones ?? [])).toHaveLength(expectedPruned);
+    }
+  });
+
+  it('fails an unchanged local copy before yielding any page and dates harvested copies by mtime (#159)', async () => {
+    const copy = {
+      harvestedAt: '2026-03-01T12:00:00.000Z',
+      mtimeMs: Date.parse('2026-03-01T12:00:00.000Z'),
+      sha256: 'd'.repeat(64),
+    };
+    const ingester = buildDocumentIngester({
+      source: 'ca',
+      url: () => 'file:///secret/operator/path/ca.xml',
+      read: async () => ({
+        localCopy: copy,
+        designations: [
+          {
+            id: 'ca:one',
+            source: 'ca',
+            sourceEntryId: 'one',
+            entityType: 'organization',
+            primaryName: 'Local Copy Entity',
+            payload: {
+              addresses: [],
+              aliases: [],
+              datesOfBirth: [],
+              features: [],
+              identifiers: [],
+              nationalities: [],
+            },
+          },
+        ],
+        rejected: { missingIdentifier: 0, unusableName: 0 },
+      }),
+    });
+
+    // First harvest succeeds and dates outcome from copy.harvestedAt.
+    let firstOutcomes: readonly HarvestOutcome[] = [];
+    const pages1 = await drainSync(
+      createSanctionsSync({
+        ...NO_MIRROR,
+        ingesters: [ingester],
+        previousLocalCopy: async () => undefined,
+        onHarvestEnd: async (outcomes) => {
+          firstOutcomes = outcomes;
+        },
+      }),
+    );
+    expect(pages1.flatMap((p) => p.records)).toHaveLength(1);
+    expect(firstOutcomes).toEqual([
+      {
+        source: 'ca',
+        status: 'harvested',
+        harvestedAt: copy.harvestedAt,
+        localCopy: { mtimeMs: copy.mtimeMs, sha256: copy.sha256 },
+      },
+    ]);
+
+    // Unchanged copy fails BEFORE yielding any page (even with pageSize: 1), with zero accepted and no path leaked.
+    const yieldedPages: DrainedPage[] = [];
+    const failures: SourceSyncFailure[] = [];
+    let staleCalled = false;
+    const sync2 = createSanctionsSync({
+      ...NO_MIRROR,
+      pageSize: 1,
+      ingesters: [ingester],
+      previousLocalCopy: async () => ({ mtimeMs: copy.mtimeMs, sha256: copy.sha256 }),
+      staleDesignationIds: async () => {
+        staleCalled = true;
+        return ['ca:one'];
+      },
+      onSourceFailed: (failure) => failures.push(failure),
+    });
+    const err = await (async () => {
+      try {
+        for await (const page of sync2({ signal: new AbortController().signal })) {
+          yieldedPages.push(page);
+        }
+        return;
+      } catch (e) {
+        return e as Error;
+      }
+    })();
+    expect(err).toBeDefined();
+    expect(err?.message).not.toContain('/secret/operator/path');
+    expect(yieldedPages).toEqual([]);
+    expect(staleCalled).toBe(false);
+    expect(failures).toEqual([
+      {
+        source: 'ca',
+        accepted: 0,
+        error: expect.stringContaining('the local copy has not changed'),
+      },
+    ]);
   });
 });
 

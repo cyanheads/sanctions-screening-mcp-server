@@ -13,7 +13,7 @@ import type { ServerConfig } from '@/config/server-config.js';
 import {
   buildDocumentIngester,
   entryKey,
-  fetchDocument,
+  fetchDocumentContent,
   type ListDocument,
   layoutChanged,
 } from '@/services/screening/document-ingest.js';
@@ -72,7 +72,12 @@ export function buildUflpaIngester(config: ServerConfig): SanctionsIngester {
     url,
     read: async (signal) => {
       const headers = { Accept: 'text/html' };
-      return readPage(await fetchDocument(url(), { source: SOURCE, headers, signal }));
+      const { text, localCopy } = await fetchDocumentContent(url(), {
+        source: SOURCE,
+        headers,
+        signal,
+      });
+      return { ...readPage(text), ...(localCopy ? { localCopy } : {}) };
     },
   });
 }
@@ -182,18 +187,24 @@ function readRow(
 
 /** `X and its …`: whatever follows is about X, and no company's name goes on so. */
 const AND_ITS = /,?\s+and\s+its\s+/giu;
-/** Subsidiaries by name: `subsidiary Y`, `eight Zhuhai-based subsidiaries, which include Y, and Z`. */
+/** Subsidiaries by name: `subsidiary Y`, `subsidiaries: Y`, `eight Zhuhai-based subsidiaries, which include Y, and Z`. */
 const NAMED_SUBSIDIARIES =
-  /^(?:[^,()]*\s)?subsidiar(?:y|ies),?\s+(?:(?:which\s+include|including)\s+)?([\p{Lu}\p{N}].*)$/u;
+  /^(?:[^,:()]*\s)?subsidiar(?:y|ies)[,:]?\s+(?:(?:which\s+include|including):?\s+)?([\p{Lu}\p{N}].*)$/u;
 /** Parties that the listing covers and does not name: `X and Subsidiaries`. */
 const AND_UNNAMED =
   /,?\s+and\s+(?:(?:affiliated|all|and|any|other|subordinate)\s+){0,4}(?:affiliates|entities|subsidiaries)\.?$/iu;
 
+/** A company with every subsidiary and included party its parentheses name. */
+function flattenCompany(company: CellReading): CellReading[] {
+  return [company, ...company.subsidiaries, ...company.includes];
+}
+
 /**
- * Read a name cell. A company that a row names as another's subsidiary is listed as
- * much as its parent, so it is read as a company of its own. `whole` is false when
- * the cell says more than the names do: that the listing covers a company's
- * subsidiaries or affiliates, or a number of aliases other than the names found.
+ * Read a name cell. A company that a row names as another's subsidiary or included
+ * party is listed as much as its parent, so it is read as a company of its own.
+ * `whole` is false when the cell says more than the single company's names do:
+ * subsidiaries, included parties, unparsed bracket text, or a stated alias count
+ * other than the names found.
  */
 function readCell(cell: string): { companies: CellReading[]; whole: boolean } {
   const [owner = '', ...others] = divideOutside(cell, AND_ITS);
@@ -201,12 +212,21 @@ function readCell(cell: string): { companies: CellReading[]; whole: boolean } {
     const named = others.flatMap((text) =>
       divideCompanies(NAMED_SUBSIDIARIES.exec(text)?.[1] ?? ''),
     );
-    return { companies: [owner, ...named].map(readNameCell), whole: false };
+    return {
+      companies: [owner, ...named].flatMap((name) => flattenCompany(readNameCell(name))),
+      whole: false,
+    };
   }
   const alone = cell.replace(AND_UNNAMED, '');
   const company = readNameCell(alone);
-  const { aliases, statedAliases = aliases.length } = company;
-  return { companies: [company], whole: alone === cell && statedAliases === aliases.length };
+  const companies = flattenCompany(company);
+  const { aliases, statedAliases = aliases.length, unparsed } = company;
+  const complete =
+    alone === cell &&
+    companies.length === 1 &&
+    statedAliases === aliases.length &&
+    unparsed.length === 0;
+  return { companies, whole: complete };
 }
 
 /** A date as the page writes one: `August 3, 2026`, or `10/28/2026`. */

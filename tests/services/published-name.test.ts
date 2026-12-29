@@ -10,6 +10,7 @@ import {
   companyKey,
   divideCompanies,
   isLegalForm,
+  NOT_A_NAME,
   parentheses,
   readNameCell,
 } from '@/services/screening/published-name.js';
@@ -159,6 +160,15 @@ describe('readNameCell', () => {
       'repeated commas and forms',
       (length) => `X (and X subsidiaries: ${'Ltd., '.repeat(length / 6)}B)`,
     ],
+    [
+      'bare unparsed clauses with forms',
+      (length) => `X (including ${'A Ltd. and '.repeat(length / 11)}B)`,
+    ],
+    ['multi-company includes', (length) => `X (includes ${'A Ltd. and '.repeat(length / 11)}B)`],
+    [
+      'semicolons before unparsed label',
+      (length) => `X (also known as ${'A; '.repeat(length / 3)}and its subsidiaries)`,
+    ],
   ])(
     'reads a cell of %s in linear time',
     async (_shape, build) => {
@@ -173,8 +183,17 @@ describe('readNameCell', () => {
     ).toEqual({
       name: 'Commercial Bank of Syria',
       aliases: [],
-      includes: ['Syrian Lebanese Commercial Bank'],
+      includes: [
+        {
+          name: 'Syrian Lebanese Commercial Bank',
+          aliases: [],
+          includes: [],
+          subsidiaries: [],
+          unparsed: [],
+        },
+      ],
       subsidiaries: [],
+      unparsed: [],
     });
   });
 
@@ -185,12 +204,19 @@ describe('readNameCell', () => {
     expect(name).toBe('Aviation Industry Corporation of China Ltd.');
     expect(aliases).toEqual([{ name: 'AVIC', nameType: 'aka' }]);
     expect(subsidiaries).toEqual([
-      { name: 'AVIC Chengdu Aircraft Co., Ltd.', aliases: [], includes: [], subsidiaries: [] },
+      {
+        name: 'AVIC Chengdu Aircraft Co., Ltd.',
+        aliases: [],
+        includes: [],
+        subsidiaries: [],
+        unparsed: [],
+      },
       {
         name: 'Continental Aerospace Technologies, Inc.',
         aliases: [],
         includes: [],
         subsidiaries: [],
+        unparsed: [],
       },
       {
         name: 'AVIC Heavy Limited',
@@ -200,6 +226,150 @@ describe('readNameCell', () => {
         ],
         includes: [],
         subsidiaries: [],
+        unparsed: [],
+      },
+    ]);
+  });
+  it('keeps non-name bracket clauses in unparsed without leaking trailing names into aliases', () => {
+    for (const [cell, expectedName, expectedAliases, expectedUnparsed] of [
+      ['Example Bank (and its subsidiaries)', 'Example Bank', [], ['and its subsidiaries']],
+      ['Example Bank (and affiliates)', 'Example Bank', [], ['and affiliates']],
+      ['Example Bank (and its affiliates)', 'Example Bank', [], ['and its affiliates']],
+      [
+        'Example Bank (and its subsidiaries and affiliates)',
+        'Example Bank',
+        [],
+        ['and its subsidiaries and affiliates'],
+      ],
+      ['Example Bank (including subsidiaries)', 'Example Bank', [], ['including subsidiaries']],
+      [
+        'Example Bank (including Tau Co., Ltd. and Rho Co., Ltd.)',
+        'Example Bank',
+        [],
+        ['including Tau Co., Ltd. and Rho Co., Ltd.'],
+      ],
+      [
+        'Example Bank (including Tau Co., Ltd.; and Rho Co., Ltd.)',
+        'Example Bank',
+        [],
+        ['including Tau Co., Ltd.; and Rho Co., Ltd.'],
+      ],
+      [
+        'Sigma Co., Ltd. (and its subsidiaries, including Tau Co., Ltd., and Rho Co., Ltd.)',
+        'Sigma Co., Ltd.',
+        [],
+        ['and its subsidiaries, including Tau Co., Ltd., and Rho Co., Ltd.'],
+      ],
+      [
+        'Example Bank (also known as EB; and its subsidiaries)',
+        'Example Bank',
+        [{ name: 'EB', nameType: 'aka' }],
+        ['its subsidiaries'],
+      ],
+      [
+        'Example Bank (also known as EB; and including Tau Co., Ltd. and Rho Co., Ltd.)',
+        'Example Bank',
+        [{ name: 'EB', nameType: 'aka' }],
+        ['including Tau Co., Ltd. and Rho Co., Ltd.'],
+      ],
+      [
+        'Example Bank (EB) (and its subsidiaries)',
+        'Example Bank',
+        [{ name: 'EB', nameType: 'aka' }],
+        ['and its subsidiaries'],
+      ],
+      [
+        'Example Bank (formerly Old Bank (and its affiliates))',
+        'Example Bank',
+        [{ name: 'Old Bank', nameType: 'fka' }],
+        ['and its affiliates'],
+      ],
+      [
+        'Example Bank (Beta; Gamma)',
+        'Example Bank',
+        [
+          { name: 'Beta', nameType: 'aka' },
+          { name: 'Gamma', nameType: 'aka' },
+        ],
+        [],
+      ],
+      [
+        'Example Bank (EB; formerly Old Bank)',
+        'Example Bank',
+        [
+          { name: 'EB', nameType: 'aka' },
+          { name: 'Old Bank', nameType: 'fka' },
+        ],
+        [],
+      ],
+    ] as const) {
+      const reading = readNameCell(cell);
+      expect(reading.name, cell).toBe(expectedName);
+      expect(reading.aliases, cell).toEqual(expectedAliases);
+      expect(reading.unparsed, cell).toEqual(expectedUnparsed);
+    }
+  });
+
+  it('divides and parses multi-company and aliased includes clauses', () => {
+    const reading = readNameCell(
+      'Sigma Co., Ltd. (includes Tau (Shanghai) Co., Ltd. (Tau), Rho Co., Ltd. (formerly Old Rho (OR)), Upsilon Co., Ltd. (and its affiliates))',
+    );
+    expect(reading.name).toBe('Sigma Co., Ltd.');
+    expect(reading.aliases).toEqual([]);
+    expect(reading.includes).toEqual([
+      {
+        name: 'Tau (Shanghai) Co., Ltd.',
+        aliases: [{ name: 'Tau', nameType: 'aka' }],
+        includes: [],
+        subsidiaries: [],
+        unparsed: [],
+      },
+      {
+        name: 'Rho Co., Ltd.',
+        aliases: [
+          { name: 'Old Rho', nameType: 'fka' },
+          { name: 'OR', nameType: 'fka' },
+        ],
+        includes: [],
+        subsidiaries: [],
+        unparsed: [],
+      },
+      {
+        name: 'Upsilon Co., Ltd.',
+        aliases: [],
+        includes: [],
+        subsidiaries: [],
+        unparsed: ['and its affiliates'],
+      },
+    ]);
+  });
+
+  it('keeps nested non-name brackets on subsidiaries in unparsed instead of aliases', () => {
+    const reading = readNameCell(
+      'Sigma Co., Ltd. (formerly Old Sigma) (and subsidiaries: Tau (Shanghai) Co., Ltd. (Tau), Upsilon Co., Ltd. (and its affiliates), Omega Co., Ltd. (includes GrandSub Co., Ltd.))',
+    );
+    expect(reading.aliases).toEqual([{ name: 'Old Sigma', nameType: 'fka' }]);
+    expect(reading.subsidiaries).toEqual([
+      {
+        name: 'Tau (Shanghai) Co., Ltd.',
+        aliases: [{ name: 'Tau', nameType: 'aka' }],
+        includes: [],
+        subsidiaries: [],
+        unparsed: [],
+      },
+      {
+        name: 'Upsilon Co., Ltd.',
+        aliases: [],
+        includes: [],
+        subsidiaries: [],
+        unparsed: ['and its affiliates'],
+      },
+      {
+        name: 'Omega Co., Ltd.',
+        aliases: [],
+        includes: [],
+        subsidiaries: [],
+        unparsed: ['includes GrandSub Co., Ltd.'],
       },
     ]);
   });
@@ -251,5 +421,28 @@ describe('the name helpers', () => {
   it('gives one key to a name whose legal form is spelled two ways', () => {
     expect(companyKey('Novogene Company Limited')).toBe(companyKey('Novogene Co., Ltd.'));
     expect(companyKey('Novogene Co., Ltd.')).not.toBe(companyKey('Novogen Co., Ltd.'));
+  });
+
+  it('flags non-name labels with NOT_A_NAME and accepts plain company names', () => {
+    for (const label of [
+      'and its subsidiaries',
+      'and affiliates',
+      'including Tau Co., Ltd.',
+      'formerly Old Co.',
+      'also known as X',
+      'note: something',
+      'a; b',
+      '• bullet',
+    ]) {
+      expect(NOT_A_NAME.test(label), label).toBe(true);
+    }
+    for (const name of [
+      'Example Bank',
+      'China Iron and Steel Group',
+      'Affiliated Hospital of Medical University',
+      'Syrian Lebanese Commercial Bank',
+    ]) {
+      expect(NOT_A_NAME.test(name), name).toBe(false);
+    }
   });
 });

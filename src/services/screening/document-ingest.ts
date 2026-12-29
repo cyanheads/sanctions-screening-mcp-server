@@ -14,7 +14,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { type FileHandle, open } from 'node:fs/promises';
 import { type McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { createRejections, type IngestRejections } from '@/services/screening/ingest-validation.js';
@@ -31,9 +31,31 @@ const DOCUMENT_TIMEOUT_MS = 180_000;
  */
 const MAX_REJECTED_SHARE = 0.01;
 
+/** What identifies one saved local copy across refreshes, with no file path. */
+export interface LocalCopyFingerprint {
+  /** Raw file modification time in milliseconds since Unix epoch (from `fh.stat().mtimeMs`). */
+  mtimeMs: number;
+  /** Lowercase hex SHA-256 digest of the file bytes as read from that handle. */
+  sha256: string;
+}
+
+/** Local-copy metadata read from a `file:` document, including its clamped harvest date. */
+export interface LocalCopyInfo extends LocalCopyFingerprint {
+  /** UTC ISO 8601 harvest timestamp derived from `min(mtimeMs, Date.now())`. */
+  harvestedAt: string;
+}
+
+/** A fetched document's text, plus local-copy metadata when read from a `file:` address. */
+export interface FetchedDocument {
+  localCopy?: LocalCopyInfo;
+  text: string;
+}
+
 /** One list's document, read to its end. */
 export interface ListDocument {
   designations: readonly NormalizedDesignation[];
+  /** Present when the document was read from a `file:` copy. */
+  localCopy?: LocalCopyInfo;
   /** The publisher's date on the document, when it carries one. */
   publishedAt?: string;
   /** Records dropped for want of a key or a usable name. */
@@ -59,7 +81,7 @@ export function layoutChanged(source: SourceCode, detail: string, cause?: unknow
   );
 }
 
-/** Options for {@link fetchDocument}. */
+/** Options for {@link fetchDocument} and {@link fetchDocumentContent}. */
 export interface FetchDocumentOptions {
   headers: Record<string, string>;
   /** `manual` fails a redirect instead of following it. */
@@ -69,19 +91,18 @@ export interface FetchDocumentOptions {
 }
 
 /**
- * Fetch a document as text, retrying a transient failure. The whole download is
- * bounded, unlike the large lists', which only the run's own limit bounds. What the
- * text holds is the reader's to check: a bot-check page can answer 200.
- *
- * A `file:` URL reads a copy that the operator keeps, for a publisher whose host the
- * server's own runtime can't reach.
+ * Fetch a document and return its text plus local-copy metadata when read from a
+ * `file:` address. Retries transient HTTP failures under the whole-document bound.
  */
-export function fetchDocument(url: string, options: FetchDocumentOptions): Promise<string> {
+export async function fetchDocumentContent(
+  url: string,
+  options: FetchDocumentOptions,
+): Promise<FetchedDocument> {
   const { headers, redirect, signal, source } = options;
   if (isLocalCopy(url)) return readLocalCopy(url, source, signal);
   const operation = `harvest:${source}`;
   const context = requestContextService.createRequestContext({ operation });
-  return withRetry(
+  const text = await withRetry(
     async () => {
       const response = await fetchSourceDownload(url, {
         source,
@@ -96,6 +117,19 @@ export function fetchDocument(url: string, options: FetchDocumentOptions): Promi
     },
     { operation, baseDelayMs: 2000, signal },
   );
+  return { text };
+}
+
+/**
+ * Fetch a document as text, retrying a transient failure. The whole download is
+ * bounded, unlike the large lists', which only the run's own limit bounds. What the
+ * text holds is the reader's to check: a bot-check page can answer 200.
+ *
+ * A `file:` URL reads a copy that the operator keeps, for a publisher whose host the
+ * server's own runtime can't reach.
+ */
+export function fetchDocument(url: string, options: FetchDocumentOptions): Promise<string> {
+  return fetchDocumentContent(url, options).then((doc) => doc.text);
 }
 
 /** True for a list address that names a file on this machine. */
@@ -103,14 +137,29 @@ export function isLocalCopy(url: string): boolean {
   return /^file:/iu.test(url);
 }
 
-/** The failure leaves the path out, since a caller of the server can read a list's last failure. */
+/**
+ * Read a local `file:` copy through one open handle so `mtime` and bytes belong to
+ * the same inode. The failure leaves the path out, since a caller of the server can
+ * read a list's last failure.
+ */
 async function readLocalCopy(
   url: string,
   source: SourceCode,
   signal: AbortSignal,
-): Promise<string> {
+): Promise<FetchedDocument> {
+  signal.throwIfAborted();
+  let handle: FileHandle | undefined;
   try {
-    return await readFile(new URL(url), { encoding: 'utf8', signal });
+    handle = await open(new URL(url), 'r');
+    const stats = await handle.stat();
+    const bytes = await handle.readFile({ signal });
+    const mtimeMs = stats.mtimeMs;
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const harvestedAt = new Date(Math.min(mtimeMs, Date.now())).toISOString();
+    return {
+      text: bytes.toString('utf8'),
+      localCopy: { harvestedAt, mtimeMs, sha256 },
+    };
   } catch (cause) {
     signal.throwIfAborted();
     const { code = 'invalid address' } = cause as NodeJS.ErrnoException;
@@ -119,6 +168,8 @@ async function readLocalCopy(
       { source, reason: 'local_copy_unreadable' },
       { cause },
     );
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }
 
@@ -159,26 +210,36 @@ export function contentSuffix(content: string): string {
 export function buildDocumentIngester(spec: DocumentSourceSpec): SanctionsIngester {
   const { source } = spec;
   let accepted = 0;
+  let localCopy: LocalCopyInfo | undefined;
   let publishedAt: string | undefined;
   let rejected = createRejections();
   return {
     source,
     url: spec.url,
+    wholeDocument: true,
     deferredFields: () => new Map(),
     defersFields: () => false,
-    report: () => ({ source, accepted, rejected, ...(publishedAt ? { publishedAt } : {}) }),
+    report: () => ({
+      source,
+      accepted,
+      rejected,
+      ...(publishedAt ? { publishedAt } : {}),
+      ...(localCopy ? { localCopy } : {}),
+    }),
     async *harvest(signal) {
       accepted = 0;
+      localCopy = undefined;
       publishedAt = undefined;
       rejected = createRejections();
       const document = await spec.read(signal);
       checkDocument(source, document);
+      localCopy = document.localCopy;
       publishedAt = document.publishedAt;
       rejected = document.rejected;
       for (const designation of document.designations) {
         signal.throwIfAborted();
-        accepted += 1;
         yield designation;
+        accepted += 1;
       }
     },
   };

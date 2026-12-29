@@ -10,9 +10,10 @@
  */
 
 import type { SqliteHandle, SyncState } from '@cyanheads/mcp-ts-core/mirror';
+import type { LocalCopyFingerprint } from '@/services/screening/document-ingest.js';
 import type { HarvestOutcome } from '@/services/screening/sanctions-ingest.js';
 import { DESIGNATION_TABLE, SOURCE_HARVEST_TABLE } from '@/services/screening/schema.js';
-import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
+import { entryIdCanChange, SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
 
 /** What one parser version began to read on a list, as a notice names it. */
 interface ParserAddition {
@@ -50,6 +51,12 @@ export const LIST_PARSER_VERSION = PARSER_ADDITIONS.length;
 /** One sanctions list's recorded harvest, from {@link readSanctionsFreshness}. */
 export interface SourceFreshness {
   code: SourceCode;
+  /**
+   * True when the list's stored entries were harvested from a local `file:` copy,
+   * whose {@link lastHarvestedAt} is the file's modification time (clamped at harvest time).
+   * Absent for HTTP harvests and unrecorded harvests.
+   */
+  fromLocalCopy?: true;
   /**
    * When the list's last successful harvest completed (UTC ISO 8601). Absent
    * until a run that records harvests completes the list — a mirror a release
@@ -128,18 +135,20 @@ interface HarvestRow {
   attempt_started_at: string | null;
   attempt_status: 'failed' | 'harvested';
   harvested_at: string | null;
+  local_copy_stamp: string | null;
   parser_stamp: string | null;
   published_at: string | null;
   source: string;
   withheld_stamp: string | null;
 }
 
+const HARVEST_COLUMNS =
+  'source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp, local_copy_stamp';
+
 /** Every recorded row by list. A list no run has recorded has none. */
 function readRows(handle: SqliteHandle): Map<string, HarvestRow> {
   const rows = handle
-    .prepare<HarvestRow>(
-      `SELECT source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp FROM ${SOURCE_HARVEST_TABLE}`,
-    )
+    .prepare<HarvestRow>(`SELECT ${HARVEST_COLUMNS} FROM ${SOURCE_HARVEST_TABLE}`)
     .all();
   return new Map(rows.map((row) => [row.source, row]));
 }
@@ -189,11 +198,49 @@ function stampedValue(
   return stamp === rowStamp(value, row) ? value : 0;
 }
 
+/** The stamp that ties a local `file:` copy's `(mtimeMs, sha256)` to the row it was written with. */
+function localCopyRowStamp(
+  copy: LocalCopyFingerprint,
+  row: Pick<HarvestRow, 'attempt_started_at' | 'harvested_at'>,
+): string {
+  return `${copy.mtimeMs}:${copy.sha256}:${row.harvested_at ?? ''}|${row.attempt_started_at ?? ''}`;
+}
+
+/** The local-copy fingerprint a row holds, or undefined when none was written with that row. */
+function stampedLocalCopy(row: HarvestRow | undefined): LocalCopyFingerprint | undefined {
+  const stamp = row?.local_copy_stamp;
+  if (!row?.harvested_at || !stamp) return;
+  const first = stamp.indexOf(':');
+  const second = first === -1 ? -1 : stamp.indexOf(':', first + 1);
+  if (first <= 0 || second === -1) return;
+  const mtimeMs = Number(stamp.slice(0, first));
+  const sha256 = stamp.slice(first + 1, second);
+  if (!Number.isFinite(mtimeMs) || sha256.length !== 64) return;
+  const copy: LocalCopyFingerprint = { mtimeMs, sha256 };
+  return stamp === localCopyRowStamp(copy, row) ? copy : undefined;
+}
+
+/**
+ * The local-copy fingerprint stored for `source` from its last harvest, or
+ * undefined when the list has no valid local-copy stamp (HTTP harvest, unrecorded,
+ * or rewritten by an earlier release after rollback).
+ */
+export function readLocalCopyStamp(
+  handle: SqliteHandle,
+  source: SourceCode,
+): LocalCopyFingerprint | undefined {
+  const row = handle
+    .prepare<HarvestRow>(`SELECT ${HARVEST_COLUMNS} FROM ${SOURCE_HARVEST_TABLE} WHERE source = ?`)
+    .get(source);
+  return stampedLocalCopy(row ?? undefined);
+}
+
 /**
  * Record each list's result in a run under that run's `startedAt`. A harvested
- * list replaces its harvest time, publisher date, parser version, and withheld
- * count; a failed one records only the attempt, so all four keep what its last
- * success wrote. The caller owns the transaction.
+ * list replaces its harvest time, publisher date, parser version, withheld count,
+ * and local-copy stamp; a failed one records only the attempt, so all five keep
+ * what its last success wrote (re-stamped with the new attempt start). The caller
+ * owns the transaction.
  */
 export function writeHarvestOutcomes(
   handle: SqliteHandle,
@@ -203,13 +250,14 @@ export function writeHarvestOutcomes(
   if (outcomes.length === 0) return;
   const held = readRows(handle);
   const write = handle.prepare(
-    `INSERT INTO ${SOURCE_HARVEST_TABLE} (source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status, parser_stamp = excluded.parser_stamp, withheld_stamp = excluded.withheld_stamp`,
+    `INSERT INTO ${SOURCE_HARVEST_TABLE} (${HARVEST_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status, parser_stamp = excluded.parser_stamp, withheld_stamp = excluded.withheld_stamp, local_copy_stamp = excluded.local_copy_stamp`,
   );
   for (const outcome of outcomes) {
     const before = held.get(outcome.source);
     const harvested = outcome.status === 'harvested';
     const version = harvested ? LIST_PARSER_VERSION : stampedValue(before, 'parser_stamp');
     const withheld = harvested ? (outcome.withheld ?? 0) : stampedValue(before, 'withheld_stamp');
+    const localCopy = harvested ? outcome.localCopy : stampedLocalCopy(before);
     const row = {
       harvested_at: harvested ? outcome.harvestedAt : (before?.harvested_at ?? null),
       published_at: harvested ? (outcome.publishedAt ?? null) : (before?.published_at ?? null),
@@ -223,6 +271,7 @@ export function writeHarvestOutcomes(
       outcome.status,
       version > 0 ? rowStamp(version, row) : null,
       withheld > 0 ? rowStamp(withheld, row) : null,
+      localCopy && row.harvested_at ? localCopyRowStamp(localCopy, row) : null,
     );
   }
 }
@@ -244,9 +293,11 @@ export function readSanctionsFreshness(
       const row = rows.get(code);
       if (!row?.harvested_at) return { code };
       const withheld = stampedValue(row, 'withheld_stamp');
+      const fromLocalCopy = stampedLocalCopy(row) !== undefined;
       return {
         code,
         lastHarvestedAt: row.harvested_at,
+        ...(fromLocalCopy ? { fromLocalCopy: true as const } : {}),
         ...(row.published_at ? { publishedAt: row.published_at } : {}),
         ...(withheld > 0 ? { withheld } : {}),
       };
@@ -405,7 +456,11 @@ export function withheldNotices(
   return lists.flatMap(({ code, withheld }) =>
     withheld
       ? [
-          `${code} still holds ${withheld.toLocaleString('en-US')} entries that its latest document leaves out, kept because they were more than half of the list, so a match on ${code} may be a party it no longer lists.`,
+          `${code} still holds ${withheld.toLocaleString('en-US')} entries that its latest document leaves out, kept because they were more than half of the list, so a match on ${code} may be ${
+            entryIdCanChange(code)
+              ? 'an earlier copy under another ID or a party it no longer lists'
+              : 'a party it no longer lists'
+          }.`,
         ]
       : [],
   );

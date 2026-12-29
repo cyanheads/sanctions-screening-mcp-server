@@ -16,7 +16,7 @@ import {
   buildDocumentIngester,
   contentSuffix,
   entryKey,
-  fetchDocument,
+  fetchDocumentContent,
   type ListDocument,
   layoutChanged,
 } from '@/services/screening/document-ingest.js';
@@ -79,7 +79,12 @@ export function buildMdbIngester(config: ServerConfig): SanctionsIngester {
     url,
     read: async (signal) => {
       const headers = { Accept: 'application/json' };
-      return readList(await fetchDocument(url(), { source: 'mdb_debarred', headers, signal }));
+      const { text, localCopy } = await fetchDocumentContent(url(), {
+        source: 'mdb_debarred',
+        headers,
+        signal,
+      });
+      return { ...readList(text), ...(localCopy ? { localCopy } : {}) };
     },
   });
 }

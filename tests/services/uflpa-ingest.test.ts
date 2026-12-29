@@ -339,6 +339,106 @@ describe('the UFLPA Entity List', () => {
     expect(names(entries.get('omega-co-ltd'))).toEqual(['Omega Co., Ltd.', 'aka One', 'aka Two']);
     expect(entries.get('omega-co-ltd')?.payload.remarks).toBe(cell);
   });
+
+  it.each<[string, readonly [id: string, expectedNames: string[]][]]>([
+    [
+      'Sigma Co., Ltd. (and subsidiaries: Tau Co., Ltd., Rho Co., Ltd.)',
+      [
+        ['sigma-co-ltd', ['Sigma Co., Ltd.']],
+        ['tau-co-ltd', ['Tau Co., Ltd.']],
+        ['rho-co-ltd', ['Rho Co., Ltd.']],
+      ],
+    ],
+    [
+      'Sigma Co., Ltd. (SIG) (and subsidiaries: Tau (Shanghai) Co., Ltd. (Tau), Rho Co., Ltd. (formerly Old Rho (OR)), Upsilon Co., Ltd. (and its affiliates))',
+      [
+        ['sigma-co-ltd', ['Sigma Co., Ltd.', 'aka SIG']],
+        ['tau-shanghai-co-ltd', ['Tau (Shanghai) Co., Ltd.', 'aka Tau']],
+        ['rho-co-ltd', ['Rho Co., Ltd.', 'fka Old Rho', 'fka OR']],
+        ['upsilon-co-ltd', ['Upsilon Co., Ltd.']],
+      ],
+    ],
+    [
+      'Sigma Co., Ltd. (includes Tau Co., Ltd.)',
+      [
+        ['sigma-co-ltd', ['Sigma Co., Ltd.']],
+        ['tau-co-ltd', ['Tau Co., Ltd.']],
+      ],
+    ],
+    [
+      'Sigma Co., Ltd. (includes Tau (Shanghai) Co., Ltd. (Tau), Rho Co., Ltd.)',
+      [
+        ['sigma-co-ltd', ['Sigma Co., Ltd.']],
+        ['tau-shanghai-co-ltd', ['Tau (Shanghai) Co., Ltd.', 'aka Tau']],
+        ['rho-co-ltd', ['Rho Co., Ltd.']],
+      ],
+    ],
+    [
+      'Sigma Co., Ltd. and its subsidiaries: Tau Co., Ltd.',
+      [
+        ['sigma-co-ltd', ['Sigma Co., Ltd.']],
+        ['tau-co-ltd', ['Tau Co., Ltd.']],
+      ],
+    ],
+    [
+      'Sigma Co., Ltd. and its subsidiaries: Tau Co., Ltd., Rho Co., Ltd.',
+      [
+        ['sigma-co-ltd', ['Sigma Co., Ltd.']],
+        ['tau-co-ltd', ['Tau Co., Ltd.']],
+        ['rho-co-ltd', ['Rho Co., Ltd.']],
+      ],
+    ],
+    [
+      'Sigma Co., Ltd. (and subsidiaries: Tau Co., Ltd.) and its subsidiary Rho Co., Ltd.',
+      [
+        ['sigma-co-ltd', ['Sigma Co., Ltd.']],
+        ['tau-co-ltd', ['Tau Co., Ltd.']],
+        ['rho-co-ltd', ['Rho Co., Ltd.']],
+      ],
+    ],
+    ['Omega Co., Ltd. and its subsidiaries: in Xinjiang', [['omega-co-ltd', ['Omega Co., Ltd.']]]],
+  ])('lists subsidiaries and included parties from %j with remarks', async (cell, expected) => {
+    const { entries, error } = await harvest(
+      page({ i: `${heading(ABOUT_I, I)}${table([[cell, 'August 2, 2023']])}` }),
+    );
+    expect(error).toBeUndefined();
+    const listed = [...entries.values()].filter(({ program }) => program === I);
+    expect(listed.map((entry) => [entry.sourceEntryId, names(entry)])).toEqual(expected);
+    for (const entry of listed) {
+      expect(entry).toMatchObject({ designationDate: '2023-08-02', payload: { remarks: cell } });
+    }
+  });
+
+  it.each<[string, string[]]>([
+    ['Example Bank (and its subsidiaries)', ['Example Bank']],
+    ['Example Bank (and affiliates)', ['Example Bank']],
+    ['Example Bank (including Tau Co., Ltd. and Rho Co., Ltd.)', ['Example Bank']],
+    ['Example Bank (also known as EB; and its subsidiaries)', ['Example Bank', 'aka EB']],
+  ])('keeps non-name bracket text out of aliases and in remarks for %j', async (cell, expected) => {
+    const { entries, error } = await harvest(
+      page({ i: `${heading(ABOUT_I, I)}${table([[cell, 'August 2, 2023']])}` }),
+    );
+    expect(error).toBeUndefined();
+    const listed = [...entries.values()].filter(({ program }) => program === I);
+    expect(listed).toHaveLength(1);
+    expect(names(listed[0])).toEqual(expected);
+    expect(listed[0]?.payload.remarks).toBe(cell);
+  });
+
+  it('merges a bracketed subsidiary with a standalone row for the same company', async () => {
+    const { entries, error } = await harvest(
+      page({
+        i: `${heading(ABOUT_I, I)}${table([['Sigma Co., Ltd. (and subsidiaries: Tau Co., Ltd. (Tau))', 'August 2, 2023']])}`,
+        v: `${heading(ABOUT_V, V)}${table([['Tau Co., Ltd. (formerly Old Tau)', 'January 15, 2025']])}`,
+      }),
+    );
+    expect(error).toBeUndefined();
+    const tau = entries.get('tau-co-ltd');
+    expect(tau?.program).toBe(`${I}; ${V}`);
+    expect(tau?.designationDate).toBe('2023-08-02');
+    expect(names(tau)).toEqual(['Tau Co., Ltd.', 'aka Tau', 'fka Old Tau']);
+    expect(tau?.payload.remarks).toBe('Sigma Co., Ltd. (and subsidiaries: Tau Co., Ltd. (Tau))');
+  });
 });
 
 describe('an edited page', () => {
@@ -696,6 +796,62 @@ describe('screening the UFLPA Entity List', () => {
       await cleanup();
     }
   });
+
+  it('screens bracketed subsidiaries and keeps unparsed labels out of the name index and in remarks on both surfaces', async () => {
+    const state = await emptyGlobalService();
+    try {
+      const subCell = 'Sigma Co., Ltd. (and subsidiaries: Tau Co., Ltd.)';
+      const incCell = 'Gamma Co., Ltd. (includes Delta Co., Ltd.)';
+      const unparsedCell = 'Example Bank (and its subsidiaries)';
+      const { entries, error } = await harvest(
+        page({
+          i: `${heading(ABOUT_I, I)}${table([
+            [subCell, 'August 2, 2023'],
+            [incCell, 'August 2, 2023'],
+            [unparsedCell, 'August 2, 2023'],
+          ])}`,
+        }),
+      );
+      expect(error).toBeUndefined();
+      await state.service.ingestDesignations([...entries.values()]);
+      await state.service.rebuildSearchIndexes(harvested(DAY_1));
+      await state.service.markSanctionsReady(entries.size);
+
+      const screen = async (query: string) =>
+        (
+          await state.service.screenName(
+            {
+              query,
+              entityType: 'organization',
+              matchMode: 'strict',
+              limit: 10,
+              sources: ['dhs_uflpa'],
+              autoFallback: false,
+            },
+            createMockContext(),
+          )
+        ).hits.map((hit) => [hit.sourceEntryId, hit.matchType, hit.matchedNameType]);
+
+      expect(await screen('Tau Co., Ltd.')).toEqual([['tau-co-ltd', 'exact', 'primary']]);
+      expect(await screen('Delta Co., Ltd.')).toEqual([['delta-co-ltd', 'exact', 'primary']]);
+      expect(await screen('and its subsidiaries')).toEqual([]);
+
+      const result = await runToolContract(getDesignationTool, {
+        source: 'dhs_uflpa',
+        entryId: 'example-bank',
+      });
+      expect(result.isError).toBeFalsy();
+      const record = getDesignationTool.output.parse(result.structuredContent);
+      expect(record.aliases).toEqual([]);
+      expect(record.remarks).toBe(unparsedCell);
+      const text = readText(
+        result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+      );
+      expect(text).toContain(unparsedCell);
+    } finally {
+      await state.cleanup();
+    }
+  });
 });
 
 describe('the reader itself', () => {
@@ -708,6 +864,10 @@ describe('the reader itself', () => {
   it.each<[string, (length: number) => string]>([
     ['and its', (length) => `X${' and its subsidiary'.repeat(length / 19)}`],
     ['and', (length) => `X${' and affiliated'.repeat(length / 15)}`],
+    [
+      'and its subsidiaries:',
+      (length) => `X and its ${'subsidiaries: '.repeat(length / 14)}in xinjiang`,
+    ],
   ])(
     'reads a cell of repeated %j in linear time',
     async (_words, build) => {

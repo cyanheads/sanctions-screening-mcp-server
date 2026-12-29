@@ -25,6 +25,7 @@ import {
   type CellReading,
   companyKey,
   divideCompanies,
+  NOT_A_NAME,
   oneLine,
   readNameCell,
 } from '@/services/screening/published-name.js';
@@ -278,10 +279,25 @@ function readCells(
   return { cells, end };
 }
 
+/** Elements allowed outside the list: headings and prose before it, plus the signature after. */
+const BEFORE_TAGS: ReadonlySet<string> = new Set(['HD', 'P']);
+const AFTER_TAGS: ReadonlySet<string> = new Set(['HD', 'P', 'SIG']);
+
+/** True for a paragraph outside the list that could hold or introduce companies. */
+function isStrayParagraph(paragraph: Paragraph, allowedTags: ReadonlySet<string>): boolean {
+  return (
+    !allowedTags.has(paragraph.tag) ||
+    BULLET.test(paragraph.text) ||
+    LIST_INTRO.test(paragraph.text) ||
+    REMOVAL_INTRO.test(paragraph.text)
+  );
+}
+
 /**
  * The companies that a notice introduces, and those an annual list says it drops.
  * Throws where anything but the companies, or what is known to follow them, stands
- * between the introduction and the notice's closing paragraphs.
+ * between the introduction and the notice's closing paragraphs, or where stray
+ * non-prose, bulleted, or introductory blocks appear before or after the list.
  */
 function readCompanies(
   paragraphs: readonly Paragraph[],
@@ -310,12 +326,17 @@ function readCompanies(
       `notice ${number} has ${found} where its list should go on or end, after ${cells.at(-1)?.cell ?? 'its introduction'}.`,
     );
   }
-  const stray = paragraphs.slice(after).find(({ tag }) => tag === 'FP' || tag === 'FTNT');
-  if (stray) {
-    throw layoutChanged(
-      SOURCE,
-      `notice ${number} has “${stray.text.slice(0, 120)}” after its list.`,
-    );
+  for (const [where, slice, allowedTags] of [
+    ['before', paragraphs.slice(0, start), BEFORE_TAGS],
+    ['after', paragraphs.slice(after), AFTER_TAGS],
+  ] as const) {
+    const stray = slice.find((paragraph) => isStrayParagraph(paragraph, allowedTags));
+    if (stray) {
+      throw layoutChanged(
+        SOURCE,
+        `notice ${number} has “${stray.text.slice(0, 120)}” ${where} its list.`,
+      );
+    }
   }
   if (cells.length === 0) throw layoutChanged(SOURCE, `notice ${number} names no company.`);
   return { cells, dropped };
@@ -378,10 +399,6 @@ const RUN_TOGETHER: ReadonlyMap<string, readonly string[]> = new Map([
   ],
 ]);
 
-/** Text that no company's name holds: a label, or a sentence, that was not read as one. */
-const NOT_A_NAME =
-  /[:;•]|^(?:also known as|and|formerly|includ(?:es|ing))\b|\b(?:affiliates?|subsidiar(?:y|ies))\b/iu;
-
 /** The company a paragraph lists, and each subsidiary it names. Only the company has the grounds. */
 function companiesOf({ bullets, cell }: ListedCell, notice: Notice): ListedCompany[] {
   const { aliases, name, subsidiaries } = readCompany(cell, notice.document_number);
@@ -406,9 +423,9 @@ function companiesOf({ bullets, cell }: ListedCell, notice: Notice): ListedCompa
 /** {@link readNameCell}, for a cell that must hold nothing but names. */
 function readCompany(cell: string, number: string): CellReading {
   const reading = readNameCell(cell);
-  for (const { aliases, includes, name } of [reading, ...reading.subsidiaries]) {
+  for (const { aliases, includes, name, unparsed } of [reading, ...reading.subsidiaries]) {
     const names = [name, ...aliases.map((alias) => alias.name)];
-    const unread = includes[0] ?? names.find((text) => NOT_A_NAME.test(text));
+    const unread = includes[0]?.name ?? unparsed[0] ?? names.find((text) => NOT_A_NAME.test(text));
     if (unread !== undefined) {
       throw layoutChanged(
         SOURCE,

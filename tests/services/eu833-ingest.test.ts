@@ -726,6 +726,22 @@ describe('which annexes are read', () => {
     });
     expect(entries.size).toBe(5);
   });
+
+  it('allows an empty placeholder part beside a table and skips an empty unknown annex', async () => {
+    const entries = await entriesOf({
+      LV: annex(
+        'LV',
+        'Legal persons, entities or bodies referred to in Article 5aj',
+        line('Part A'),
+        listedInvest,
+        line('Part B'),
+        line('[…]'),
+      ),
+      LX: '<div><p class="title-annex-1">ANNEX LX</p></div>',
+    });
+    expect(entries.get('annex-lv-a-example-invest-llc')?.primaryName).toBe('Example Invest LLC');
+    expect(entries.size).toBe(6);
+  });
 });
 
 describe('entry IDs', () => {
@@ -875,6 +891,51 @@ describe('a text that is not the one expected', () => {
       'has entries without a name',
       withAnnexes({ XLII: vessels(vessel('1.', 'Angara'), vessel('2.', '')) }),
       /1 of 6 records have no key or no name/,
+    ],
+    [
+      'has a plain list in another part of a tabular annex',
+      withAnnexes({
+        LV: annex(
+          'LV',
+          'Legal persons, entities or bodies referred to in Article 5aj',
+          line('Part A'),
+          table(
+            row('Name of the legal person, entity or body', 'Entry into force'),
+            row('Part A Corp LLC', '1.2.2027'),
+          ),
+          line('Part B'),
+          line('1. Part B Plain Entity One'),
+          line('2. Part B Plain Entity Two'),
+        ),
+      }),
+      /Annex LV has a line beside its table: 1\. Part B Plain Entity One/,
+    ],
+    [
+      'has plain lines after a table',
+      withAnnexes({
+        XIV: `${REQUIRED_ANNEXES.XIV.slice(0, -6)}<p class="norm">Phantom Bank One</p><p class="norm">Phantom Bank Two</p></div>`,
+      }),
+      /Annex XIV has a line beside its table: Phantom Bank One/,
+    ],
+    [
+      'has a stray non-heading line before a table',
+      withAnnexes({
+        XIV: annex(
+          'XIV',
+          `${LEGAL_PERSONS} article 5h`,
+          line('Stray Line Corp'),
+          table(
+            row('Name of the legal person, entity or body', 'Date of application'),
+            row('Bank Otkritie', '12 March 2022'),
+          ),
+        ),
+      }),
+      /Annex XIV has a line beside its table: Stray Line Corp/,
+    ],
+    [
+      'has a known party annex with zero blocks under its heading',
+      withAnnexes({ XV: '<div><p class="title-annex-1">ANNEX XV</p></div>' }),
+      /Annex XV no longer says that it lists parties/,
     ],
   ])('yields nothing when it %s', async (_case, text, message) => {
     const { entries, error, report } = await harvestText(text);

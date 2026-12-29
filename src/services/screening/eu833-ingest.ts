@@ -271,8 +271,7 @@ function partyAnnexes(blocks: readonly Block[]): Annex[] {
   }
   return annexes.flatMap(({ number, blocks: held }) => {
     const [first] = held;
-    if (first === undefined) return [];
-    if (isLine(first) && PARTY_HEADING.test(first)) {
+    if (first !== undefined && isLine(first) && PARTY_HEADING.test(first)) {
       return [{ number, blocks: held, heading: held.filter(isHeading).join(' ') }];
     }
     if (MEASURES.has(number)) {
@@ -297,8 +296,14 @@ function* entriesOf(annex: Annex): Generator<Entry> {
       for (const cells of rowsOf(annex, block)) yield entryOf(annex, cells, part);
     } else if (PART.test(block)) {
       part = block;
-    } else if (!isTabular && !isHeading(block) && block !== '[…]') {
-      // `[…]` stands in an annex that has no entry yet.
+    } else if (block !== '[…]' && !PARTY_HEADING.test(block)) {
+      // `[…]` stands in an annex or part that has no entry yet.
+      if (isTabular) {
+        throw layoutChanged(
+          SOURCE,
+          `Annex ${annex.number} has a line beside its table: ${block.slice(0, 120)}`,
+        );
+      }
       const [, number = numberAbove, name = ''] = /^(?:(\d+)\.(?:\s|$))?(.*)$/u.exec(block) ?? [];
       numberAbove = name ? undefined : number;
       const listed = checked(name).replace(/;(?:\s*and)?$/u, '');

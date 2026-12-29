@@ -21,6 +21,7 @@ import {
   type HarvestStanding,
   harvestNotices,
   LIST_PARSER_VERSION,
+  readLocalCopyStamp,
   type SourceHarvestState,
 } from '@/services/screening/source-harvest.js';
 import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
@@ -130,12 +131,67 @@ describe('harvestStates — entries a list kept although its document dropped th
     expect(await notices(service)).toEqual([]);
   });
 
+  it('notes an earlier copy under another ID on lists whose entry IDs can change (#152)', async () => {
+    const service = await storedService();
+    const outcomes = harvested(DAY_1).map((outcome) =>
+      outcome.source === 'ca' || outcome.source === 'bis_el'
+        ? { ...outcome, withheld: 100 }
+        : outcome,
+    );
+    await record(service, DAY_1, 'complete', outcomes);
+    expect(await notices(service, ['ca'])).toEqual([
+      'ca still holds 100 entries that its latest document leaves out, kept because they were more than half of the list, so a match on ca may be an earlier copy under another ID or a party it no longer lists.',
+    ]);
+    expect(await notices(service, ['bis_el'])).toEqual([
+      'bis_el still holds 100 entries that its latest document leaves out, kept because they were more than half of the list, so a match on bis_el may be an earlier copy under another ID or a party it no longer lists.',
+    ]);
+  });
+
   it('stops counting once a release that does not know the column updates the row', async () => {
     const service = await storedService();
     await record(service, DAY_1, 'complete', withheldOn(DAY_1, 3));
     recordAsV080(await service.designations.raw(), DAY_2, harvested(DAY_2));
     await record(service, DAY_2, 'complete', []);
     expect(await notices(service)).toEqual([]);
+  });
+
+  it('tracks local_copy_stamp across failures, clears it on HTTP harvest, and drops it on rollback (#159)', async () => {
+    const service = await storedService();
+    const copy = { mtimeMs: Date.parse('2026-03-01T12:00:00.000Z'), sha256: 'e'.repeat(64) };
+    const localDay1 = harvested(DAY_1).map((o) =>
+      o.source === 'ca' ? { ...o, harvestedAt: '2026-03-01T12:00:00.000Z', localCopy: copy } : o,
+    );
+    await record(service, DAY_1, 'complete', localDay1);
+    const handle = (await service.designations.raw()) as SqliteHandle;
+    expect(readLocalCopyStamp(handle, 'ca')).toEqual(copy);
+    expect(readLocalCopyStamp(handle, 'eu')).toBeUndefined();
+    expect(
+      (await service.sanctionsFreshness()).sources.find(({ code }) => code === 'ca'),
+    ).toMatchObject({ lastHarvestedAt: '2026-03-01T12:00:00.000Z', fromLocalCopy: true });
+
+    // Failed Refresh 2 preserves harvested_at and re-stamps local_copy_stamp with DAY_2.start.
+    const rest = SOURCE_CODES.filter((code) => code !== 'ca');
+    await record(service, DAY_2, 'error', [...harvested(DAY_2, rest), ...failed('ca')]);
+    expect(readLocalCopyStamp(handle, 'ca')).toEqual(copy);
+    expect(
+      (await service.sanctionsFreshness()).sources.find(({ code }) => code === 'ca'),
+    ).toMatchObject({ lastHarvestedAt: '2026-03-01T12:00:00.000Z', fromLocalCopy: true });
+    expect(await notices(service, ['ca'])).toEqual([
+      'ca was last harvested 2026-03-01 and its latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.',
+    ]);
+
+    // Rollback to an earlier release updating the row invalidates local_copy_stamp.
+    recordAsV080(handle, DAY_3, harvested(DAY_3, ['ca']));
+    expect(readLocalCopyStamp(handle, 'ca')).toBeUndefined();
+
+    // HTTP harvest clears local_copy_stamp cleanly.
+    await record(service, DAY_1, 'complete', localDay1);
+    expect(readLocalCopyStamp(handle, 'ca')).toEqual(copy);
+    await record(service, DAY_3, 'complete', harvested(DAY_3));
+    expect(readLocalCopyStamp(handle, 'ca')).toBeUndefined();
+    expect(
+      (await service.sanctionsFreshness()).sources.find(({ code }) => code === 'ca')?.fromLocalCopy,
+    ).toBeUndefined();
   });
 });
 

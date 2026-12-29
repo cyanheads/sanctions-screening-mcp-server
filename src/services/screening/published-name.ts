@@ -16,13 +16,15 @@ import type { NameRecord } from '@/services/screening/types.js';
 /** One company as a cell names it. */
 export interface CellReading {
   aliases: NameRecord[];
-  /** Other parties the cell says the entry includes. */
-  includes: string[];
+  /** Other parties the cell says the entry includes, each read as a cell of its own. */
+  includes: CellReading[];
   name: string;
   /** How many aliases the cell says it holds, when it says so: `including three aliases: …`. */
   statedAliases?: number;
   /** Companies the cell names as subsidiaries, each read as a cell of its own. */
   subsidiaries: CellReading[];
+  /** Closing-parenthesis clauses or pieces that hold label text rather than a company name. */
+  unparsed: string[];
 }
 
 /** One outermost parenthesis of a text: where it stands, and what it holds. */
@@ -124,11 +126,22 @@ function readCount(word: string): number | undefined {
   return count < 0 ? undefined : count;
 }
 
+/** Text that no company's name holds: a label, or a sentence, that was not read as one. */
+export const NOT_A_NAME =
+  /[:;•]|^(?:also known as|and|formerly|includ(?:es|ing))\b|\b(?:affiliates?|subsidiar(?:y|ies))\b/iu;
+
+/**
+ * A bare closing parenthesis whose text opens with a non-name lead or carries a colon
+ * or bullet, so it stays whole in `unparsed` before semicolon or `and` division.
+ */
+const UNPARSED_CLAUSE = /[:•]|^(?:also known as|and|formerly|includ(?:es|ing))\b/iu;
+
 /** Says which kind of name follows, for every name up to the next label. */
 const NAME_LABEL = /^(?:and\s+)?(?:(formerly)(?:\s+known\s+as)?|also\s+known\s+as)\s+/iu;
 
-const ALIAS_SEPARATOR = new RegExp(
-  String.raw`;|\s+and\s+(?=(?:also|formerly)\s+known\s+as\s)|${AND_AFTER_FORM}`,
+const SEMICOLON = /;/gu;
+const INNER_ALIAS_SEPARATOR = new RegExp(
+  String.raw`\s+and\s+(?=(?:also|formerly)\s+known\s+as\s)|${AND_AFTER_FORM}`,
   'giu',
 );
 
@@ -138,46 +151,85 @@ interface AliasClause {
   /** True for one that only gives a name: `(CATL)`. */
   bare: boolean;
   stated?: number;
+  unparsed: string[];
 }
 
 /**
  * Read a parenthesis of names: `CATL`, `formerly X Limited (ZEMIC)`, `also known as
- * X; Y; and formerly known as Z`, `including two aliases: X; and Y`.
+ * X; Y; and formerly known as Z`, `including two aliases: X; and Y`. Non-name clauses
+ * and pieces go to `unparsed` rather than `aliases`.
  */
 function readAliases(text: string): AliasClause {
   const lead = STATED_ALIASES.exec(text);
   const stated = readCount(lead?.[1] ?? '');
+  const body = text.slice(lead?.[0].length);
+  if (
+    !lead &&
+    !NAME_LABEL.test(body) &&
+    (UNPARSED_CLAUSE.test(body) ||
+      (divideOutside(body, SEMICOLON).length === 1 && NOT_A_NAME.test(body)))
+  ) {
+    return { aliases: [], bare: false, unparsed: [text] };
+  }
   let bare = !lead;
   let nameType: NameRecord['nameType'] = 'aka';
-  const aliases = divideAliases(text.slice(lead?.[0].length), stated).flatMap((piece) => {
+  const aliases: NameRecord[] = [];
+  const { pieces, unparsed } = divideAliases(body, stated);
+  for (const piece of pieces) {
     const label = NAME_LABEL.exec(piece);
     if (label) {
       bare = false;
       nameType = label[1] ? 'fka' : 'aka';
     }
+    const value = piece.slice(label?.[0].length);
     // A name can have a short name of its own: `formerly X Limited (ZEMIC)`.
-    const { closing, name } = splitCell(piece.slice(label?.[0].length));
-    return [name, ...closing.map((held) => held.replace(NAME_LABEL, ''))].map(
-      (alias): NameRecord => ({ name: alias, nameType }),
-    );
-  });
-  return { aliases, bare, ...(stated === undefined ? {} : { stated }) };
+    const { closing, name } = splitCell(value);
+    if (NOT_A_NAME.test(name)) {
+      unparsed.push(value);
+      continue;
+    }
+    aliases.push({ name, nameType });
+    for (const held of closing) {
+      const candidate = held.replace(NAME_LABEL, '');
+      if (NOT_A_NAME.test(candidate)) unparsed.push(held);
+      else aliases.push({ name: candidate, nameType });
+    }
+  }
+  return { aliases, bare, unparsed, ...(stated === undefined ? {} : { stated }) };
 }
 
 /**
  * Divide a list of aliases at its semicolons and the `and`s sure to stand between
- * names. Where that leaves fewer than the list says it holds (`including two
- * aliases: Akesu Huafu and Aksu Huafu Dyed Melange Yarn`), every `and` divides, if
- * that gives the number stated.
+ * names, keeping unlabelled non-name clauses whole in `unparsed`. Where that leaves
+ * fewer than the list says it holds (`including two aliases: Akesu Huafu and Aksu
+ * Huafu Dyed Melange Yarn`), every `and` divides, if that gives the number stated.
  */
-function divideAliases(list: string, stated: number | undefined): string[] {
+function divideAliases(
+  list: string,
+  stated: number | undefined,
+): { pieces: string[]; unparsed: string[] } {
   // An `and` that opens the list joins nothing, so it stays for the caller to see.
-  const names = (pieces: string[]) =>
-    pieces.map((piece, at) => (at === 0 ? piece : piece.replace(/^and\s+/iu, ''))).filter(Boolean);
-  const divided = names(divideOutside(list, ALIAS_SEPARATOR));
-  if (stated === undefined || divided.length >= stated) return divided;
-  const atEveryAnd = names(divided.flatMap((name) => divideOutside(name, /\s+and\s+/giu)));
-  return atEveryAnd.length === stated ? atEveryAnd : divided;
+  const stripAnd = (pieces: string[], offset: number) =>
+    pieces
+      .map((piece, at) => (at + offset === 0 ? piece : piece.replace(/^and\s+/iu, '')))
+      .filter(Boolean);
+  const pieces: string[] = [];
+  const unparsed: string[] = [];
+  for (const clause of stripAnd(divideOutside(list, SEMICOLON), 0)) {
+    if (!NAME_LABEL.test(clause) && NOT_A_NAME.test(clause)) {
+      unparsed.push(clause);
+    } else {
+      pieces.push(...stripAnd(divideOutside(clause, INNER_ALIAS_SEPARATOR), pieces.length));
+    }
+  }
+  if (stated === undefined || unparsed.length > 0 || pieces.length >= stated) {
+    return { pieces, unparsed };
+  }
+  const atEveryAnd = stripAnd(
+    pieces.flatMap((name) => divideOutside(name, /\s+and\s+/giu)),
+    0,
+  );
+  return { pieces: atEveryAnd.length === stated ? atEveryAnd : pieces, unparsed };
 }
 
 const SUBSIDIARIES = /^(?:and\s+)?(?:[^:()]*\s)?subsidiar(?:y|ies):\s*(.+)$/iu;
@@ -215,22 +267,24 @@ export function readNameCell(cell: string): CellReading {
   return readCompany(cell, true);
 }
 
-/** {@link readNameCell}. No publisher lists the subsidiaries of a subsidiary, so `isParent` ends the descent. */
+/** {@link readNameCell}. No publisher lists the subsidiaries or included parties of another, so `isParent` ends the descent. */
 function readCompany(cell: string, isParent: boolean): CellReading {
   const { closing, name } = splitCell(cell);
   const aliases: NameRecord[] = [];
-  const includes: string[] = [];
+  const includeLists: string[] = [];
   const shortNames: string[] = [];
   const subsidiaryLists: string[] = [];
+  const unparsed: string[] = [];
   let statedAliases: number | undefined;
   for (const held of closing) {
     const subsidiaries = isParent ? SUBSIDIARIES.exec(held)?.[1] : undefined;
-    const included = INCLUDES.exec(held)?.[1];
+    const included = isParent ? INCLUDES.exec(held)?.[1] : undefined;
     if (subsidiaries) subsidiaryLists.push(subsidiaries);
-    else if (included) includes.push(included);
+    else if (included) includeLists.push(included);
     else {
       const clause = readAliases(held);
       aliases.push(...clause.aliases);
+      unparsed.push(...clause.unparsed);
       if (clause.bare) shortNames.push(...clause.aliases.map(({ name }) => name));
       statedAliases ??= clause.stated;
     }
@@ -238,10 +292,13 @@ function readCompany(cell: string, isParent: boolean): CellReading {
   return {
     name,
     aliases,
-    includes,
+    includes: includeLists
+      .flatMap((list) => divideCompanies(list, shortNames))
+      .map((other) => readCompany(other, false)),
     subsidiaries: subsidiaryLists
       .flatMap((list) => divideCompanies(list, shortNames))
       .map((subsidiary) => readCompany(subsidiary, false)),
+    unparsed,
     ...(statedAliases === undefined ? {} : { statedAliases }),
   };
 }

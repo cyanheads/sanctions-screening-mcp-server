@@ -20,7 +20,7 @@ import {
   buildDocumentIngester,
   contentSuffix,
   entryKey,
-  fetchDocument,
+  fetchDocumentContent,
   type ListDocument,
   layoutChanged,
 } from '@/services/screening/document-ingest.js';
@@ -87,7 +87,12 @@ export function buildFincenIngester(config: ServerConfig): SanctionsIngester {
     url,
     read: async (signal) => {
       const headers = { Accept: 'text/html' };
-      return readPage(await fetchDocument(url(), { source: SOURCE, headers, signal }));
+      const { text, localCopy } = await fetchDocumentContent(url(), {
+        source: SOURCE,
+        headers,
+        signal,
+      });
+      return { ...readPage(text), ...(localCopy ? { localCopy } : {}) };
     },
   });
 }
@@ -119,13 +124,12 @@ function readPage(html: string): ListDocument {
   const usable = parties.filter(({ name }) => isUsableName(name));
   const rejected = { ...createRejections(), unusableName: parties.length - usable.length };
   const designations = [...Map.groupBy(usable, ({ name }) => entryKey(name))].flatMap(
-    ([key, held]) =>
-      held.map((party) =>
-        designationOf(
-          party,
-          held.length > 1 ? `${key}-${contentSuffix(JSON.stringify(party))}` : key,
-        ),
-      ),
+    ([key, held]) => {
+      const distinct = new Map(held.map((party) => [JSON.stringify(party), party]));
+      return [...distinct].map(([content, party]) =>
+        designationOf(party, distinct.size > 1 ? `${key}-${contentSuffix(content)}` : key),
+      );
+    },
   );
   return { designations, rejected };
 }
@@ -161,7 +165,14 @@ function partiesOf(cells: readonly PageElement[], notes: readonly Note[]): Party
   }
 
   const correction = CORRECTED_NAMES.get(published);
-  const { name, aliases, includes } = readNameCell(correction ?? published);
+  const reading = readNameCell(correction ?? published);
+  const companies = [reading, ...reading.subsidiaries, ...reading.includes];
+  const { aliases, statedAliases = aliases.length, unparsed } = reading;
+  const hasExtra =
+    Boolean(correction) ||
+    companies.length > 1 ||
+    statedAliases !== aliases.length ||
+    unparsed.length > 0;
   const marks = [marked, ...stages.flat().map(({ mark }) => mark)].flatMap(
     (text) => text.match(/\*+/gu) ?? [],
   );
@@ -172,13 +183,10 @@ function partiesOf(cells: readonly PageElement[], notes: readonly Note[]): Party
       ...stages.flatMap((notices, at) => notices.flatMap(featuresOf(STAGES[at] as string))),
       ...[...new Set(marks)].flatMap((mark) => noteFeatures(mark, notes)),
     ],
-    ...((correction || includes.length > 0) && { remarks: published }),
+    ...(hasExtra && { remarks: published }),
   };
   // `Commercial Bank of Syria (Includes Syrian Lebanese Commercial Bank)`: two banks under one measure.
-  return [
-    { ...row, name, aliases },
-    ...includes.map((other) => ({ ...row, name: other, aliases: [] })),
-  ];
+  return companies.map(({ name, aliases }) => ({ ...row, name, aliases }));
 }
 
 /** A node's text, with where each of its links ends in it. */
