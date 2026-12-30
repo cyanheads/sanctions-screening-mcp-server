@@ -111,7 +111,7 @@ export interface NameMatch {
   /**
    * The words of a listed name whose own words all pair exactly with the query,
    * zero unless the query mixes word tiers or if the name holds another word of
-   * its own. Requires an exact word from the query's highest non-common tier when
+   * its own. Requires an exact word from the query's highest rare tier when
    * one is present (`distinctive`, else `broad`); when only place and common words
    * are present, requires an exact place word, a shared legal form, or two or more
    * words standing together in order.
