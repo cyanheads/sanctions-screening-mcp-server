@@ -1419,6 +1419,15 @@ describe('fuzzy LEI coverage is one-to-one, forms aside, with a distinct-word fl
 });
 
 describe('GLEIF address places, exact full-name ranking, and common-only order (issues #148, #154, #156)', () => {
+  const commonFillers = (word: string) =>
+    Array.from({ length: 201 }, (_, i) => ({
+      lei: lei(`C${word.slice(0, 3).toUpperCase()}${String(i).padStart(3, '0')}`),
+      legalName: `${word} Filler ${i} Ltd`,
+      otherNames: [],
+      jurisdiction: 'GB',
+      status: 'ISSUED',
+    }));
+
   it('ranks a company ahead of place-only entities once GLEIF address places are indexed, and degrades cleanly without them (issue #148)', async () => {
     const addrFillers = Array.from({ length: 6 }, (_, i) => ({
       lei: lei(`AFILL${i}`),
@@ -1519,14 +1528,6 @@ describe('GLEIF address places, exact full-name ranking, and common-only order (
   });
 
   it('ranks exact rare company matches ahead of loose full names and out-of-order common-only names (issues #154, #156)', async () => {
-    const commonFillers = (word: string) =>
-      Array.from({ length: 201 }, (_, i) => ({
-        lei: lei(`C${word.slice(0, 3).toUpperCase()}${String(i).padStart(3, '0')}`),
-        legalName: `${word} Filler ${i} Ltd`,
-        otherNames: [],
-        jurisdiction: 'GB',
-        status: 'ISSUED',
-      }));
     await svc.ingestLeiEntities([
       ...commonFillers('International'),
       ...commonFillers('Trading'),
@@ -1591,5 +1592,69 @@ describe('GLEIF address places, exact full-name ranking, and common-only order (
 
     const maersk = await resolve({ query: 'Maersk Trading Group', matchMode: 'fuzzy' });
     expect(maersk.matches[0]?.lei).toBe(lei('ZZZ02'));
+  });
+
+  it('keeps common-only full names below misspelled rare companies and admits one-edit typos on multi-word GLEIF names (issues #161, #163)', async () => {
+    await svc.ingestLeiEntities([
+      ...commonFillers('International'),
+      ...commonFillers('Trading'),
+      ...commonFillers('Group'),
+      // Contiguous common-only names sorting ahead by LEI.
+      {
+        lei: lei('AAA01'),
+        legalName: 'TRADING GROUP S.R.L.',
+        otherNames: [],
+        jurisdiction: 'IT',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('AAA02'),
+        legalName: 'INTERNATIONAL TRADING LTD.',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
+      // Multi-word targets sorting AFTER `AAA*`.
+      {
+        lei: lei('ZZZ01'),
+        legalName: 'Maersk A/S',
+        otherNames: [],
+        jurisdiction: 'DK',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('ZZZ02'),
+        legalName: 'Maersk Line Holdings Ltd',
+        otherNames: [],
+        jurisdiction: 'DK',
+        status: 'ISSUED',
+      },
+      {
+        lei: lei('ZZZ03'),
+        legalName: 'Huawei Technologies Co., Ltd.',
+        otherNames: [],
+        jurisdiction: 'CN',
+        status: 'ISSUED',
+      },
+    ]);
+    await svc.indexLeiFuzzyNames();
+
+    const maersc = await resolve({ query: 'Maersc Trading Group', matchMode: 'fuzzy' });
+    const maerscLeis = maersc.matches.map((m) => m.lei);
+    expect(maerscLeis).toContain(lei('ZZZ01'));
+    expect(maerscLeis).toContain(lei('ZZZ02'));
+    expect(maerscLeis.indexOf(lei('ZZZ01'))).toBeLessThan(maerscLeis.indexOf(lei('AAA01')));
+    expect(maerscLeis.indexOf(lei('ZZZ02'))).toBeLessThan(maerscLeis.indexOf(lei('AAA01')));
+
+    const huavei = await resolve({ query: 'Huavei International Trading', matchMode: 'fuzzy' });
+    expect(huavei.matches[0]?.lei).toBe(lei('ZZZ03'));
+
+    // Explicit minScore above JW (0.9222) still rejects the one-edit match.
+    const highFloor = await resolve({
+      query: 'Huavei International Trading',
+      matchMode: 'fuzzy',
+      minScore: 0.95,
+    });
+    expect(highFloor.matches.map((m) => m.lei)).not.toContain(lei('ZZZ03'));
   });
 });

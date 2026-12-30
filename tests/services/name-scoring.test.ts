@@ -17,6 +17,7 @@ import { jaroWinkler } from '@/services/screening/text-matching.js';
 import { expectLinearTime } from './_linear-time.js';
 
 interface Options {
+  broad?: string[];
   common?: string[];
   initials?: boolean;
   minScore?: number;
@@ -26,6 +27,7 @@ interface Options {
 }
 const match = (query: string, name: string, options: Options = {}) => {
   const {
+    broad = [],
     common = [],
     initials,
     minScore = 0.85,
@@ -34,7 +36,7 @@ const match = (query: string, name: string, options: Options = {}) => {
     sound = true,
   } = options;
   return matchName(
-    prepareName(readName(query, owner), new Set(common), initials, new Set(places)),
+    prepareName(readName(query, owner), new Set(common), initials, new Set(places), new Set(broad)),
     prepareName(readName(name, owner)),
     minScore,
     sound ? soundKeys() : undefined,
@@ -300,32 +302,41 @@ describe('common words', () => {
 
   it.each([
     // One rare word that is the whole listed name, forms aside.
-    ['Alrosa International Trading', 'Alrosa', 1, true],
-    ['Alrosa International Trading', 'PJSC Alrosa', 1, true],
-    // One common word is, beside a form both names have.
-    ['Group PAO Singapore', 'PJSC Group', 1, true],
-    ['Group PAO Singapore', 'Group', 0, false],
-    ['Group PAO Singapore', 'Group LLC', 0, false],
-    // Two words or more: exact rare words stay in full in any order; common-only requires contiguous order or a shared form (#156).
-    ['Oil Trading Singapore', 'Oil Trading', 2, true],
+    ['Alrosa International Trading', 'Alrosa', 1, true, []],
+    ['Alrosa International Trading', 'PJSC Alrosa', 1, true, []],
+    // One common word is, beside a form both names have when no rare word exists (only place + common).
+    ['Group PAO Singapore', 'PJSC Group', 1, true, ['singapore']],
+    ['Group PAO Singapore', 'Group', 0, false, ['singapore']],
+    ['Group PAO Singapore', 'Group LLC', 0, false, ['singapore']],
+    // Two words or more: exact rare words stay in full in any order; common-only (without a rare word) requires contiguous order or a shared form (#156, #161).
+    ['Oil Trading Singapore', 'Oil Trading', 2, true, ['singapore']],
     // Common-only and out of order with no shared legal form: excluded from inFull under #156.
-    ['Oil Trading Singapore', 'Trading Oil Ltd', 0, false],
-    // Common-only out of order WITH a shared legal form stays inFull under #156.
-    ['Oil Trading Singapore Ltd', 'Trading Oil Ltd', 2, false],
-    ['Alrosa International Trading Group', 'Alrosa Trading', 2, false],
-    ['Alrosa International Trading Singapore', 'Alrosa International Trading', 3, true],
+    ['Oil Trading Singapore', 'Trading Oil Ltd', 0, false, ['singapore']],
+    // Common-only out of order WITH a shared legal form stays inFull under #156 when no rare word exists.
+    ['Oil Trading Singapore Ltd', 'Trading Oil Ltd', 2, false, ['singapore']],
+    ['Alrosa International Trading Group', 'Alrosa Trading', 2, false, []],
+    [
+      'Alrosa International Trading Singapore',
+      'Alrosa International Trading',
+      3,
+      true,
+      ['singapore'],
+    ],
     // Every own word of the listed name must pair exactly for inFull under #154 (`Alrossa`~`Alrosa` is loose).
-    ['Alrossa International Trading', 'Alrosa International', 0, false],
-    ['Alrossa Internationl Trading', 'Alrosa International', 0, false],
-    ['Alrossa International Trading', 'Alrosa', 0, false],
+    ['Alrossa International Trading', 'Alrosa International', 0, false, []],
+    ['Alrossa Internationl Trading', 'Alrosa International', 0, false, []],
+    ['Alrossa International Trading', 'Alrosa', 0, false, []],
     // A name with another word of its own is not held in full.
-    ['Alrosa International Trading', 'Pacific International Trading', 0, false],
-  ])('%j holds %j in full by %i words, in order: %s', (query, name, fullNameWords, inOrder) => {
-    expect(match(query, name, { common })).toMatchObject({
-      fullNameWords,
-      fullNameInOrder: inOrder,
-    });
-  });
+    ['Alrosa International Trading', 'Pacific International Trading', 0, false, []],
+  ])(
+    '%j holds %j in full by %i words, in order: %s',
+    (query, name, fullNameWords, inOrder, places) => {
+      expect(match(query, name, { common, places })).toMatchObject({
+        fullNameWords,
+        fullNameInOrder: inOrder,
+      });
+    },
+  );
 
   it('excludes non-contiguous common-only names from inFull while keeping contiguous and rare-holding names (issue #156)', () => {
     const personCommon = ['abu', 'ali', 'muhammad', 'abdul', 'ansar', 'bank'];
@@ -356,7 +367,9 @@ describe('common words', () => {
       fullNameInOrder: false,
       exactWords: 2,
     });
-    expect(match('Ansar Bank Tehran', 'Ansar Bank', { common: personCommon })).toMatchObject({
+    expect(
+      match('Ansar Bank Tehran', 'Ansar Bank', { common: personCommon, places: ['tehran'] }),
+    ).toMatchObject({
       fullNameWords: 2,
       fullNameInOrder: true,
     });
@@ -674,5 +687,250 @@ describe('exactRareWords, exactWords, and three-tier place ranking (issues #148,
     for (const shape of shapes) {
       await expectLinearTime((text) => extractAddressPlaces([text]), shape, 80_000, 150);
     }
+  });
+});
+
+describe('rare-required fullNameWords and one-edit near admission (issues #161, #163)', () => {
+  const corpCommon = ['group', 'oil', 'trading', 'international', 'design', 'bureau', 'bank'];
+
+  it('characterizes place+common fullNameWords, 4-letter rejection, Lev=2 rejection, and minScore precedence', () => {
+    // Place+common queries with no rare word keep fullNameWords (#161).
+    expect(
+      match('Group PAO Singapore', 'PJSC Group', { common: corpCommon, places: ['singapore'] }),
+    ).toMatchObject({ fullNameWords: 1, fullNameInOrder: true });
+    expect(
+      match('Oil Trading Singapore', 'Oil Trading', { common: corpCommon, places: ['singapore'] }),
+    ).toMatchObject({ fullNameWords: 2, fullNameInOrder: true });
+    expect(
+      match('Oil Trading Singapore Ltd', 'Trading Oil Ltd', {
+        common: corpCommon,
+        places: ['singapore'],
+      }),
+    ).toMatchObject({ fullNameWords: 2, fullNameInOrder: false });
+    expect(
+      match('Ansar Bank Tehran', 'Ansar Bank', {
+        common: ['ansar', 'bank'],
+        places: ['tehran'],
+      }),
+    ).toMatchObject({ fullNameWords: 2, fullNameInOrder: true });
+
+    // 4-letter one-edit neighbors and Lev=2 pairs do not qualify as near on multi-word names (#163).
+    expect(
+      match('Iran International Trading', 'Iraq Holdings Ltd', { common: corpCommon }),
+    ).toBeUndefined();
+    expect(
+      match('Bark International Trading', 'Bars Holdings Ltd', { common: corpCommon }),
+    ).toBeUndefined();
+    expect(
+      match('Nest International Trading', 'Nestle Holdings Ltd', { common: corpCommon }),
+    ).toBeUndefined();
+    expect(
+      match('Idmon International Trading', 'Lajonel Dimon', { common: corpCommon }),
+    ).toBeUndefined();
+    expect(
+      match('Idmon International Trading', 'Valstybes Imone Keliu Prieziura', {
+        common: corpCommon,
+      }),
+    ).toBeUndefined();
+
+    // Explicit minScore above the pair's JW (0.9222) still rejects it.
+    expect(
+      match('Huavei International Trading', 'Huawei Technologies Co., Ltd.', {
+        common: corpCommon,
+        minScore: 0.95,
+      }),
+    ).toBeUndefined();
+
+    // Two rare words in a mixed query still require both to admit bare single-word Fidesys.
+    expect(match('Fidesys Volna Oil Group', 'Fidesys', { common: corpCommon })).toBeUndefined();
+  });
+
+  it('denies fullNameWords to zero-rare place+common and common-only names beside a rare word (issue #161)', () => {
+    expect(
+      match('Fidesys Hong Kong Group', 'Hong Kong Group', {
+        common: corpCommon,
+        places: ['hong', 'kong'],
+      }),
+    ).toMatchObject({ fullNameWords: 0, rareWords: 0, placeWords: 2 });
+    expect(
+      match('Fidesys Hong Kong Group', 'Fidesys', {
+        common: corpCommon,
+        places: ['hong', 'kong'],
+      }),
+    ).toMatchObject({ fullNameWords: 1, rareWords: 1, exactRareWords: 1 });
+    expect(match('Fidesys Group Ltd', 'Group Ltd', { common: corpCommon })).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 0,
+    });
+    expect(
+      match('Alrosa International Trading', 'International Trading', { common: corpCommon }),
+    ).toMatchObject({ fullNameWords: 0, rareWords: 0 });
+    expect(
+      match('Khdor Abu Ali', 'Abu Ali', { common: ['abu', 'ali'], owner: 'person' }),
+    ).toMatchObject({ fullNameWords: 0, rareWords: 0 });
+    expect(match('Malchite Design Bureau', 'Design Bureau', { common: corpCommon })).toMatchObject({
+      fullNameWords: 0,
+      rareWords: 0,
+    });
+  });
+
+  it('admits 5+ code-point single-edit rare typos as near on multi-word names, including Cyrillic and astral planes (issue #163)', () => {
+    const cases: [string, string, string[]][] = [
+      ['Huavei International Trading', 'Huawei Technologies Co., Ltd.', corpCommon],
+      ['Gasprom International Trading', 'Public Joint Stock Company Gazprom Neft', corpCommon],
+      ['Sepeh Bank International', 'Sepah Holdings Ltd', corpCommon],
+      ['Lukeil Oil Trading', 'PJSC Lukoil Holdings', corpCommon],
+      ['Maersc Trading Group', 'Maersk Line Holdings', corpCommon],
+      ['Xepah International Trading', 'Sepah Holdings Ltd', corpCommon],
+      ['Гаспром Международная Группа', 'ПАО Газпром Нефть', ['международная', 'группа']],
+      ['Гаспром Международная Группа', 'Gazprom Neft PJSC', ['международная', 'группа']],
+    ];
+    for (const [query, candidate, common] of cases) {
+      expect(match(query, candidate, { common }), `${query} -> ${candidate}`).toMatchObject({
+        rareWords: 1,
+        exactRareWords: 0,
+        rankWords: 1,
+      });
+    }
+    // Supplementary-plane 5-code-point single substitution qualifies; 4-code-point does not.
+    const astral5Query = '\u{20000}\u{20001}\u{20002}\u{20003}\u{20004} International Trading';
+    const astral5Cand = '\u{20000}\u{20001}\u{20002}\u{20005}\u{20004} Holdings Ltd';
+    expect(match(astral5Query, astral5Cand, { common: corpCommon })).toMatchObject({
+      rareWords: 1,
+      exactRareWords: 0,
+    });
+    const astral4Query = '\u{20000}\u{20001}\u{20002}\u{20003} International Trading';
+    const astral4Cand = '\u{20000}\u{20001}\u{20002}\u{20005} Holdings Ltd';
+    expect(match(astral4Query, astral4Cand, { common: corpCommon })).toBeUndefined();
+  });
+
+  it('splits distinctive > broad > place > common for admission, ranking, and inFull (issues #161, #162, #163)', () => {
+    const common = ['services', 'international', 'group', 'oil', 'trading'];
+    const broad = ['security', 'gas', 'logistics', 'huawei', 'shanghai'];
+
+    // Distinctive + broad + common: admits exact company without requiring broad word; broad+common gets fullNameWords=0 and distinctiveWords=0.
+    expect(
+      match('Hikvision Security Services', 'Hangzhou Hikvision Digital Technology Co., Ltd.', {
+        common,
+        broad,
+      }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 1,
+      exactDistinctiveWords: 1,
+      rareWords: 1,
+      exactRareWords: 1,
+    });
+    expect(
+      match('Hikvision Security Services', 'Security Services Ltd', { common, broad }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 0,
+      exactDistinctiveWords: 0,
+      rareWords: 1,
+      exactRareWords: 1,
+    });
+    expect(match('Fidesys Gas Group', 'Fidesys', { common, broad })).toMatchObject({
+      fullNameWords: 1,
+      distinctiveWords: 1,
+      exactDistinctiveWords: 1,
+      rareWords: 1,
+    });
+    expect(match('Fidesys Gas Group', 'Gas Group LLC', { common, broad })).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 0,
+      rareWords: 1,
+    });
+
+    // 2-word distinctive + broad (no common word) is mixed: distinctive outranks broad-only full name.
+    expect(match('Hikvision Security', 'Hangzhou Hikvision Digital', { broad })).toMatchObject({
+      distinctiveWords: 1,
+      exactDistinctiveWords: 1,
+      rareWords: 1,
+    });
+    expect(match('Hikvision Security', 'Security', { broad })).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 0,
+      rareWords: 1,
+    });
+    expect(match('Fidesys Gas', 'Fidesys', { broad })).toMatchObject({
+      fullNameWords: 1,
+      distinctiveWords: 1,
+      rareWords: 1,
+    });
+    expect(match('Fidesys Gas', 'Gas', { broad })).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 0,
+      rareWords: 1,
+    });
+
+    // Broad + place / broad + common (no distinctive): broad acts as rare tier for admission, ranking, and inFull.
+    expect(
+      match('Huawei Tehran', 'Huawei Technologies Co., Ltd.', { broad, places: ['tehran'] }),
+    ).toMatchObject({
+      distinctiveWords: 0,
+      rareWords: 1,
+      exactRareWords: 1,
+      placeWords: 0,
+    });
+    expect(match('Huawei Tehran', 'Tehran Ltd', { broad, places: ['tehran'] })).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 0,
+      rareWords: 0,
+      placeWords: 1,
+    });
+    expect(
+      match('Huawei International Trading', 'Huawei Technologies Co., Ltd.', { common, broad }),
+    ).toMatchObject({
+      distinctiveWords: 0,
+      rareWords: 1,
+      exactRareWords: 1,
+    });
+    expect(
+      match('Huawei International Trading', 'International Trading', { common, broad }),
+    ).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 0,
+      rareWords: 0,
+    });
+
+    // Place takes precedence over broad (e.g. Shanghai in both places and broad): never triggers rareAdmits.
+    expect(
+      match('Research Production Association Shanghai', 'Shanghai Electric', {
+        common: ['research', 'production', 'association'],
+        broad,
+        places: ['shanghai'],
+      }),
+    ).toBeUndefined();
+
+    // Broad-only query is not mixed (tier counts stay zero).
+    expect(match('Security Logistics', 'Security Holdings', { broad })).toMatchObject({
+      fullNameWords: 0,
+      distinctiveWords: 0,
+      exactDistinctiveWords: 0,
+      rareWords: 0,
+      exactRareWords: 0,
+    });
+
+    // Combined #161 + #162 + #163: one-edit misspelled distinctive + broad + common.
+    expect(
+      match('Huavei Security Services', 'Huawei Technologies Co., Ltd.', { common, broad }),
+    ).toMatchObject({
+      distinctiveWords: 1,
+      exactDistinctiveWords: 0,
+      rareWords: 1,
+      exactRareWords: 0,
+    });
+    expect(
+      match('Gasprom Logistics International', 'Public Joint Stock Company Gazprom Neft', {
+        common,
+        broad,
+      }),
+    ).toMatchObject({
+      distinctiveWords: 1,
+      exactDistinctiveWords: 0,
+      rareWords: 1,
+      exactRareWords: 0,
+    });
   });
 });

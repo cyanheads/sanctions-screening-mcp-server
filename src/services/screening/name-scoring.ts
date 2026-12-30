@@ -2,10 +2,11 @@
  * @fileoverview Holds one listed name to a query, both read into parts
  * (`name-reading`), and measures how alike they are.
  *
- * Shared forms and articles count toward coverage. When the query mixes common
- * and rare words, a shared form also makes a listed name of one common word a
- * name in full, which ranks above a match on a rare place alone: `PJSC Gazprom`
- * for `Gazprom PAO Singapore`.
+ * Shared forms and articles count toward coverage. When a query of place and
+ * common words mixes tiers without a rare word, a shared form also makes a
+ * listed name of one common word a name in full, which ranks above a match on
+ * the place alone: `PJSC Gazprom` for `Gazprom PAO Singapore` when `gazprom`
+ * is common and `singapore` is a place.
  * @module services/screening/name-scoring
  */
 
@@ -14,6 +15,7 @@ import {
   type CodePoints,
   codePoints,
   doubleMetaphone,
+  isWithinOneEdit,
   jaroWinkler,
   jaroWinklerOf,
   lengthRatio,
@@ -28,13 +30,25 @@ import {
 export const SOUND_MIN_SIMILARITY = 0.65;
 
 /**
- * The least Jaro-Winkler similarity at which a loose spelling match on a rare
- * word alone admits a multi-word listed name (`holdsNoOther === false`, `spelled === 1`).
- * Preserves genuine single-character typos (`kalashnikv`/`kalashnikov` 0.9818,
- * `gazprmo`/`gazprom` 0.9714, `belvaia`/`belavia` 0.9667) while blocking low-similarity
- * noise (`idmon`/`imone` 0.8800, `idmon`/`dimon` 0.9333, `nest`/`nestle` 0.9333).
+ * The least Jaro-Winkler similarity at which a loose spelling pair counts as
+ * `near` regardless of edit distance. Preserves deletions and adjacent
+ * transpositions (`kalashnikv`/`kalashnikov` 0.9818, `gazprmo`/`gazprom` 0.9714,
+ * `belvaia`/`belavia` 0.9667) while blocking edit-distance-2 noise
+ * (`idmon`/`imone` 0.8800, `idmon`/`dimon` 0.9333, `nest`/`nestle` 0.9333).
+ * Single-edit pairs at length >= {@link MIN_ONE_EDIT_LENGTH} also qualify as
+ * `near` (gated behind `minScore`).
  */
 const LOOSE_RARE_MIN_SIMILARITY = 0.94;
+
+/**
+ * Shortest word length (in code points, on both sides) at which a single
+ * Levenshtein edit qualifies as `near` below {@link LOOSE_RARE_MIN_SIMILARITY}.
+ * Admits 5–7 letter single-letter substitutions (`huavei`/`huawei` 0.9222,
+ * `gasprom`/`gazprom` 0.9238, `sepeh`/`sepah` 0.9067, `lukeil`/`lukoil` 0.9222,
+ * `maersc`/`maersk` 0.9333) while keeping 4-letter neighbors (`iran`/`iraq`,
+ * `bark`/`bars`) blocked.
+ */
+const MIN_ONE_EDIT_LENGTH = 5;
 
 /** The shortest primary Double-Metaphone key that says anything: `wei` and `yu` are both `A`. */
 const MIN_SOUND_KEY_LENGTH = 3;
@@ -58,6 +72,8 @@ interface Word {
 
 /** A reading prepared to be matched. */
 export interface PreparedName {
+  /** Of a query, its mid-frequency commercial or brand words between distinctive and common: `security`, `gas`, `logistics`, `huawei`. */
+  readonly broad: ReadonlySet<string>;
   /** Of a query, its own words that many listed names hold: `group`, `trading`, `vladimir`. */
   readonly common: ReadonlySet<string>;
   /** The name without its forms, as one string, and romanized. */
@@ -79,6 +95,13 @@ export interface NameMatch {
   readonly complete: boolean;
   /** Words of the query, as typed, that the name accounts for. */
   readonly covered: number;
+  /**
+   * Of the query's distinctive words (non-common, non-place, non-broad), how many
+   * this name holds. Zero unless the query mixes tiers.
+   */
+  readonly distinctiveWords: number;
+  /** Of `distinctiveWords`, those paired by exact spelling (`similarity === 1`). */
+  readonly exactDistinctiveWords: number;
   /** Of `rareWords`, those paired by exact spelling (`similarity === 1`). */
   readonly exactRareWords: number;
   /** Of `rankWords`, those paired by exact spelling (`similarity === 1`, or an exact entity acronym). */
@@ -86,11 +109,12 @@ export interface NameMatch {
   /** Whether the words of `fullNameWords` stand together in the query, in the name's order. */
   readonly fullNameInOrder: boolean;
   /**
-   * The words of a listed name whose own words all pair exactly with the query:
-   * an exact rare word (or place when none is rare), a shared legal form, or two
-   * or more words standing together in order. Zero for a name with another word of
-   * its own, for a place-only name beside a rare word, and unless the query mixes
-   * word tiers.
+   * The words of a listed name whose own words all pair exactly with the query,
+   * zero unless the query mixes word tiers or if the name holds another word of
+   * its own. Requires an exact word from the query's highest non-common tier when
+   * one is present (`distinctive`, else `broad`); when only place and common words
+   * are present, requires an exact place word, a shared legal form, or two or more
+   * words standing together in order.
    */
   readonly fullNameWords: number;
   /** Whether it shares only the query's two-letter acronym, beside words few names hold: `AN Marine` for `A.N. Tupolev`. */
@@ -105,8 +129,8 @@ export interface NameMatch {
   /** The query's own words the name holds, by spelling or by sound. */
   readonly rankWords: number;
   /**
-   * Of the query's non-place words that few names hold, how many this one does.
-   * Zero unless the query mixes tiers.
+   * Of the query's non-place, non-common words (distinctive and broad), how many
+   * this name holds. Zero unless the query mixes tiers.
    */
   readonly rareWords: number;
   /** The raw Jaro-Winkler maximum over pairs of own words and over the two names without their forms. */
@@ -127,14 +151,16 @@ function coreOf(parts: readonly NamePart[]): { readonly latin: string; readonly 
   };
 }
 
-/** Prepares a reading once for matching against many. `common`, `initials`, and `places` are a query's (see {@link PreparedName}). */
+/** Prepares a reading once for matching against many. `common`, `initials`, `places`, and `broad` are a query's (see {@link PreparedName}). */
 export function prepareName(
   reading: NameReading,
   common = NONE,
   initials = false,
   places = NONE,
+  broad = NONE,
 ): PreparedName {
   return {
+    broad,
     common,
     initials,
     places,
@@ -239,6 +265,27 @@ function pairWords(reach: readonly Reach[], nameWords: number): (Pairing | undef
 }
 
 /**
+ * Whether a non-exact spelling pair at `minScore` or over qualifies as `near`:
+ * either its Jaro-Winkler score reaches {@link LOOSE_RARE_MIN_SIMILARITY}, or
+ * the two spellings (published or romanized) are at least {@link MIN_ONE_EDIT_LENGTH}
+ * code points long and within one Levenshtein edit.
+ */
+function isNearSpelling(q: Word, c: Word, score: number): boolean {
+  if (score >= LOOSE_RARE_MIN_SIMILARITY) return true;
+  if (
+    Math.min(q.text.length, c.text.length) >= MIN_ONE_EDIT_LENGTH &&
+    isWithinOneEdit(q.text, c.text)
+  ) {
+    return true;
+  }
+  return (
+    (q.latin !== q.text || c.latin !== c.text) &&
+    Math.min(q.latin.length, c.latin.length) >= MIN_ONE_EDIT_LENGTH &&
+    isWithinOneEdit(q.latin, c.latin)
+  );
+}
+
+/**
  * Which name words each query word reaches, the best Jaro-Winkler of any pair of
  * words, and whether both names write one same initial.
  */
@@ -283,7 +330,7 @@ function compareWords(
       if (score > best) best = score;
       if (score === 1) edges.exact.push(j);
       else if (score >= minScore) {
-        (score >= LOOSE_RARE_MIN_SIMILARITY ? edges.near : edges.spelling).push(j);
+        (isNearSpelling(q, c, score) ? edges.near : edges.spelling).push(j);
       } else if (key && score >= SOUND_MIN_SIMILARITY && soundKey?.(c.part.latin) === key) {
         edges.sound.push(j);
       }
@@ -338,10 +385,11 @@ const tokenCount = (parts: readonly NamePart[]): number =>
  *   query's own word is asked for too (`SC Johnson Company`).
  * - It has no other word and spells at least half the query's distinct words,
  *   leaving forms and initials out of the threshold: `Triniti` for `Triniti JSC Singapore`.
- * - It spells every non-place rare word of a mixed-tier query (low-similarity
- *   loose-only rare matches below 0.94 additionally require `holdsNoOther` or at
- *   least two spelled words): `Fidesys` for `Fidesys Oil Group`. Place words never
- *   trigger rare-word admission.
+ * - It spells every distinctive word of a mixed-tier query (or every broad word
+ *   when no distinctive word is present; loose-only pairs that are neither >= 0.94
+ *   nor within one edit at length >= 5 additionally require `holdsNoOther` or at
+ *   least two spelled words): `Fidesys` for `Fidesys Oil Group` and `Fidesys Gas Group`.
+ *   Place words never trigger rare-word admission.
  */
 export function matchName(
   query: PreparedName,
@@ -372,18 +420,24 @@ export function matchName(
   const holdsOpening = openingForm !== undefined && name.reading.forms.has(openingForm);
   const holdsNoOther = spelled === name.words.length;
 
-  // Three mutually exclusive word tiers: rare (non-common, non-place) > place (non-common place) > common.
-  const rarePairs = own.flatMap((part, i) =>
-    isWord(part) && !query.common.has(part.text) && !query.places.has(part.text) ? [pairs[i]] : [],
-  );
-  const placePairs = own.flatMap((part, i) =>
-    isWord(part) && !query.common.has(part.text) && query.places.has(part.text) ? [pairs[i]] : [],
-  );
-  const hasCommon = own.some((part) => isWord(part) && query.common.has(part.text));
-  const hasNonPlaceRare = rarePairs.length > 0;
+  // Four mutually exclusive word tiers: distinctive > broad > place > common.
+  const distinctivePairs: (Pairing | undefined)[] = [];
+  const broadPairs: (Pairing | undefined)[] = [];
+  const placePairs: (Pairing | undefined)[] = [];
+  let hasCommon = false;
+  for (const [i, part] of own.entries()) {
+    if (!isWord(part)) continue;
+    if (query.common.has(part.text)) hasCommon = true;
+    else if (query.places.has(part.text)) placePairs.push(pairs[i]);
+    else if (query.broad.has(part.text)) broadPairs.push(pairs[i]);
+    else distinctivePairs.push(pairs[i]);
+  }
+  const hasDistinctive = distinctivePairs.length > 0;
+  const hasBroad = broadPairs.length > 0;
+  const hasNonPlaceRare = hasDistinctive || hasBroad;
   const mixed =
-    (hasNonPlaceRare && (placePairs.length > 0 || hasCommon)) ||
-    (placePairs.length > 0 && hasCommon);
+    Number(hasDistinctive) + Number(hasBroad) + Number(placePairs.length > 0) + Number(hasCommon) >=
+    2;
 
   // When two separate letters are a person's initials and no word paired by spelling,
   // whole-name similarity must hold on the remaining words alone (`EP-MNT` for `E.P. Montague`).
@@ -403,11 +457,12 @@ export function matchName(
     }
   }
 
+  const targetRare = hasDistinctive ? distinctivePairs : broadPairs;
   const rareAdmits =
     mixed &&
     hasNonPlaceRare &&
-    rarePairs.every(isSpelled) &&
-    (rarePairs.every(isTight) || holdsNoOther || spelled >= 2);
+    targetRare.every(isSpelled) &&
+    (targetRare.every(isTight) || holdsNoOther || spelled >= 2);
   const accounted = spelled + count('letter') + Number(holdsOpening);
   const admitted =
     wholeAdmits ||
@@ -432,27 +487,34 @@ export function matchName(
   const spelledWords = mixed && exact > 0 ? spelled : 0;
   const inOrder = ` ${query.core.latin} `.includes(` ${name.core.latin} `);
   const sharedForm = beside.some((part) => part.kind === 'form');
-  const holdsExactRare = rarePairs.some((pair) => pair === 'exact');
-  const holdsExactPlace = placePairs.some((pair) => pair === 'exact');
-  // Beside a non-place rare word, a listed name made solely of place words (`Hong Kong Ltd`, `Abu Dhabi LLC`)
-  // never claims inFull above the company.
-  const allPlace =
-    hasNonPlaceRare && own.every((part, i) => pairs[i] !== 'exact' || query.places.has(part.text));
+  const distinctiveWords = mixed ? distinctivePairs.filter((pair) => pair !== undefined).length : 0;
+  const exactDistinctiveWords = mixed
+    ? distinctivePairs.filter((pair) => pair === 'exact').length
+    : 0;
+  const rareWords = mixed
+    ? distinctiveWords + broadPairs.filter((pair) => pair !== undefined).length
+    : 0;
+  const exactRareWords = mixed
+    ? exactDistinctiveWords + broadPairs.filter((pair) => pair === 'exact').length
+    : 0;
+  const placeWords = mixed ? placePairs.filter((pair) => pair === 'exact').length : 0;
   const allExact = mixed && exact === name.words.length;
   const inFull =
     allExact &&
-    !allPlace &&
-    (holdsExactRare ||
-      (!hasNonPlaceRare && holdsExactPlace) ||
-      sharedForm ||
-      (exact > 1 && inOrder));
+    (hasDistinctive
+      ? exactDistinctiveWords > 0
+      : hasBroad
+        ? exactRareWords > 0
+        : placeWords > 0 || sharedForm || (exact > 1 && inOrder));
   const fullNameWords = inFull ? exact : 0;
   return {
     complete:
       distinctOf([...covered, ...own.filter(cutArticle)]) === distinct &&
       (openingForm === undefined || holdsOpening || holdsNoOther),
     covered: tokenCount(covered) + tokenCount(beside),
-    exactRareWords: mixed ? rarePairs.filter((pair) => pair === 'exact').length : 0,
+    distinctiveWords,
+    exactDistinctiveWords,
+    exactRareWords,
     exactWords: exact,
     fullNameInOrder: fullNameWords > 0 && inOrder,
     fullNameWords,
@@ -462,9 +524,9 @@ export function matchName(
       spelledLetterParts.size > 0 &&
       spelledLetterParts.size === rankWords,
     phonetic: tokenCount(own.filter((_, i) => pairs[i] === 'sound')),
-    placeWords: mixed ? placePairs.filter((pair) => pair === 'exact').length : 0,
+    placeWords,
     rankWords,
-    rareWords: mixed ? rarePairs.filter((pair) => pair !== undefined).length : 0,
+    rareWords,
     score: onInitial ? 1 : Math.max(best, wholeAdmits ? whole : 0),
     spelledPairs: spelledWords > 2 ? spelledWords : 0,
   };

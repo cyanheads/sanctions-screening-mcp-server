@@ -504,6 +504,19 @@ const COMMON_WORD_NAMES = 200;
 /** Distinct-designation share above which a sanctions word is common (206 on 51,359 designations). */
 const COMMON_DESIGNATION_SHARE = 1 / 250;
 
+/**
+ * Floor on distinct designations a word must appear in to count as broad: more
+ * common than a distinctive brand (`gazprom`, `vtb`), less common than a generic
+ * commercial word (`oil`, `group`). Proportional above 40,000 designations via
+ * {@link BROAD_DESIGNATION_SHARE} (105 on 11 core lists, 129 on 17), so words
+ * like `security`, `logistics`, and `gas` do not block an exact company beside
+ * them while `huawei` and `aircraft` stay above places and common words.
+ */
+const BROAD_WORD_NAMES = 100;
+
+/** Distinct-designation share above which a sanctions word is broad (129 on 51,359 designations). */
+const BROAD_DESIGNATION_SHARE = 1 / 400;
+
 /** Fewest distinct records carrying a standalone address segment before it counts as a place. */
 const MIN_ADDRESS_PLACE_COUNT = 5;
 
@@ -2114,13 +2127,17 @@ export class ScreeningService {
   ): Record<NameOwner, PreparedName> {
     const totalDesignations =
       handle.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM designation').get()?.n ?? 0;
+    const broadLimit = Math.max(
+      BROAD_WORD_NAMES,
+      Math.ceil(totalDesignations * BROAD_DESIGNATION_SHARE),
+    );
     const commonLimit = Math.max(
       COMMON_WORD_NAMES,
       Math.ceil(totalDesignations * COMMON_DESIGNATION_SHARE),
     );
     return readQuery(
       query,
-      (word) => this.isCommon(handle, word, commonLimit),
+      (word) => this.wordFrequency(handle, word, broadLimit, commonLimit),
       (readings) =>
         entityType === 'any' || entityType === 'unknown'
           ? writesInitials(readings, (word) => this.isCompanyWord(handle, word))
@@ -2130,9 +2147,19 @@ export class ScreeningService {
     );
   }
 
-  /** Whether more than `limit` distinct designations hold `word`, as published or romanized. */
-  private isCommon(handle: SqliteHandle, word: NamePart, limit = COMMON_WORD_NAMES): boolean {
-    return holdManyDesignations(handle, heldAs(word), limit);
+  /**
+   * Frequency tier of `word` by distinct designations, as published or romanized.
+   * Checks `broadLimit` first so distinctive words (the common case) stop after one lookup.
+   */
+  private wordFrequency(
+    handle: SqliteHandle,
+    word: NamePart,
+    broadLimit: number,
+    commonLimit: number,
+  ): WordFrequency {
+    const expr = heldAs(word);
+    if (!holdManyDesignations(handle, expr, broadLimit)) return 'distinctive';
+    return holdManyDesignations(handle, expr, commonLimit) ? 'common' : 'broad';
   }
 
   /**
@@ -2712,7 +2739,8 @@ export class ScreeningService {
         minScore: opts.minScore ?? this.config.fuzzyMinScore,
         queries: readQuery(
           opts.query,
-          (word) => !indexed || isCommonLeiWord(handle, word, entities),
+          (word) =>
+            !indexed || isCommonLeiWord(handle, word, entities) ? 'common' : 'distinctive',
           () => false,
           placesIndexed ? (word) => isLeiAddressPlace(handle, word) : () => false,
           placesIndexed
@@ -3462,19 +3490,23 @@ function isLeiAddressPlacePair(handle: SqliteHandle, first: NamePart, second: Na
   );
 }
 
+/** Frequency tier of a query word before address-place classification. */
+type WordFrequency = 'broad' | 'common' | 'distinctive';
+
 /**
- * A query prepared to be held to each kind of name, `isCommon` telling the words many
- * listed names hold, `areInitials` whether two letters it writes apart are a person's
- * rather than an acronym, and `isPlace`/`isPlacePair` telling mirror-derived places.
+ * A query prepared to be held to each kind of name, `wordFrequency` telling whether
+ * a word is common, broad, or distinctive, `areInitials` whether two letters it
+ * writes apart are a person's rather than an acronym, and `isPlace`/`isPlacePair`
+ * telling mirror-derived places.
  */
 function readQuery(
   query: string,
-  isCommon: (word: NamePart) => boolean,
+  wordFrequency: (word: NamePart) => WordFrequency,
   areInitials: (readings: Record<NameOwner, NameReading>) => boolean = () => false,
   isPlace: (word: NamePart) => boolean = () => false,
   isPlacePair: (first: NamePart, second: NamePart) => boolean = () => false,
 ): Record<NameOwner, PreparedName> {
-  const commonMemo = new Map<string, boolean>();
+  const freqMemo = new Map<string, WordFrequency>();
   const placeMemo = new Map<string, boolean>();
   const pairPlaceMemo = new Map<string, boolean>();
   const readings = { person: readName(query, 'person'), entity: readName(query, 'entity') };
@@ -3486,10 +3518,16 @@ function readQuery(
       return prepareName(reading, undefined, initials);
     }
     const common = new Set<string>();
+    const broad = new Set<string>();
     const places = new Set<string>();
     for (const word of words) {
-      if (!commonMemo.has(word.text)) commonMemo.set(word.text, isCommon(word));
-      if (commonMemo.get(word.text)) common.add(word.text);
+      let freq = freqMemo.get(word.text);
+      if (freq === undefined) {
+        freq = wordFrequency(word);
+        freqMemo.set(word.text, freq);
+      }
+      if (freq === 'common') common.add(word.text);
+      else if (freq === 'broad') broad.add(word.text);
       if (!placeMemo.has(word.text)) placeMemo.set(word.text, isPlace(word));
       if (placeMemo.get(word.text)) places.add(word.text);
     }
@@ -3509,7 +3547,7 @@ function readQuery(
         if (second.kind === 'word') places.add(second.text);
       }
     }
-    return prepareName(reading, common, initials, places);
+    return prepareName(reading, common, initials, places, broad);
   };
   return { person: prepare(readings.person), entity: prepare(readings.entity) };
 }
@@ -3993,15 +4031,19 @@ function compareFuzzyRank(a: Ranked<unknown>, b: Ranked<unknown>): number {
 }
 
 /**
- * The leading keys say something only of a query that mixes word tiers (rare > place > common).
- * A listed name held in full goes first, then one that shares three of its words, then more
- * rare words (exact before loose), then more place words, then an in-order full name. After
- * score and letters-alone tie-break, more matched own words go first, exact before loose.
+ * The leading keys say something only of a query that mixes word tiers
+ * (distinctive > broad > place > common). A listed name held in full goes first,
+ * then one that shares three of its words, then more distinctive words (exact
+ * before loose), then more rare (distinctive or broad) words (exact before loose),
+ * then more place words, then an in-order full name. After score and letters-alone
+ * tie-break, more matched own words go first, exact before loose.
  */
 function compareNameMatch(a: NameMatch, b: NameMatch): number {
   return (
     b.fullNameWords - a.fullNameWords ||
     b.spelledPairs - a.spelledPairs ||
+    b.distinctiveWords - a.distinctiveWords ||
+    b.exactDistinctiveWords - a.exactDistinctiveWords ||
     b.rareWords - a.rareWords ||
     b.exactRareWords - a.exactRareWords ||
     b.placeWords - a.placeWords ||

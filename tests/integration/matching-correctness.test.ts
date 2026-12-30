@@ -587,6 +587,35 @@ describe('company names on both tool surfaces', () => {
     );
   };
 
+  /** Seed 6 address records on both mirrors so the place segment counts as a mirror-derived place. */
+  const seedPlaceAddresses = async (
+    tag: string,
+    jurisdiction: string,
+    address: string,
+    leiAddress = address,
+  ) => {
+    await harness.service.ingestDesignations(
+      Array.from({ length: 6 }, (_, i) => {
+        const base = organization(`un:${tag}-${i}`, `Unrelated Addr Filler ${i}`);
+        return {
+          ...base,
+          payload: { ...base.payload, addresses: [{ full: `${i + 1} ${address}` }] },
+        };
+      }),
+    );
+    await harness.service.ingestLeiEntities(
+      Array.from({ length: 6 }, (_, i) => ({
+        lei: `${tag}ADDR${String(i).padStart(14 - tag.length, '0')}42`,
+        legalName: `Unrelated Addr Filler ${i} Ltd`,
+        otherNames: [],
+        status: 'ISSUED',
+        jurisdiction,
+        legalAddress: `${i + 1} ${leiAddress}`,
+      })),
+    );
+    await harness.service.indexLeiFuzzyNames();
+  };
+
   it('pairs a joined query with a dotted company and keeps personal initials separate', async () => {
     await loadNames(['B.P. Holdings', 'V. V. Tikhomirov Institute']);
     await harness.service.ingestDesignations([
@@ -648,15 +677,19 @@ describe('company names on both tool surfaces', () => {
     }
   });
 
-  it('ranks a match on both common words ahead of the rare place on each tool', async () => {
-    // Over 200 names must hold each word. No filler matches both.
+  it('ranks a full common-only match ahead of a partial place match when no rare word exists, on each tool', async () => {
+    // Over 200 names must hold each common word, and Tehran is a mirror-derived address place.
+    // Bare `Tehran` is not admitted (place words never trigger rare-word admission under #148),
+    // while `Ansar Bank` keeps `fullNameWords = 2` ahead of `Tehran Bank Holdings` (#161).
     await loadNames([
       'Tehran',
+      'Tehran Bank Holdings',
       'Ansar Bank',
       ...Array.from({ length: 200 }, (_, i) => `Ansar Industries ${i}`),
       ...Array.from({ length: 200 }, (_, i) => `Bank Industries ${i}`),
     ]);
-    for (const [offset, listed] of ['Ansar Bank', 'Tehran'].entries()) {
+    await seedPlaceAddresses('TEH', 'IR', 'Valiasr Ave, Tehran, Iran', 'Valiasr Ave, Tehran, IR');
+    for (const [offset, listed] of ['Ansar Bank', 'Tehran Bank Holdings'].entries()) {
       const input = { name: 'Ansar Bank Tehran', limit: 1, offset };
       const screen = await runToolContract(screenNameTool, input);
       const resolve = await runToolContract(resolveEntityTool, input);
@@ -688,7 +721,7 @@ describe('company names on both tool surfaces', () => {
     return names;
   };
 
-  it('ranks a listed name the query holds in full, three shared words, then a rare word, on each tool (issue #139)', async () => {
+  it('ranks a listed name the query holds in full, three shared words, then a rare word, on each tool (issues #139, #161)', async () => {
     // Loaded with the weaker name first, so an ID tie-break puts it ahead.
     await loadNames([
       'International Pacific Trading',
@@ -698,20 +731,21 @@ describe('company names on both tool surfaces', () => {
       'International Trading',
       ...['International', 'Trading', 'Bureau'].flatMap(holding),
     ]);
+    // Under #161, common-only `International Trading` no longer claims fullNameWords beside rare `Alrosa`.
     expect(await matchedOnBoth('Alrosa International Trading', 5)).toEqual([
-      'International Trading',
       'Alrosa',
       'Alrosa Finance',
       'International Pacific Trading',
       'Pacific International Trading Bureau',
+      'International Trading',
     ]);
     // Three words of the query outrank its rare one; two do not.
     expect(await matchedOnBoth('Alrosa International Trading Bureau', 5)).toEqual([
-      'International Trading',
       'Alrosa',
       'Pacific International Trading Bureau',
       'Alrosa Finance',
       'International Pacific Trading',
+      'International Trading',
     ]);
   });
 
@@ -769,6 +803,8 @@ describe('company names on both tool surfaces', () => {
       'PJSC Gazprom',
       ...Array.from({ length: 200 }, (_, i) => `Gazprom Industries ${i}`),
     ]);
+    // Seed 6 Singapore address records so `singapore` is classified as a mirror-derived place on both tools (#161).
+    await seedPlaceAddresses('SG', 'SG', 'Marina Bay, Singapore', 'Marina Bay, Singapore, SG');
     const input = { name: 'Gazprom PAO Singapore', limit: 1 };
     const screen = await runToolContract(screenNameTool, input);
     const resolve = await runToolContract(resolveEntityTool, input);
@@ -2600,5 +2636,222 @@ describe('address places, exact full-name ranking, common-only order, and dotted
     expect((personOnly.structuredContent as { hits: { sourceEntryId: string }[] }).hits).toEqual(
       [],
     );
+  });
+});
+
+describe('rare-required fullNameWords, broad frequency tier, and one-edit near admission (issues #161, #162, #163)', () => {
+  let harness: SeededService;
+  afterEach(async () => {
+    await harness.cleanup();
+  });
+
+  const record = (
+    id: string,
+    entityType: NormalizedDesignation['entityType'],
+    primaryName: string,
+    addresses: string[] = [],
+  ): NormalizedDesignation => {
+    const [source, sourceEntryId] = id.split(':') as [SourceCode, string];
+    return {
+      id,
+      source,
+      sourceEntryId,
+      entityType,
+      primaryName,
+      payload: {
+        aliases: [],
+        identifiers: [],
+        addresses: addresses.map((full) => ({ full })),
+        datesOfBirth: [],
+        nationalities: [],
+      },
+    };
+  };
+  const fillers = (
+    prefix: string,
+    word: string,
+    count: number,
+    extra: { addresses?: string[]; entityType?: NormalizedDesignation['entityType'] } = {},
+  ) =>
+    Array.from({ length: count }, (_, i) =>
+      record(
+        `ca:${prefix}-${i}`,
+        extra.entityType ?? 'organization',
+        `${word} Filler ${i}`,
+        extra.addresses,
+      ),
+    );
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>): string =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  it('ranks rare-word targets ahead of place+common and common-only names (issue #161)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      // 9 Ramenskoye addresses so ramenskoye is a mirror-derived place.
+      ...Array.from({ length: 9 }, (_, i) =>
+        record(`un:RAM-${i}`, 'organization', `Unrelated Addr Filler ${i}`, [
+          `${i + 1} Sovetskaya St, Ramenskoye, Russia`,
+        ]),
+      ),
+      ...fillers('DES', 'Design', 201),
+      ...fillers('BUR', 'Bureau', 201),
+      ...fillers('ABU', 'Abu', 201, { entityType: 'person' }),
+      ...fillers('ALI', 'Ali', 201, { entityType: 'person' }),
+      // Competitors sorting ahead by list/ID if tied.
+      record('ofac_sdn:100', 'organization', 'Ramenskoye Design Company'),
+      record('ofac_sdn:101', 'person', 'Abu Ali'),
+      record('ofac_sdn:102', 'organization', 'Design Bureau'),
+      // Targets sorting AFTER competitors by list/ID.
+      record('uk:47511', 'organization', 'Fidesys'),
+      record('uk:29850', 'person', 'Khodr Abu Ali'),
+      record('uk:36046', 'organization', 'Malachite Design Bureau'),
+    ]);
+
+    for (const [query, expectedId, expectedName] of [
+      ['Fidesys Ramenskoye Design', '47511', 'Fidesys'],
+      ['Khdor Abu Ali', '29850', 'Khodr Abu Ali'],
+      ['Malchite Design Bureau', '36046', 'Malachite Design Bureau'],
+    ] as const) {
+      const res = await runToolContract(screenNameTool, { name: query, limit: 5 });
+      const { hits } = res.structuredContent as {
+        hits: { sourceEntryId: string; matchedName: string }[];
+      };
+      expect(hits[0]?.sourceEntryId, query).toBe(expectedId);
+      expect(textOf(res), query).toContain(`### ${expectedName}`);
+    }
+
+    const pastEnd = await runToolContract(screenNameTool, {
+      name: 'Fidesys Ramenskoye Design',
+      offset: 999,
+    });
+    expect((pastEnd.structuredContent as { hits: unknown[] }).hits).toEqual([]);
+    expect(textOf(pastEnd)).toContain('No potential matches found');
+  });
+
+  it('admits and ranks distinctive companies beside broad commercial words and one-edit typos (issues #162, #163)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      // Broad-tier counts (100 < count <= 200 in a <40k DB): security (134), gas (131), logistics (168), huawei (141).
+      ...fillers('SEC', 'Security', 134),
+      ...fillers('GAS', 'Gas', 131),
+      ...fillers('LOG', 'Logistics', 168),
+      ...fillers('HUA', 'Huawei', 140),
+      // Place with broad-level designation count (150 des, 204 addresses): stays place, NOT broad.
+      ...fillers('SHA', 'Shanghai', 149, { addresses: ['10 Nanjing Road, Shanghai, China'] }),
+      ...Array.from({ length: 55 }, (_, i) =>
+        record(`un:SHA-ADDR-${i}`, 'organization', `Unrelated East Addr ${i}`, [
+          `${i + 1} Bund Road, Shanghai, China`,
+        ]),
+      ),
+      ...Array.from({ length: 10 }, (_, i) =>
+        record(`un:TEH-ADDR-${i}`, 'organization', `Unrelated West Addr ${i}`, [
+          `${i + 1} Valiasr Ave, Tehran, Iran`,
+        ]),
+      ),
+      // Common-tier counts (> 200).
+      ...fillers('SRV', 'Services', 201),
+      ...fillers('INT', 'International', 201),
+      ...fillers('GRP', 'Group', 201),
+      ...fillers('OIL', 'Oil', 201),
+      ...fillers('TRD', 'Trading', 201),
+      ...fillers('BNK', 'Bank', 201),
+      ...fillers('RES', 'Research', 201),
+      ...fillers('PRD', 'Production', 201),
+      ...fillers('ASC', 'Association', 201),
+      ...fillers('CYR1', 'Международная', 201),
+      ...fillers('CYR2', 'Группа', 201),
+      // Broad+common and place competitors sorting ahead by list/ID.
+      record('ofac_sdn:10', 'organization', 'Security Services Ltd'),
+      record('ofac_sdn:11', 'organization', 'Gas Group LLC'),
+      record('ofac_sdn:12', 'organization', 'Logistics International'),
+      record('ofac_sdn:13', 'organization', 'International Trading'),
+      record('ofac_sdn:14', 'organization', 'Tehran Ltd'),
+      record('ofac_sdn:15', 'organization', 'Shanghai Electric'),
+      record('ofac_sdn:16', 'organization', 'Security'),
+      record('ofac_sdn:17', 'organization', 'Gas'),
+      record('ofac_sdn:18', 'organization', 'Research Production Association North'),
+      // Targets (including multi-word companies with NO 1-word alias) sorting AFTER competitors (`uk` after `ofac_sdn`).
+      record('uk:100', 'organization', 'Hangzhou Hikvision Digital Technology Co., Ltd.'),
+      record('uk:101', 'organization', 'Rosneft Oil Company'),
+      record('uk:102', 'organization', 'Private Military Company Wagner'),
+      record('uk:103', 'organization', 'Fidesys'),
+      record('uk:104', 'organization', 'Huawei Technologies Co., Ltd.'),
+      record('uk:105', 'organization', 'Public Joint Stock Company Gazprom Neft'),
+      record('uk:106', 'organization', 'Sepah Holdings Ltd'),
+      record('uk:107', 'organization', 'PJSC Lukoil Holdings'),
+      record('uk:108', 'organization', 'ПАО Газпром Нефть'),
+    ]);
+
+    for (const [query, expectedId, expectedName] of [
+      // #162: distinctive + broad + common (including multi-word company with no 1-word alias)
+      ['Hikvision Security Services', '100', 'Hangzhou Hikvision Digital Technology Co., Ltd.'],
+      ['Rosneft Logistics International', '101', 'Rosneft Oil Company'],
+      ['Wagner Security Services', '102', 'Private Military Company Wagner'],
+      ['Fidesys Gas Group', '103', 'Fidesys'],
+      // #162: 2-word distinctive + broad (no common word)
+      ['Hikvision Security', '100', 'Hangzhou Hikvision Digital Technology Co., Ltd.'],
+      ['Fidesys Gas', '103', 'Fidesys'],
+      // #162: broad + place keeps Huawei #1 ahead of Tehran Ltd
+      ['Huawei Tehran', '104', 'Huawei Technologies Co., Ltd.'],
+      // #163: 5–7 letter single-letter substitution beside two common words
+      ['Huavei International Trading', '104', 'Huawei Technologies Co., Ltd.'],
+      ['Gasprom International Trading', '105', 'Public Joint Stock Company Gazprom Neft'],
+      ['Sepeh Bank International', '106', 'Sepah Holdings Ltd'],
+      ['Lukeil Oil Trading', '107', 'PJSC Lukoil Holdings'],
+      // Combined #161 + #162 + #163: misspelled distinctive + broad + common
+      ['Huavei Security Services', '104', 'Huawei Technologies Co., Ltd.'],
+      ['Gasprom Logistics International', '105', 'Public Joint Stock Company Gazprom Neft'],
+    ] as const) {
+      const res = await runToolContract(screenNameTool, { name: query, limit: 10 });
+      const { hits } = res.structuredContent as {
+        hits: { sourceEntryId: string; matchedName: string }[];
+      };
+      expect(hits[0]?.sourceEntryId, query).toBe(expectedId);
+      expect(textOf(res), query).toContain(`### ${expectedName}`);
+    }
+
+    // Cyrillic single-letter typo admits BOTH native Cyrillic (`108`) and romanized Latin (`105`) multi-word names.
+    const cyr = await runToolContract(screenNameTool, {
+      name: 'Гаспром Международная Группа',
+      limit: 10,
+    });
+    const cyrHits = (cyr.structuredContent as { hits: { sourceEntryId: string }[] }).hits;
+    expect(cyrHits.slice(0, 2).map((h) => h.sourceEntryId)).toEqual(['105', '108']);
+    expect(textOf(cyr)).toContain('### ПАО Газпром Нефть');
+    expect(textOf(cyr)).toContain('### Public Joint Stock Company Gazprom Neft');
+
+    // Shanghai (150 des, 200 addr) stays place, NOT broad, so Shanghai Electric is not admitted.
+    const rpa = await runToolContract(screenNameTool, {
+      name: 'Research Production Association Shanghai',
+      limit: 25,
+    });
+    const rpaHits = (rpa.structuredContent as { hits: { matchedName: string }[] }).hits;
+    expect(rpaHits[0]?.matchedName).toBe('Research Production Association North');
+    expect(rpaHits.map((h) => h.matchedName)).not.toContain('Shanghai Electric');
+
+    // Two distinctive words still refuse bare single-word Fidesys.
+    const twoRare = await runToolContract(screenNameTool, {
+      name: 'Fidesys Volna Oil Group',
+      sources: ['uk'],
+      limit: 25,
+    });
+    expect(
+      (twoRare.structuredContent as { hits: { sourceEntryId: string }[] }).hits.some(
+        (h) => h.sourceEntryId === '103',
+      ),
+    ).toBe(false);
+
+    // Explicit minScore above JW (0.9222) still rejects the one-edit match.
+    const strictFloor = await runToolContract(screenNameTool, {
+      name: 'Huavei International Trading',
+      sources: ['uk'],
+      minScore: 0.95,
+      limit: 25,
+    });
+    expect(
+      (strictFloor.structuredContent as { hits: { sourceEntryId: string }[] }).hits.some(
+        (h) => h.sourceEntryId === '104',
+      ),
+    ).toBe(false);
   });
 });
