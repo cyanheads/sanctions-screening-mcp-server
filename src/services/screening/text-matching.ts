@@ -334,6 +334,39 @@ export function jaroWinklerOf(x: CodePoints, y: CodePoints, prefixScale = 0.1): 
 }
 
 /**
+ * Whether two code-point sequences are within one Levenshtein edit (identical,
+ * or one substitution, insertion, or deletion — never a transposition). Runs in
+ * O(min(a.length, b.length)) time with zero allocations.
+ */
+export function isWithinOneEdit(a: CodePoints, b: CodePoints): boolean {
+  const lenA = a.length;
+  const lenB = b.length;
+  const diff = lenA - lenB;
+  if (diff < -1 || diff > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edited = false;
+  while (i < lenA && j < lenB) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    if (edited) return false;
+    edited = true;
+    if (diff === 0) {
+      i++;
+      j++;
+    } else if (diff > 0) {
+      i++;
+    } else {
+      j++;
+    }
+  }
+  return true;
+}
+
+/**
  * Length ratio of two strings in code points — the shorter length over the longer, in [0, 1].
  * 1.0 means equal-length strings; a small value means one is far shorter than the
  * other. Two empty strings score 1 (identical); empty-vs-nonempty scores 0.

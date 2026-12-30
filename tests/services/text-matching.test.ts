@@ -8,12 +8,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildFtsMatch,
+  codePoints,
   comparisonForms,
   deletionSignatures,
   doubleMetaphone,
   fold,
   foldedTokens,
   hasOtherScriptLetter,
+  isWithinOneEdit,
   jaro,
   jaroWinkler,
   lengthRatio,
@@ -357,6 +359,121 @@ describe('similarity over supplementary-plane letters', () => {
     expect(jaroWinkler('ab𠀀', 'ab𠀁')).toBe(jaroWinkler('abc', 'abd'));
     expect(lengthRatio('𠀀𠀁', 'abcd')).toBe(0.5);
   });
+});
+
+describe('isWithinOneEdit (issue #163)', () => {
+  it.each([
+    // Identical and empty
+    ['', '', true],
+    ['a', 'a', true],
+    ['huawei', 'huawei', true],
+    // Single substitution (start, middle, end)
+    ['huavei', 'huawei', true],
+    ['gasprom', 'gazprom', true],
+    ['sepeh', 'sepah', true],
+    ['lukeil', 'lukoil', true],
+    ['maersc', 'maersk', true],
+    ['xepeh', 'sepah', false],
+    ['xepeh', 'sepeh', true],
+    ['гаспром', 'газпром', true],
+    // Single insertion / deletion (start, middle, end)
+    ['', 'a', true],
+    ['a', '', true],
+    ['abcde', 'abcd', true],
+    ['abcd', 'abcde', true],
+    ['xabcd', 'abcd', true],
+    ['abcd', 'xabcd', true],
+    ['abxcd', 'abcd', true],
+    ['kalashnikv', 'kalashnikov', true],
+    // Length diff > 1
+    ['', 'ab', false],
+    ['abc', 'abcde', false],
+    ['nest', 'nestle', false],
+    // Transpositions are edit distance 2 (NOT Damerau-Levenshtein)
+    ['ab', 'ba', false],
+    ['idmon', 'dimon', false],
+    ['gazprmo', 'gazprom', false],
+    // Other edit-distance-2 pairs
+    ['idmon', 'imone', false],
+    ['axbxd', 'abcde', false],
+    ['xbcdz', 'abcd', false],
+    ['abxdz', 'abcd', false],
+  ])('isWithinOneEdit(%j, %j) === %s', (a, b, expected) => {
+    expect(isWithinOneEdit(codePoints(a), codePoints(b))).toBe(expected);
+    expect(isWithinOneEdit(codePoints(b), codePoints(a))).toBe(expected);
+  });
+
+  it('counts supplementary-plane code points individually (not UTF-16 surrogates)', () => {
+    // 5 astral code points differing at one code point vs two code points.
+    expect(
+      isWithinOneEdit(
+        codePoints('\u{20000}\u{20001}\u{20002}\u{20003}\u{20004}'),
+        codePoints('\u{20000}\u{20001}\u{20002}\u{20005}\u{20004}'),
+      ),
+    ).toBe(true);
+    expect(
+      isWithinOneEdit(
+        codePoints('\u{20000}\u{20001}\u{20002}\u{20003}\u{20004}'),
+        codePoints('\u{20000}\u{20002}\u{20001}\u{20003}\u{20004}'),
+      ),
+    ).toBe(false);
+    // Mixed BMP string vs astral CodePoints array.
+    expect(isWithinOneEdit(codePoints('abcde'), codePoints('abcd\u{20000}'))).toBe(true);
+    expect(isWithinOneEdit(codePoints('abcd'), codePoints('abcd\u{20000}'))).toBe(true);
+    expect(isWithinOneEdit(codePoints('abc'), codePoints('abcd\u{20000}'))).toBe(false);
+  });
+
+  const linearCases: [
+    label: string,
+    run: (text: string) => boolean,
+    build: (n: number) => string,
+  ][] = [
+    [
+      'matching prefix with diff at end',
+      (text) => isWithinOneEdit(text, `${text.slice(0, -1)}z`),
+      (n) => 'a'.repeat(n),
+    ],
+    [
+      'diff at start with identical tail',
+      (text) => isWithinOneEdit(text, `z${text.slice(1)}`),
+      (n) => 'a'.repeat(n),
+    ],
+    [
+      'length diff 1 with mismatch in middle',
+      (text) => {
+        const mid = Math.floor(text.length / 2);
+        return isWithinOneEdit(text, `${text.slice(0, mid)}z${text.slice(mid)}`);
+      },
+      (n) => 'a'.repeat(n),
+    ],
+    [
+      'supplementary-plane code points',
+      (text) => {
+        const cp = codePoints(text);
+        const alt = Array.isArray(cp) ? [...cp.slice(0, -1), '\u{20001}'] : cp;
+        return isWithinOneEdit(cp, alt);
+      },
+      (n) => '\u{20000}'.repeat(n),
+    ],
+    [
+      'long line ending in newline',
+      (text) => isWithinOneEdit(text, `${text.slice(0, -1)}z`),
+      (n) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`,
+    ],
+    [
+      'repeated CRLF breaks',
+      (text) => isWithinOneEdit(text, `${text.slice(0, -1)}z`),
+      (n) => '  \r\n'.repeat(Math.ceil(n / 4)),
+    ],
+  ];
+
+  it.each(linearCases)(
+    'runs in linear time on %s',
+    async (_label, run, build) => {
+      await expectLinearTime(run, build, 80_000, 50);
+    },
+    0,
+  );
 });
 
 describe('doubleMetaphone', () => {
