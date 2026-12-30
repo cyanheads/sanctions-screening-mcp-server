@@ -3,7 +3,7 @@ message: "If you use this software, please cite it as below."
 title: sanctions-screening-mcp-server
 abstract: "Screen names and identifiers against OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export-control lists and against forced-labor, military-company, FinCEN, and development-bank lists, and look up companies and their corporate parents in GLEIF, via MCP. A screening aid, not a compliance determination."
 type: software
-version: "0.9.3"
+version: "0.9.4"
 date-released: "2026-12-29"
 authors:
   - family-names: Hand
