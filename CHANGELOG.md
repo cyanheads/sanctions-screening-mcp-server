@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.9.4](changelog/0.9.x/0.9.4.md) — 2026-12-29
 
-Require highest-tier words for exact full-name ranking, split distinctive and broad sanctions terms, and admit 5+ code-point single-edit typos as near matches.
+Require highest-tier rare words for exact full-name ranking, split distinctive and broad sanctions terms, and admit 5+ code-point single-edit typos as near matches.
 
 ## [0.9.3](changelog/0.9.x/0.9.3.md) — 2026-12-29
 
