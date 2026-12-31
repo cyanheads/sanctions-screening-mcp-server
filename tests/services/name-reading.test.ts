@@ -14,7 +14,6 @@ import {
 } from '@/services/screening/legal-forms.js';
 import {
   buildPartsFtsMatch,
-  hasLegalForm,
   holdsEveryPart,
   letterPhrases,
   type NameOwner,
@@ -248,11 +247,9 @@ describe('a name without its legal form', () => {
     ['Acme RF', []],
     ['Limited Liability Company', []],
   ])('of %j is %j', (raw, expected) => {
-    const name = readName(raw, 'entity');
-    const spellings = spellingsWithoutLegalForm(name);
+    const spellings = spellingsWithoutLegalForm(readName(raw, 'entity'));
     // After them come the spellings with one short word's letters apart.
     expect(spellings.slice(0, expected.length || undefined)).toEqual(expected);
-    expect(hasLegalForm(name)).toBe(spellings.length > 0 || raw === 'Limited Liability Company');
   });
 
   it('is also spelled with the letters of one short word apart', () => {

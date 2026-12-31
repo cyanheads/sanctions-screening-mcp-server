@@ -253,9 +253,6 @@ export function letterPhrases(words: readonly string[]): string[] {
 const isLegalForm = ({ kind, text }: NamePart): boolean =>
   kind === 'form' && !NOT_LEGAL_FORMS.has(text);
 
-/** Whether a name has a legal form. */
-export const hasLegalForm = ({ parts }: NameReading): boolean => parts.some(isLegalForm);
-
 /**
  * What is left of a name without its legal forms, in the spellings the name index may
  * hold it: as typed, its separate letters joined, and each short word with its letters

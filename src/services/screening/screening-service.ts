@@ -70,7 +70,6 @@ import {
 } from '@/services/screening/index-build.js';
 import {
   buildPartsFtsMatch,
-  hasLegalForm,
   holdsEveryPart,
   letterPhrases,
   type NameOwner,
@@ -1866,7 +1865,6 @@ export class ScreeningService {
     for (const row of rows) {
       if (byDesignation.has(row.designation_id)) continue;
       if (row.name !== row.primary_name && SHORT_ACRONYM.test(row.normalized)) continue;
-      if (hasLegalForm(readName(row.name, 'entity', row.normalized))) continue;
       const listing = {
         payload: JSON.parse(row.payload) as DesignationPayload,
         program: row.program,
