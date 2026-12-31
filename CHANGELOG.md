@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.5](changelog/0.9.x/0.9.5.md) — 2026-12-30
+
+Name searches favor closer spellings of rare words, and sanctions screens recover complete listed names in longer queries.
+
 ## [0.9.4](changelog/0.9.x/0.9.4.md) — 2026-12-29
 
 Require highest-tier rare words for exact full-name ranking, split distinctive and broad sanctions terms, and admit 5+ code-point single-edit typos as near matches.
