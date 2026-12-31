@@ -128,7 +128,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        'Earliest designation date to list, YYYY-MM-DD, that day included. Works with or without designatedTo. This is the date a list gives the designation, not the day it published the entry, which can be later. An entry with no calendar date never matches, and notice counts those for each list (bis_uvl and state_dtc publish no dates, and eu_833 dates only its Annex IV). An empty string means no bound.',
+        'Earliest designation date to list, YYYY-MM-DD, that day included. Works with or without designatedTo. This is the date a list gives the designation, not the day it published the entry, which can be later. An entry with no calendar date never matches, and notice counts those for each list (bis_uvl, state_dtc, and ca_terror publish no dates, and eu_833 dates only its Annex IV). An empty string means no bound.',
       ),
     designatedTo: z
       .string()
