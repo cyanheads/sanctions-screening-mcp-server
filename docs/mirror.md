@@ -1,6 +1,6 @@
 # Loading and refreshing the mirror
 
-The server answers every request from two local SQLite files: `sanctions.db` holds the seventeen lists (sanctions, export controls, and other restricted-party lists) and the entries OFAC has removed, and `sanctions.gleif.db` beside it holds the GLEIF company data. Neither ships with the package, so load them once before the first request. No source needs an API key.
+The server answers every request from two local SQLite files: `sanctions.db` holds the eighteen lists (sanctions, export controls, and other restricted-party lists) and the entries OFAC has removed, and `sanctions.gleif.db` beside it holds the GLEIF company data. Neither ships with the package, so load them once before the first request. No source needs an API key.
 
 ## Load the data
 
@@ -26,11 +26,15 @@ Each command prints the path it uses.
 
 `init` and `refresh`, the scheduled one included, read OFAC's change files for the entries it has removed since 26 September 2022: 546 publications on 2026-12-28, the first of which is a copy of the lists and is skipped. A first load can take 25–30 minutes. Explicit `HTTP 429` responses carrying a `Retry-After` header (delta-seconds or HTTP-date) are logged and waited out automatically within the 30-minute run limit; a run stops early only if a pause would reach or pass the 30-minute limit or after three consecutive rate-limit waits without progress, leaving unread files unmarked so the next `refresh` resumes from them in order. Each run continues where the last one stopped, newest files first, and later refreshes read only new files. If OFAC's archive fails, the lists stay current, the command prints a warning and still exits 0 when nothing else failed, and the next refresh tries again. `OFAC_CHANGES_URL` sets the archive's address.
 
+### Newer EU regulations
+
+After each `eu` harvest, `init` and `refresh`, the scheduled one included, ask the EU Publications Office (`EU_PUBLICATIONS_BASE_URL`) for the sanctions regulations published after the day of the file. A look-up that fails never fails the harvest: the regulations found before and the time of the last finished look-up are kept. `verify` reports them beside `eu`.
+
 ### Local file copies
 
 `ca` loads from its default URL under both Bun (the Docker image included) and Node: under Bun, an `https:` `ECONNRESET` falls back to `node:https` within the same attempt. Because `node:https` does not read `HTTPS_PROXY`, environments behind an outbound proxy or restricted network can still use a saved file.
 
-`CA_SANCTIONS_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` accept a `file:` address. For a local copy, `lastHarvestedAt` comes from the file's modification time (clamped at read time), `sanctions_list_sources` sets `fromLocalCopy: true` (`(from a local copy)` in formatted output, cleared on an HTTP harvest), and `mirror verify` prints `(local copy)`; no file path is ever exposed. Replace the file before each refresh: refreshing over an unchanged copy (same modification time and SHA-256) fails that list without modifying its stored entries, holds `sanctionsAsOf`, and emits the `behind` notice on screens and lookups until the file is replaced or switched back to HTTP.
+`CA_SANCTIONS_URL`, `CA_TERROR_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` accept a `file:` address. For a local copy, `lastHarvestedAt` comes from the file's modification time (clamped at read time), `sanctions_list_sources` sets `fromLocalCopy: true` (`(from a local copy)` in formatted output, cleared on an HTTP harvest), and `mirror verify` prints `(local copy)`; no file path is ever exposed. Replace the file before each refresh: refreshing over an unchanged copy (same modification time and SHA-256) fails that list without modifying its stored entries, holds `sanctionsAsOf`, and emits the `behind` notice on screens and lookups until the file is replaced or switched back to HTTP.
 
 ## Commands
 
@@ -66,11 +70,12 @@ If another process is already refreshing the lists, `mirror refresh` fails witho
 | One list failed during `refresh` | It keeps its old entries. The other lists and GLEIF are refreshed. The command exits with 1 | Run `refresh` again, or wait for the schedule |
 | A BIS or State list failed | The six share one download, so a failed download fails all six. Their old entries stay | The same |
 | An OFAC, EU, UK, UN, BIS, or State list failed during the first `init` | GLEIF still loads, but no list can be searched until all of these have loaded. The command exits with 1 | Run `refresh`, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF |
-| `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` failed during the first `init` | The other lists can be screened, and results name the missing one. The command exits with 1 | Run `refresh` again |
-| A page, notice, or file of one of those six changed its layout | The list keeps its old entries until a release reads the new layout. `sanctionsAsOf` does not move for any list, while each other list's `lastHarvestedAt` does | Upgrade the server when a release covers it |
+| `eu_833`, `ca`, `ca_terror`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred` failed during the first `init` | The other lists can be screened, and results name the missing one. The command exits with 1 | Run `refresh` again |
+| The Publications Office named an older text of Regulation 833/2014 than the one stored: `eu_833: the newest text the version lookup names is dated 2026-11-27, older than the stored one, dated 2026-12-18, which is kept.` | `eu_833` keeps its entries and date, and results say it is behind. The command exits with 1 | Run `refresh` again later |
+| A page, notice, or file of one of those seven changed its layout | The list keeps its old entries until a release reads the new layout. `sanctionsAsOf` does not move for any list, while each other list's `lastHarvestedAt` does | Upgrade the server when a release covers it |
 | A local `file:` copy was unchanged during `refresh` | Its stored entries and `lastHarvestedAt` are untouched, `sanctionsAsOf` does not move, and screens and lookups report the list as behind. The command exits with 1 | Replace the saved file so its modification time or content changes, or switch the URL back to HTTP, then run `refresh` |
 | OFAC's change archive could not be read, or hit its 30-minute or rate-limit stop | The lists are current. Explicit `HTTP 429` `Retry-After` pauses are waited out automatically up to the 30-minute limit, and rate-limited files stay unmarked. Screens and failed lookups over an OFAC list say that removals are missing or behind. The command still exits with 0 | Run `refresh` again to resume from unread files, or wait for the schedule |
-| The log warns that a removal was withheld | The harvest crossed the 50% pruning guard (net shrinkage against the stored count for `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred`; stale-ID share for the other eleven), so nothing was removed from it. It still counts as refreshed, and every result over it says that a match may be a party no longer listed (or, on a list whose entry IDs can change, an earlier copy under another ID) | Check the source URL and the document. If the delisting is real, [reload the lists](#reload-the-lists-from-nothing) |
+| The log warns that a removal was withheld | The harvest crossed the 50% pruning guard (net shrinkage against the stored count for `eu_833`, `ca`, `ca_terror`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred`; stale-ID share for the other eleven), so nothing was removed from it. It still counts as refreshed, and every result over it says that a match may be a party no longer listed (or, on a list whose entry IDs can change, an earlier copy under another ID) | Check the source URL and the document. If the delisting is real, [reload the lists](#reload-the-lists-from-nothing) |
 | GLEIF failed part way | `leiAsOf` has not moved | Run `refresh` again; it starts from the same point |
 | `refresh` says GLEIF cannot be caught up from delta files | GLEIF is unchanged. The last load is more than a month old, or was never recorded | Run `init` |
 | The last refresh stays `in_progress` | One is running, or was killed | Run `refresh`; the next run that finishes clears it |
@@ -85,9 +90,11 @@ If another process is already refreshing the lists, `mirror refresh` fails witho
 
 After any upgrade, run `mirror refresh` once. The first start upgrades the files in place, which takes seconds. Fields that a new version reads from the lists arrive only with a refresh. A refresh without a failure covers every version below except where `init` is named.
 
+**From 0.9.5 or earlier**, run `refresh` once. Until then `ca_terror` is not loaded, and results say `ca_terror has no stored entries, so it was not searched.` The mirror stays ready, and it opens without a reload. The first open rebuilds both identifier indexes from stored records, with no download; on a 48,555-row index the first lookup, open included, took about 1 s. Until each list is harvested again, lists harvested by 0.8.1 through 0.9.5 may also lack notes on identifiers (OFAC, UK, UN), remarks (OFAC), positions, titles, and entity types (UK), and titles (UN), and results name them. Nothing is known of newer EU regulations until the first `eu` harvest. To be able to [go back](#rolling-back), stop the server before that refresh and copy `sanctions.db`, with the `sanctions.db-wal` file beside it when that is not empty.
+
 **From 0.9.2 or earlier**, the first open of `sanctions.db` rebuilds the sanctions name index and its `address_place` table in place from stored records, with no download. Run `refresh` once so GLEIF builds its `lei_address_place` index if GLEIF is loaded (until then company resolution still runs without address-place ranking); lists configured with a `file:` copy begin recording their `fromLocalCopy` fingerprint on that harvest.
 
-**From 0.9.1 or earlier**, run `refresh` once. Until then the `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` lists and OFAC's removals are not loaded, and screens say so. The existing files open without a reload. To be able to [go back](#rolling-back), stop the server before that refresh and copy `sanctions.db`, with the `sanctions.db-wal` file beside it when that is not empty.
+**From 0.9.1 or earlier**, run `refresh` once. Until then the `eu_833`, `ca`, `ca_terror`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` lists and OFAC's removals are not loaded, and screens say so. The existing files open without a reload. To be able to [go back](#rolling-back), stop the server before that refresh and copy `sanctions.db`, with the `sanctions.db-wal` file beside it when that is not empty.
 
 **From 0.8.2 or earlier**
 
@@ -131,7 +138,7 @@ After any upgrade, run `mirror refresh` once. The first start upgrades the files
 
 An earlier release opens a mirror this one wrote, and ignores OFAC's removals. Four things need attention:
 
-- **Lists the earlier release does not know.** 0.9.1 and earlier fail every request whose answer holds an entry of `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred`: the tool returns an output schema error. Its own `refresh` does not remove those entries. Stop the server and delete `sanctions.db` with the `-wal` and `-shm` files beside it. Then put back the copy made before the upgrade, with its `-wal` file if you copied one, or [reload the lists](#reload-the-lists-from-nothing) with the earlier release.
+- **Lists the earlier release does not know.** 0.9.1 and earlier fail every request whose answer holds an entry of `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, or `mdb_debarred`: the tool returns an output schema error. Its own `refresh` does not remove those entries. 0.9.5 and earlier fail the same way on an entry of `ca_terror`, and their own `refresh` does not remove those either. The remedy for both is the same: stop the server and delete `sanctions.db` with the `-wal` and `-shm` files beside it. Then put back the copy made before the upgrade, with its `-wal` file if you copied one, or [reload the lists](#reload-the-lists-from-nothing) with the earlier release.
 - **Location.** 0.8.2 and earlier look in `./data/sanctions.db`, so set `SANCTIONS_MIRROR_PATH` before you go back.
 - **Two releases on one file.** Each can rebuild the indexes the other built, which is slow. A server on 0.8.1 or earlier does not notice, and can miss identifier matches until it restarts. Run one release at a time.
 - **Data the earlier release refreshes.** It stores only the fields it knows.
@@ -146,7 +153,7 @@ When you return to this release:
 
 ## Resource use
 
-The large sources are read as streams, so memory use does not grow with their size. The documents behind `eu_833`, `ca`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred`, 11 MB at most each, are read whole.
+The large sources are read as streams, so memory use does not grow with their size. The documents behind `eu_833`, `ca`, `ca_terror`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred`, 11 MB at most each, are read whole.
 
 | Source | Size |
 |:--|:--|

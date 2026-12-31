@@ -1,6 +1,6 @@
 # sanctions-screening-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 19:06:04
+Generated on: 2026-12-31 09:15:14
 
 ```text
 sanctions-screening-mcp-server/
@@ -181,6 +181,7 @@ sanctions-screening-mcp-server/
 │   ├── services/
 │   │   └── screening/
 │   │       ├── ca-ingest.ts
+│   │       ├── ca-terror-ingest.ts
 │   │       ├── candidate-pool.ts
 │   │       ├── country-codes.ts
 │   │       ├── cross-reference.ts
@@ -189,6 +190,7 @@ sanctions-screening-mcp-server/
 │   │       ├── designation-parties.ts
 │   │       ├── document-ingest.ts
 │   │       ├── dod-1260h-ingest.ts
+│   │       ├── eu-regulations.ts
 │   │       ├── eu833-ingest.ts
 │   │       ├── fincen-ingest.ts
 │   │       ├── fixtures.ts
@@ -258,6 +260,7 @@ sanctions-screening-mcp-server/
 │   ├── services/
 │   │   ├── _documents/
 │   │   │   ├── all.ts
+│   │   │   ├── ca_terror.ts
 │   │   │   ├── ca.ts
 │   │   │   ├── dhs_uflpa.ts
 │   │   │   ├── dod_1260h.ts
@@ -266,18 +269,21 @@ sanctions-screening-mcp-server/
 │   │   │   └── mdb_debarred.ts
 │   │   ├── _change-files.ts
 │   │   ├── _csl-fixture.ts
+│   │   ├── _eu-regulations.ts
 │   │   ├── _gleif-publication.ts
 │   │   ├── _harvests.ts
 │   │   ├── _helpers.ts
 │   │   ├── _linear-time.ts
 │   │   ├── _lookup-corpus.ts
 │   │   ├── ca-ingest.test.ts
+│   │   ├── ca-terror-ingest.test.ts
 │   │   ├── candidate-pool.test.ts
 │   │   ├── country-codes.test.ts
 │   │   ├── cross-reference.test.ts
 │   │   ├── csl-ingest.test.ts
 │   │   ├── document-ingest.test.ts
 │   │   ├── dod-1260h-ingest.test.ts
+│   │   ├── eu-regulations.test.ts
 │   │   ├── eu833-ingest.test.ts
 │   │   ├── fincen-ingest.test.ts
 │   │   ├── gleif-sync.test.ts

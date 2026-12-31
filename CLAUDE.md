@@ -13,7 +13,7 @@
 
 ## What This Server Is
 
-Screens names and identifiers against seventeen lists, and resolves companies through the GLEIF legal-entity registry, all from a local mirror. The lists are OFAC SDN and Consolidated; EU; UK; UN; BIS Entity, Denied Persons, Unverified, and Military End User; State ITAR Debarred and Nonproliferation Sanctions; EU Regulation 833/2014 (`eu_833`); Canada (`ca`); the UFLPA Entity List (`dhs_uflpa`); Section 1260H (`dod_1260h`); FinCEN special measures (`fincen_sm`); and development-bank debarments (`mdb_debarred`). `eu_833`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` are not asset freezes, so no text calls their entries sanctioned, or a debarment active. Both screens and the designation lookup also report entries OFAC has removed, apart from the listed ones. GLEIF supplies LEIs and accounting-consolidation parents and subsidiaries, never beneficial owners.
+Screens names and identifiers against eighteen lists, and resolves companies through the GLEIF legal-entity registry, all from a local mirror. The lists are OFAC SDN and Consolidated; EU; UK; UN; BIS Entity, Denied Persons, Unverified, and Military End User; State ITAR Debarred and Nonproliferation Sanctions; EU Regulation 833/2014 (`eu_833`); Canada (`ca`); Canada's Criminal Code terrorist entities (`ca_terror`); the UFLPA Entity List (`dhs_uflpa`); Section 1260H (`dod_1260h`); FinCEN special measures (`fincen_sm`); and development-bank debarments (`mdb_debarred`). `eu_833`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` are not asset freezes, so no text calls their entries sanctioned, or a debarment active. Both screens and the designation lookup also report entries OFAC has removed, apart from the listed ones. GLEIF supplies LEIs and the links between entities (accounting consolidation, fund management, fund structure, and head offices), never beneficial owners.
 
 `docs/design.md` records what was decided and why; `docs/mirror.md` covers loading, refreshing, and upgrading the data. Three things every edit preserves:
 
@@ -31,11 +31,12 @@ Specific to this server:
 - **Store what a list publishes, infer nothing.** CSL restrictions, notices, end dates, and provenance URLs are labeled `features`, never a legal status. A missing entity type stays `unknown`, and a provider's `id` is kept verbatim.
 - **A result says which of its lists are not current** (`harvestNotices` and `earlierParserNotices` in `source-harvest.ts`), and a miss never reads as a delisting.
 - **Dates mean what their field says.** `sanctionsAsOf` is the last local refresh in which every list harvested, `lastHarvestedAt` one list's own last harvest (or the saved file's modification time, clamped at read time, when harvested from a local `file:` copy and flagged by `fromLocalCopy`), and `publishedAt` the publisher's date on that document, not when the list changed. Absent means unknown, not stale.
-- **Ownership pages hold exactly `limit` records** (nodes, then edges, then boundaries), except the last. A cursor is bound to its query and topology, and one with a key the server did not write is invalid. `complete` covers loaded accounting-consolidation data only.
+- **Ownership pages hold exactly `limit` records** (nodes, then edges, then boundaries), except the last. A cursor is bound to its query and topology, and one with a key the server did not write is invalid. `complete` covers only the loaded GLEIF Level 2 links the trace was asked to follow. `includeFundLinks` is written to the output, a boundary, and a cursor only when it is `false`.
 - **Bump the version that makes stored data rebuild.** A parser change that fills a field left empty before appends to `PARSER_ADDITIONS` (`source-harvest.ts`). A change to the identifier table, classification, or key rules bumps `IDENTIFIER_STAMP_VERSION` (`identifier-index.ts`); one to the name index bumps `NAME_STAMP_VERSION` (`screening-service.ts`).
 - **A change to how OFAC change files are read** (`ofac-change-files.ts`) sets every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
 - **Removed entries never go in `designation` or `name`** (`ofac-removal-store.ts`): every release reads those as current listings. Say that OFAC removed an entry, never that a party was cleared.
-- **The six small documents are read whole** (`document-ingest.ts`): a reader fails the list, before it yields, on a layout it does not know. None publishes an entry ID, so `entryKey` makes one, and a change to it renames every entry.
+- **The seven small documents are read whole** (`document-ingest.ts`): a reader fails the list, before it yields, on a layout it does not know. `ca_terror` publishes an entry ID that lasts; the other six publish none, so `entryKey` makes one, and a change to it renames every entry.
+- **A harvest is handed what the list's last one recorded** (`PreviousHarvest` in `sanctions-ingest.ts`): `eu_833` fails when the newest text it finds is older than the stored one.
 - **A new `designation` column needs a migration that adds the column, then its index** (`schema.ts`). Listed in the spec's `indexes`, the index would fail to open a mirror an earlier release wrote. `name_fts` keeps its one-column shape, which earlier releases read after a rollback.
 - **Escape upstream text in `format()`**, with `escapeMarkdownInline`, never in the handler: `structuredContent` carries every string as published.
 
@@ -67,14 +68,14 @@ Read the closest existing file before you write a new one. Paths are under `src/
 
 - **LEIs and page limits go through `normalize-inputs.ts`:** `LeiInputSchema` with `canonicalLei()`, and `pageLimitSchema()` with `clampPageLimit()`. `SANCTIONS_NORMALIZE_INPUTS` changes the schema clients are shown, so a hand-written regex or `.max()` breaks one of its two settings. `sanctions_trace_ownership` is the exception: it clamps its own `limit` in both.
 - **`index.ts` imports the definitions inside `setup()`, not at the top.** That setting is read when a definition file loads, and `.env` is loaded just before `setup()`. A static import would ignore the user's setting.
-- **Text and schemas that several tools share live in `_shared.ts`:** the caveat, notice wording, validity, source licenses, and the sources payload. Change them there.
+- **Text and schemas that several tools share live in `_shared.ts`:** the caveat, notice wording, the identifier schema and validity, source licenses, and the sources payload. Change them there.
 - **A resource returns what its tool returns.** `sanctions://entity/{lei}` alone leaves something out, the sanctions cross-reference.
 - **Titles read `sanctions-screening-mcp-server: screen name`:** the repo name, then what the definition does.
 
 ### Settings
 
 - **A new variable** goes in `ServerConfigSchema` and in the name map passed to `parseEnvConfig`, which makes errors name the variable. Then add it to `.env.example`, the README table, and the manifests ([Bundling](#bundling)); a source address goes in the first two only. `SANCTIONS_INIT_SKIP_GLEIF` and `SANCTIONS_REFRESH_SKIP_GLEIF` are the exceptions: they are read where they are used, and only `1` turns them on.
-- **Every source has a URL override** in `ServerConfigSchema`. Those of `ca`, `dhs_uflpa`, `fincen_sm`, and `mdb_debarred` also take a `file:` address, which `sanctions_list_sources` reports as the publisher's own (`sourceUrls()`) alongside `fromLocalCopy: true` without exposing the path; refreshing over an unchanged copy (same `mtime` and SHA-256) fails that list. `eu_833` has a base URL, and the 1260H search only names the notices to fetch, so one saved file replaces neither.
+- **Every source has a URL override** in `ServerConfigSchema`. Those of `ca`, `ca_terror`, `dhs_uflpa`, `fincen_sm`, and `mdb_debarred` also take a `file:` address, which `sanctions_list_sources` reports as the publisher's own (`sourceUrls()`) alongside `fromLocalCopy: true` without exposing the path; refreshing over an unchanged copy (same `mtime` and SHA-256) fails that list. `eu_833` has a base URL, and the 1260H search only names the notices to fetch, so one saved file replaces neither.
 - **Booleans use `z.stringbool()`.** `z.coerce.boolean()` reads `"false"` as true.
 - **Call `getServerConfig()` from `setup()` or a command, never while a module loads.** A bad value then prints the framework's startup message instead of a stack trace.
 - **The default mirror path stays absolute.** The server and the `mirror` commands start in different directories and must find the same file. The Docker image sets its own path, on the volume.
@@ -138,7 +139,7 @@ src/
     # Matching names
     legal-forms.ts                  # Legal forms and their spellings, ship prefixes, country codes
     name-reading.ts                 # Splits a name into its own words, initials, and legal forms
-    name-scoring.ts                 # Compares a listed name with the query
+    name-scoring.ts                 # Compares a listed name with the query, and ranks the matches
     text-matching.ts                # Folding, tokens, sound keys, Jaro-Winkler
     candidate-pool.ts               # Which stored names an approximate search scores
     cross-reference.ts              # A GLEIF entity's names and numbers against the lists
@@ -148,7 +149,7 @@ src/
     identifier-index.ts             # The stored index and the version that rebuilds it
     labelled-number.ts              # Splits "INN: 7831000122" into label and number
     lei-checksum.ts                 # LEI check digits, checked after a miss
-    country-codes.ts                # Country names → ISO codes, for registration numbers
+    country-codes.ts                # Country names → ISO codes, and whether a listing is of a country
 
     # Reading designations
     designation-listing.ts          # The query behind sanctions_list_designations
@@ -160,7 +161,8 @@ src/
     sanctions-ingest.ts             # One reader per list
     csl-ingest.ts                   # The shared trade.gov download behind six lists
     document-ingest.ts              # What the lists read whole share: fetch, checks, entry keys
-    {eu833,ca,uflpa,dod-1260h,fincen,mdb}-ingest.ts  # Their readers, one each
+    {eu833,ca,ca-terror,uflpa,dod-1260h,fincen,mdb}-ingest.ts  # Their readers, one each
+    eu-regulations.ts               # EU regulations newer than the eu file
     html-page.ts, published-name.ts # Web-page trees; a company cell's names and subsidiaries
     ofac-change-files.ts            # Reads one change file for the entries it removes
     ofac-removals-sync.ts           # Loads the change-file archive

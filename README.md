@@ -29,7 +29,7 @@
 
 ## Overview
 
-Sanctions, export-control, and restricted-party screening over seventeen lists plus the GLEIF LEI registry, matched offline against a local mirror. Screen a name or identifier for potential watchlist hits, resolve a company to its Legal Entity Identifier (LEI), and trace its accounting-consolidation relationships. Ships the `sanctions-screening-guide` agent skill (`skill://sanctions-screening-guide/SKILL.md`), which covers confirming an identity, finishing an ownership trace, and reading an uncertain result.
+Sanctions, export-control, and restricted-party screening over eighteen lists plus the GLEIF LEI registry, matched offline against a local mirror. Screen a name or identifier for potential watchlist hits, resolve a company to its Legal Entity Identifier (LEI), and trace its GLEIF relationships: accounting consolidation, fund managers, umbrella and master funds, and head offices. Ships the `sanctions-screening-guide` agent skill (`skill://sanctions-screening-guide/SKILL.md`), which covers confirming an identity, finishing an ownership trace, and reading an uncertain result.
 
 | Source codes | Lists |
 |:---|:---|
@@ -39,6 +39,7 @@ Sanctions, export-control, and restricted-party screening over seventeen lists p
 | `state_dtc`, `state_acn` | State ITAR Debarred, Nonproliferation Sanctions |
 | `eu_833` | Parties named in EU Regulation 833/2014: export, port, transaction, capital-market, and broadcasting restrictions |
 | `ca` | Consolidated Canadian Autonomous Sanctions List |
+| `ca_terror` | Terrorist entities listed under Canada's Criminal Code |
 | `dhs_uflpa` | UFLPA Entity List (Homeland Security): import restriction |
 | `dod_1260h` | Section 1260H Chinese military companies (Defense): procurement restriction |
 | `fincen_sm` | FinCEN special measures, final and proposed: limits on US financial institutions |
@@ -56,9 +57,9 @@ The six BIS and State lists come from trade.gov's keyless Consolidated Screening
 | Tool | Description |
 |:---|:---|
 | `sanctions_screen_name` | Screen a person, company, vessel, or aircraft name against every loaded watchlist at once |
-| `sanctions_screen_identifier` | Look up an IMO number, SWIFT/BIC code, wallet address, or passport or national ID number exactly across every loaded watchlist |
+| `sanctions_screen_identifier` | Look up IMO numbers, SWIFT/BIC codes, wallet addresses, or passport or national ID numbers exactly across every loaded watchlist, one or up to 500 in a call |
 | `sanctions_get_designation` | Fetch the full record for one designation by source list and entry ID, published reference number, or (UK and EU) the UN reference number it implements |
-| `sanctions_list_designations` | Browse designations by source list, sanctioning program or regime, published identifier category, and/or designation date without needing a name or identifier value |
+| `sanctions_list_designations` | Browse designations by source list, sanctioning program or regime, published identifier category, and/or designation date without needing a name or identifier value, optionally with the listed identifiers of a category |
 | `sanctions_resolve_entity` | Resolve a company name, optionally within a jurisdiction, to ranked GLEIF LEI candidates |
 | `sanctions_get_entity` | Fetch the GLEIF Level 1 record for an LEI, with its entity status and successors and a sanctions cross-reference of its names, LEI, and registration number |
 | `sanctions_trace_ownership` | Trace an LEI's parents and children, optionally cross-referencing every entity in the graph |
@@ -85,7 +86,7 @@ All three are also reachable through the tools, for clients that don't surface r
 ### `sanctions_screen_name` <sub>tool</sub>
 
 - One `name` in any script, up to 64 words and 1,024 characters. `sources` and `entityType` narrow the search; an entry whose list gives no type is always included. `entityType` also decides whether two separate letters are an acronym or a person's initials: set `organization` for a company typed as `B.P. Kwinana`. Up to 100 hits per page
-- `matchMode: "strict"` (the default) finds the exact name, then names holding every word, with spellings of one legal form treated as equal (`Ltd` and `Limited`). It also returns approximate matches from lists where it finds nothing. `"fuzzy"` looks for approximate matches on every list
+- `matchMode: "strict"` (the default) finds the exact name, then names holding every word, with spellings of one legal form treated as equal (`Ltd` and `Limited`). It also returns approximate matches from lists where it finds nothing. When it finds a company, those can include an organization listed by a shorter name inside the query (`Sberbank` for `Sberbank of Russia`). `"fuzzy"` looks for approximate matches on every list
 - Each hit names its list, program, designation date, the listed name that matched, and a `matchType` of `exact`, `strong`, or `approximate`. Approximate hits add the raw similarity `score` (0–1) and `queryTokenCoverage`, how many words of the query the match explains. `totalAvailableBasis: "lower_bound"` means more matches may exist
 - `ofacRemovals` holds entries OFAC has removed since 26 September 2022 that match `exact` or `strong`, never approximately, apart from `hits`: at most `limit`, on the first page, with `ofacRemovalsTotal`. A removal is not a clearance
 
@@ -93,17 +94,18 @@ All three are also reachable through the tools, for clients that don't surface r
 
 ### `sanctions_screen_identifier` <sub>tool</sub>
 
-- One `value` as you hold it: an IMO number, SWIFT/BIC code, wallet address, passport, national ID, or any other number a list publishes. A label beside it is fine (`INN: 7831000122`). `type` limits the search to one category; leave it at `any` for tax and registration numbers, which have none
-- Matches are exact once spacing, case, and punctuation are set aside, and never approximate. A branch's SWIFT/BIC code finds its institution. A number a list prints only in its remarks is not found
-- Returns every matching designation, unpaged, with the identifiers that matched as the list publishes them, including any mark that a document is fraudulent, expired, or revoked (`validity`)
+- One `value` as you hold it, or up to 500 in `values`, or both: an IMO number, SWIFT/BIC code, wallet address, passport, national ID, or any other number a list publishes. A label beside it is fine (`INN: 7831000122`). `type` limits the search to one category; leave it at `any` for tax and registration numbers, which have none
+- Matches are exact once spacing, case, and punctuation are set aside, and never approximate. A branch's SWIFT/BIC code finds its institution. A number a list prints only in its remarks, or in a note on another identifier, is not found
+- Returns every matching designation, unpaged, with the identifiers that matched as the list publishes them, including any mark that a document is fraudulent, expired, or revoked (`validity`) and the list's own `note` on it
+- With `values`, each hit names the values it matched in `matchedValues`. `unmatchedValues` lists those no listed designation matched and `unsearchableValues` those with nothing to compare. A miss is not a clearance
 - Entries OFAC has removed that published the identifier come back in `ofacRemovals`, apart from the hits
 
 ---
 
 ### `sanctions_get_designation` <sub>tool</sub>
 
-- `source` plus `entryId`, which takes the entry ID from a hit, the list's own reference number (UN `QDe.004`, EU `EU.27.28`, UK `14196`), or, on `uk` and `eu`, the UN reference number the entry implements. An unknown ID fails as `designation_not_found`, with `data.removal` for an entry OFAC has removed, and a reference two entries share as `reference_ambiguous`. On every list but `ofac_*`, `eu`, `uk`, and `un`, an entry ID can change when the record is edited
-- Returns aliases, identifiers, addresses, birth details, nationalities, program, legal basis, dates, remarks, and what only some lists publish, such as a vessel's flag or the UK statement of reasons. The server does not read every published field, so a missing one does not show the list left it out
+- `source` plus `entryId`, which takes the entry ID from a hit, the list's own reference number (UN `QDe.004`, EU `EU.27.28`, UK `14196`), or, on `uk` and `eu`, the UN reference number the entry implements. An unknown ID fails as `designation_not_found`, with `data.removal` for an entry OFAC has removed, and a reference two entries share as `reference_ambiguous`. On every list but `ofac_*`, `eu`, `uk`, `un`, and `ca_terror`, an entry ID can change when the record is edited
+- Returns aliases, identifiers and the list's notes on them, addresses, birth details, nationalities, program, legal basis, dates, remarks (on OFAC, its comment on the party), and what only some lists publish, such as a vessel's flag, a UK or UN title, a UK position or entity type, or the UK statement of reasons. The server does not read every published field, so a missing one does not show the list left it out
 - OFAC entries add `relationships`, their links to other OFAC parties, up to 100 per page
 
 ---
@@ -113,6 +115,7 @@ All three are also reachable through the tools, for clients that don't surface r
 - Optional filters: `sources`, `program`, `identifierType`, and `designatedFrom` / `designatedTo`. Up to 100 designations per page
 - `program` takes one whole published program, such as `RUSSIA-EO14024`. Part of a name matches nothing, but the `notice` then lists the programs that contain it. Where the text is one list's whole program, only that list's entries match, and the `notice` lists the longer ones: `Russia` is Canada's program, `RUSSIA-EO14024` OFAC's. Five of the six BIS and State lists publish no program. What `program` holds differs by list: on `fincen_sm` it is the stage of the rulemaking, not whether the measure is in effect
 - The date filters use the designation date, which can be earlier than the day the list published the entry. Undated entries are left out and counted in the `notice`
+- `includeIdentifiers`, with `identifierType`, returns each entry's identifiers in that category, all of them. One entry can hold over 100 wallet addresses, so a lower `limit` gives smaller pages
 
 ---
 
@@ -127,22 +130,23 @@ All three are also reachable through the tools, for clients that don't surface r
 ### `sanctions_get_entity` <sub>tool</sub>
 
 - One 20-character `lei`. Returns names, addresses, jurisdiction, registration number, the status of both the LEI and the company, and the `successors` that took over a retired or merged one. A mistyped LEI fails as `invalid_lei_checksum`, an unknown one as `lei_not_found`
-- `sanctionsHits` checks the company's names (strict matching only), LEI, and registration number against every list, up to 25 hits, and `matchedOn` says which of them produced each hit
+- `sanctionsHits` checks the company's names (strict matching only), LEI, and registration number against every list, up to 25 hits, and `matchedOn` says which of them produced each hit. A listing in the company's own country that leaves out the legal form counts as `strong`
 - `screeningStatus: "not_ready"` means the sanctions lists are not loaded, so nothing was checked
 
 ---
 
 ### `sanctions_trace_ownership` <sub>tool</sub>
 
-- An `lei`, a `direction` (`parents`, `children`, or the default `both`), and a `depth` of 1–5 (default 3). `screenNodes: true` checks each company as `sanctions_get_entity` does, up to 10 hits each
+- An `lei`, a `direction` (`parents`, `children`, or the default `both`), and a `depth` of 1–5 (default 3). `screenNodes: true` checks each entity as `sanctions_get_entity` does, up to 10 hits each. `includeFundLinks: false` leaves out the links between a fund and its manager, umbrella fund, or master fund, for a group whose funds bury its subsidiaries
 - Up to 100 records per page, continued with `nextCursor`. `boundaries` lists the branches the trace stopped at, each with the inputs for a new trace that picks it up
-- GLEIF records which company consolidates another's accounts. It does not name beneficial owners. When a company reports no parent, `parentStatus` gives its stated reason, such as `NATURAL_PERSONS`
+- `relationshipType` on each link says what the parent is: a company that consolidates the child's accounts, a fund's manager, umbrella fund, or master fund, or a branch's head office. No link names an owner. `parentStatus` covers consolidation alone: when a company reports no parent, it gives the stated reason, such as `NATURAL_PERSONS`
 
 ---
 
 ### `sanctions_list_sources` <sub>tool</sub>
 
 - No input. Returns each list's record count, source URL, license, `lastHarvestedAt` (when this server last loaded it, or the file's modification time clamped at read time when `fromLocalCopy` is true), and `publishedAt` (the publisher's date on the file, which can move when nothing in the list changed). `ofacRemovals` gives the dates the removal records cover and the change files not read yet
+- On `eu`, `newerRegulations` gives when the EU sanctions regulations published after the list's file were last looked up (`checkedAt`), and each one's `number`, `publishedOn`, and EUR-Lex `url`
 - Works before any data is loaded: `sanctionsReady` and `leiReady` say what can be searched, and `lastRefresh` appears while a refresh is running or after one failed
 
 ---
@@ -171,7 +175,7 @@ All three are also reachable through the tools, for clients that don't surface r
 ### `sanctions_vet_counterparty` <sub>prompt</sub>
 
 - Arguments: `name` required; `jurisdiction` optional, as in `sanctions_resolve_entity`
-- Returns one user message that walks through the whole check: screen the name, find and confirm the LEI, trace and screen its parents and subsidiaries, open each candidate's record, and write a summary that reports every match as something to verify
+- Returns one user message that walks through the whole check: screen the name, find and confirm the LEI, trace it and screen every entity in the graph, open each candidate's record, and write a summary that reports every match as something to verify
 
 ## Features
 
@@ -235,8 +239,9 @@ Every source is keyless, so nothing here is required.
 | `SANCTIONS_NORMALIZE_INPUTS` | Accept lowercase LEIs and reduce oversized page limits to the maximum. `false` rejects both, though `sanctions_trace_ownership` always reduces its `limit`. | `true` |
 | `OFAC_SDN_URL`, `OFAC_CONSOLIDATED_URL`, `EU_FSF_URL`, `UK_SANCTIONS_URL`, `UN_SC_URL` | Download URL of one list's XML file. | the publisher's URL |
 | `CSL_URL` | Download URL of the trade.gov file that holds all six BIS and State lists. | the publisher's URL |
-| `EU_PUBLICATIONS_BASE_URL` | Base URL of the EU Publications Office, for the text of Regulation 833/2014 (`eu_833`). | `https://publications.europa.eu` |
+| `EU_PUBLICATIONS_BASE_URL` | Base URL of the EU Publications Office, for the text of Regulation 833/2014 (`eu_833`) and the EU sanctions regulations newer than the `eu` file. | `https://publications.europa.eu` |
 | `CA_SANCTIONS_URL` | Download URL of Canada's XML file (`ca`). | the publisher's URL |
+| `CA_TERROR_URL` | Download URL of the regulation that lists terrorist entities (`ca_terror`). | the publisher's URL |
 | `DHS_UFLPA_URL` | URL of the UFLPA Entity List page. | the publisher's URL |
 | `DOD_1260H_URL` | Federal Register API search URL for the section 1260H notices. | the publisher's URL |
 | `FINCEN_SM_URL` | URL of the FinCEN special measures page. | the publisher's URL |
@@ -252,7 +257,7 @@ Every source is keyless, so nothing here is required.
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
-`CA_SANCTIONS_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` also take the `file:` address of a saved copy, for restricted networks or proxies. For a local copy, `lastHarvestedAt` is the file's modification time (clamped at read time), `sanctions_list_sources` sets `fromLocalCopy: true` (`(from a local copy)` in formatted output, cleared on an HTTP harvest), and `mirror verify` prints `(local copy)`; no file path is ever exposed. Replace the copy before each refresh: refreshing over an unchanged file (same modification time and SHA-256) fails that list without changing its stored entries, holds `sanctionsAsOf`, and emits the `behind` notice on screens and lookups until the file is replaced or switched back to HTTP.
+`CA_SANCTIONS_URL`, `CA_TERROR_URL`, `DHS_UFLPA_URL`, `FINCEN_SM_URL`, and `MDB_DEBARRED_URL` also take the `file:` address of a saved copy, for restricted networks or proxies. For a local copy, `lastHarvestedAt` is the file's modification time (clamped at read time), `sanctions_list_sources` sets `fromLocalCopy: true` (`(from a local copy)` in formatted output, cleared on an HTTP harvest), and `mirror verify` prints `(local copy)`; no file path is ever exposed. Replace the copy before each refresh: refreshing over an unchanged file (same modification time and SHA-256) fails that list without changing its stored entries, holds `sanctionsAsOf`, and emits the `behind` notice on screens and lookups until the file is replaced or switched back to HTTP.
 
 See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
 
@@ -272,7 +277,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 |:---|:---|
 | `mirror init` | Download and index the lists and OFAC's removals, then GLEIF. An interrupted run starts over, except the removals, which resume |
 | `mirror refresh` | Reload the lists, read what OFAC has removed since, then apply GLEIF's changes since the last load |
-| `mirror verify` | Report what is loaded, how many records, and how current each list is |
+| `mirror verify` | Report what is loaded, how many records, and how current each list is. On `eu`, also the newer EU regulations known and when they were looked up |
 | `mirror seed` | Load a few invented records for a smoke test. Refuses a database that holds real data |
 
 | Install | How to run one |
@@ -283,7 +288,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 The commands and the server read the same `SANCTIONS_MIRROR_PATH`, so they find the same files from any directory. An HTTP server refreshes itself on `SANCTIONS_REFRESH_CRON`. A stdio server does not, so schedule `mirror refresh` yourself, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you never loaded GLEIF.
 
-If a list fails to download, the rest still load and the command exits 1. After a first load, nothing can be screened until the OFAC, EU, UK, UN, BIS, and State lists have all loaded; a failure on one of the other six does not block screening, and results name the list that was not searched. Run `mirror refresh` to retry, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF.
+If a list fails to download, the rest still load and the command exits 1. After a first load, nothing can be screened until the OFAC, EU, UK, UN, BIS, and State lists have all loaded; a failure on one of the other seven does not block screening, and results name the list that was not searched. Run `mirror refresh` to retry, with `SANCTIONS_REFRESH_SKIP_GLEIF=1` if you skipped GLEIF.
 
 After upgrading the server, run `mirror refresh` once so the stored records gain any fields the new version reads. [docs/mirror.md](./docs/mirror.md) covers older versions, failed sources, rollbacks, and disk use.
 
@@ -363,6 +368,7 @@ The server redistributes open data from these sources:
 | UN Security Council Consolidated List | United Nations Security Council | Freely redistributable |
 | Regulation (EU) No 833/2014, consolidated text | European Union | [CC BY 4.0](https://eur-lex.europa.eu/content/legal-notice/legal-notice.html): © European Union, https://eur-lex.europa.eu. This server divided the annexes into entries. Only the Official Journal of the European Union is authentic |
 | Consolidated Canadian Autonomous Sanctions List | Global Affairs Canada | [Open Government Licence – Canada](https://open.canada.ca/en/open-government-licence-canada): Contains information licensed under the Open Government Licence – Canada. |
+| Regulations Establishing a List of Entities (SOR/2002-284) | Department of Justice Canada | [Open Government Licence – Canada](https://open.canada.ca/en/open-government-licence-canada): Contains information licensed under the Open Government Licence – Canada. |
 | UFLPA Entity List | US Department of Homeland Security | US Government public domain |
 | Section 1260H notices | US Department of Defense, in the Federal Register | US Government public domain |
 | FinCEN special measures | Financial Crimes Enforcement Network | US Government public domain |
