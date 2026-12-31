@@ -10,6 +10,7 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SOURCE_URLS, getServerConfig } from '@/config/server-config.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
+import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { buildDod1260hIngester } from '@/services/screening/dod-1260h-ingest.js';
 import type { NormalizedDesignation } from '@/services/screening/types.js';
 import { parseXmlInOrder } from '@/services/screening/xml.js';
@@ -159,7 +160,7 @@ const WUXI = file(
   MANDARIN,
 );
 const NOVOGENE = removal('2026-25537', '2026-12-16', 'Novogene Co., Ltd. (Novogene)');
-/** Every notice since June 2026. */
+/** The June list and its removals through December 16, 2026. */
 const CURRENT = [NOVOGENE, WUXI, JUNE];
 
 afterEach(() => vi.unstubAllGlobals());
@@ -567,6 +568,183 @@ describe('a later removal', () => {
     expect(error).toBeUndefined();
     return [...before].filter((id) => !entries.has(id));
   };
+
+  const heading = '<HD SOURCE="HD1">Baidu, Inc. (Baidu)</HD>';
+  const decision = bullet(
+    'The Deputy Secretary of Defense has determined that Baidu should be removed.',
+  );
+
+  it('accepts a short name introduced by the removal itself', async () => {
+    const notice = file(
+      '2027-00100',
+      '2027-01-20',
+      REMOVAL,
+      DELISTS,
+      '<HD>RoboSense Technology Co., Ltd. (RST)</HD>',
+      bullet('RST should be removed.'),
+      MANDARIN,
+    );
+    expect(await removedBy(notice)).toEqual(['robosense-technology-co-ltd']);
+  });
+
+  it.each(['HD', 'P'])('rejects a %s removal with a conflicting alias', async (tag) => {
+    const notice = file(
+      '2027-00100',
+      '2027-01-20',
+      REMOVAL,
+      DELISTS,
+      `<${tag}>RoboSense Technology Co., Ltd. (Baidu)</${tag}>`,
+      decision,
+      MANDARIN,
+    );
+    const { entries, error } = await harvest([notice, JUNE]);
+    expect(entries.size).toBe(0);
+    expect(error).toMatchObject(failure(/matches 2 listed companies/));
+  });
+
+  it('rejects a second removal decision under the same heading', async () => {
+    const notice = file(
+      '2027-00100',
+      '2027-01-20',
+      REMOVAL,
+      DELISTS,
+      heading,
+      decision,
+      bullet('The Deputy Secretary of Defense has determined that CATL should be removed.'),
+      MANDARIN,
+    );
+    const { entries, error } = await harvest([notice, JUNE]);
+    expect(entries.size).toBe(0);
+    expect(error).toMatchObject(failure(/where its list should go on or end/));
+  });
+
+  it('ends a removal at a reconsideration heading', async () => {
+    const notice = file(
+      '2027-00100',
+      '2027-01-20',
+      REMOVAL,
+      DELISTS,
+      fp('Baidu, Inc.'),
+      '<HD SOURCE="HD1">Reconsideration Process</HD>',
+      '<P>Requests for reconsideration may be submitted in writing.</P>',
+    );
+    expect(await removedBy(notice)).toEqual(['baidu-inc']);
+  });
+
+  it.each([
+    ['no bullet', heading],
+    ['no determination', `${heading}${bullet('Baidu remains on the list.')}`],
+    [
+      'a different company',
+      `${heading}${bullet('The Deputy Secretary of Defense has determined that CATL should be removed.')}`,
+    ],
+    ['a longer name', `${heading}${bullet('Baidu Research should be removed.')}`],
+    ['an unknown heading', `<HD>Further Information</HD>${decision}`],
+    ['a bullet after a closing heading', `<HD>Reconsideration Process</HD>${decision}`],
+  ])('rejects a removal heading with %s before yielding anything', async (_label, block) => {
+    const notice = file(
+      '2027-00100',
+      '2027-01-20',
+      REMOVAL,
+      DELISTS,
+      fp('Novogene'),
+      block,
+      MANDARIN,
+    );
+    const { entries, error } = await harvest([notice, JUNE]);
+    expect(entries.size).toBe(0);
+    expect(error).toMatchObject(failure(/has .* (?:where its list|after its list)/));
+  });
+
+  it('does not treat a removal heading as an addition', async () => {
+    const { error, entries } = await harvest([
+      addition('2027-00100', '2027-01-20', heading, decision),
+      JUNE,
+    ]);
+    expect(entries.size).toBe(0);
+    expect(error).toMatchObject(failure(/has a HD paragraph/));
+  });
+
+  it('applies the December 29 removal after the two earlier notices', async () => {
+    const company = 'ChangXin Memory Technologies, Inc. (CXMT)';
+    const annual = june(BAIDU, `${BAIDU}${fp(company)}`);
+    const notice = file(
+      '2026-26493',
+      '2026-12-29',
+      REMOVAL,
+      DELISTS,
+      `<HD SOURCE="HD1">${company}</HD>`,
+      bullet(
+        'The Deputy Secretary of Defense has determined that CXMT should be removed from the most recent Section 1260H List that was announced in the <E T="04">Federal Register</E> on June 10, 2026.',
+      ),
+      MANDARIN,
+    );
+    const prior = await harvest([NOVOGENE, WUXI, annual]);
+    const id = 'changxin-memory-technologies-inc';
+    expect(names(prior.entries.get(id))).toEqual([
+      'ChangXin Memory Technologies, Inc.',
+      'aka CXMT',
+    ]);
+    const { entries, error, report } = await harvest([notice, NOVOGENE, WUXI, annual]);
+    expect(error).toBeUndefined();
+    expect(report.publishedAt).toBe('2026-12-29');
+    expect([...entries.keys()]).toEqual([...prior.entries.keys()].filter((key) => key !== id));
+
+    const { service, cleanup } = await emptyGlobalService();
+    try {
+      await service.ingestDesignations([...entries.values()]);
+      await service.rebuildSearchIndexes(harvested(DAY_1));
+      await service.markSanctionsReady(entries.size);
+      for (const name of ['ChangXin Memory Technologies, Inc.', 'CXMT']) {
+        const result = await runToolContract(screenNameTool, { name, sources: ['dod_1260h'] });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ hits: [], hasMore: false });
+        expect(result.content).toContainEqual(
+          expect.objectContaining({
+            type: 'text',
+            text: expect.stringContaining('No potential matches found.'),
+          }),
+        );
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('recognizes a previous removal in the annual list when a later notice repeats it', async () => {
+    const annual = june(
+      DROPS,
+      `${DROPS}<HD>Prior Company Limited (PCL)</HD>${bullet('PCL should be removed.')}`,
+    );
+    const { entries, error } = await harvest([later('Prior Company Limited'), annual]);
+    expect(error).toBeUndefined();
+    expect(entries.has('baidu-inc')).toBe(true);
+  });
+
+  it('reads mixed removal cells, matching the full name or an alias', async () => {
+    const notice = file(
+      '2027-00100',
+      '2027-01-20',
+      REMOVAL,
+      DELISTS,
+      heading,
+      decision,
+      fp('Novogene Co., Ltd.'),
+      '<P>WuXi AppTec Co., Ltd. (WuXi AppTec)</P>',
+      bullet('The Deputy Secretary of War has determined that WuXi AppTec should be removed.'),
+      '<HD>RoboSense Technology Co., Ltd.</HD>',
+      bullet(
+        'The Deputy Secretary of War has determined that RoboSense Technology Co., Ltd. should be removed.',
+      ),
+      MANDARIN,
+    );
+    expect((await removedBy(notice)).sort()).toEqual([
+      'baidu-inc',
+      'novogene-company-limited',
+      'robosense-technology-co-ltd',
+      'wuxi-apptec-co-ltd',
+    ]);
+  });
 
   it.each<[string, string[], string[]]>([
     ['another spelling of its legal form', ['Baidu Incorporated'], ['baidu-inc']],

@@ -249,30 +249,50 @@ function isClosing({ tag, text }: Paragraph): boolean {
 }
 
 /**
- * True for a plain paragraph that lists a company, as one of the June 2026 list does.
- * The bullet under it tells it from prose, since each opens with the company's name.
+ * A plain company paragraph precedes a bullet opening with its name. In a removal
+ * notice the name can instead be a heading and the bullet a determination naming
+ * the company by its short name (Federal Register 2026-26493).
  */
-function isPlainCompany({ tag, text }: Paragraph, next: Paragraph | undefined): boolean {
-  if (tag !== 'P' || next?.tag !== 'P' || !BULLET.test(next.text)) return false;
+function isBulletedCompany(
+  paragraph: Paragraph,
+  next: Paragraph | undefined,
+  kind: NoticeKind,
+): boolean {
+  const { tag, text } = paragraph;
+  if (tag !== 'P' && !(kind === 'removal' && tag === 'HD')) return false;
+  if (next?.tag !== 'P' || !BULLET.test(next.text) || isClosing(paragraph)) return false;
   const { aliases, name } = readNameCell(text);
   const bullet = `${fold(next.text)} `;
-  return [name, ...aliases.map((alias) => alias.name)].some((known) =>
-    bullet.startsWith(`${fold(known)} `),
+  const decision = bullet.replace(
+    /^the deputy secretary of (?:defense|war) has determined that /u,
+    '',
   );
+  return [name, ...aliases.map((alias) => alias.name)].some((known) => {
+    const subject = fold(known);
+    return (
+      (tag === 'P' && bullet.startsWith(`${subject} `)) ||
+      (kind === 'removal' && decision.startsWith(`${subject} should be removed `))
+    );
+  });
 }
 
 /** The companies from `at` on, and where they end. */
 function readCells(
   paragraphs: readonly Paragraph[],
   at: number,
+  kind: NoticeKind,
 ): { cells: ListedCell[]; end: number } {
   const cells: ListedCell[] = [];
   let end = at;
   for (let next = paragraphs[end]; next; next = paragraphs[++end]) {
     const last = cells.at(-1);
     if (next.tag === 'P' && BULLET.test(next.text) && last) {
+      // A second determination needs its own company cell or the other company could stay listed.
+      if (kind === 'removal' && last.bullets.length && /\bshould be removed\b/iu.test(next.text)) {
+        break;
+      }
       last.bullets.push(next.text.replace(BULLET, ''));
-    } else if (next.tag === 'FP' || isPlainCompany(next, paragraphs[end + 1])) {
+    } else if (next.tag === 'FP' || isBulletedCompany(next, paragraphs[end + 1], kind)) {
       cells.push({ bullets: [], cell: next.text });
     } else break;
   }
@@ -309,13 +329,13 @@ function readCompanies(
   if (start < 0) {
     throw layoutChanged(SOURCE, `notice ${number} does not introduce the companies it is about.`);
   }
-  const { cells, end } = readCells(paragraphs, start + 1);
+  const { cells, end } = readCells(paragraphs, start + 1, kind);
   let after = end;
   let dropped: ListedCell[] = [];
   if (kind === 'annual') {
     if (SUBSIDIARIES_NOTE.test(paragraphs[after]?.text ?? '')) after++;
     if (isIntro(paragraphs[after], REMOVAL_INTRO)) {
-      ({ cells: dropped, end: after } = readCells(paragraphs, after + 1));
+      ({ cells: dropped, end: after } = readCells(paragraphs, after + 1, 'removal'));
     }
   }
   const next = paragraphs[after];
@@ -523,19 +543,15 @@ function companiesRemoved(
 }
 
 /**
- * The listed companies that a removal names: by its name, else by a name the list
- * gives beside another, else by its short name. The first that finds any decides.
+ * A removal can introduce a new short name, but one already on the list must
+ * agree with the full name. Return every distinct match for the ambiguity check.
  */
 function findListed(listed: CompanyList['listed'], { aliases, name }: CellReading): string[] {
-  const byName = namedAs(listed, name);
-  if (byName.length > 0) return byName;
-  const byOtherName = alsoNamed(listed, name);
-  if (byOtherName.length > 0) return byOtherName;
   return [
     ...new Set(
-      aliases.flatMap((alias) => [
-        ...namedAs(listed, alias.name),
-        ...alsoNamed(listed, alias.name),
+      [name, ...aliases.map((alias) => alias.name)].flatMap((candidate) => [
+        ...namedAs(listed, candidate),
+        ...alsoNamed(listed, candidate),
       ]),
     ),
   ];
