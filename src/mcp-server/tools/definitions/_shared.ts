@@ -182,19 +182,14 @@ function removalCoverageNotices(coverage: RemovalCoverage): string[] {
 /**
  * What a screen over an OFAC list says of OFAC's removals, after its other notices:
  * how to read the group when it holds one, what the records cannot show, and, when
- * something was `unfound`, which removals were never looked for. One search is
- * unfound when no listed entry `matched` exactly and no removal did; a search for
- * several values says itself whether one of them was. `removals` is undefined where
- * none were looked for: on a later page, or with no records loaded.
+ * something searched for is `unfound`, matched exactly by no listed entry and by no
+ * removal, which removals were never looked for. `removals` is undefined where none
+ * were looked for: on a later page, or with no records loaded.
  */
 export function removalNotices(
   coverage: RemovalCoverage,
   screened: 'identifier' | 'name',
-  {
-    matched,
-    removals,
-    unfound = !matched && !removals,
-  }: { matched: boolean; removals: number | undefined; unfound?: boolean },
+  { removals, unfound }: { removals: number | undefined; unfound: boolean },
 ): string[] {
   const said = [
     ...(removals
@@ -547,7 +542,7 @@ export const ScreenedInputSchema = z
   .describe('One value of the entity the cross-reference screened.');
 
 /** An identifier's `validity`, on every surface that returns a designation's identifiers. */
-export const ValiditySchema = z
+const ValiditySchema = z
   .string()
   .optional()
   .describe(

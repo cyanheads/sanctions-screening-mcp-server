@@ -307,7 +307,6 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
       ...earlierParserNotices(harvestStates, 'identifiers'),
       ...(removalCoverage
         ? removalNotices(removalCoverage, 'identifier', {
-            matched: unmatched.length === 0,
             removals: removals?.length,
             unfound: unmatched.some((one) => !removed.has(one)),
           })

@@ -387,8 +387,8 @@ export const screenNameTool = tool('sanctions_screen_name', {
       ),
       ...(removalCoverage
         ? removalNotices(removalCoverage, 'name', {
-            matched: result.hits.some((hit) => hit.matchType !== 'approximate'),
             removals: removed?.total,
+            unfound: !removed?.total && result.hits.every((hit) => hit.matchType === 'approximate'),
           })
         : []),
     );
