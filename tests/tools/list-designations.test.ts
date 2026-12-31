@@ -284,15 +284,16 @@ describe('sanctions_list_designations (seeded + custom corpus)', () => {
       .get();
     expect(index?.name).toBe('idx_identifier_category');
 
+    // The plan of the statement the tool runs, not of a copy of it.
+    const prepared = vi.spyOn(raw, 'prepare');
+    await list({ identifierType: 'digital_currency_address' });
+    const listing = prepared.mock.calls
+      .map(([sql]) => sql)
+      .filter((sql) => sql.includes('GROUP BY i.designation_id'));
+    prepared.mockRestore();
+    expect(listing).toHaveLength(1);
     const plan = raw
-      .prepare<{ detail: string }>(
-        `EXPLAIN QUERY PLAN
-         SELECT d.source, d.source_entry_id, d.program
-         FROM designation_identifier i
-         JOIN designation d ON d.id = i.designation_id
-         WHERE i.category = ?
-         GROUP BY i.designation_id`,
-      )
+      .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${listing[0]}`)
       .all('digital_currency_address');
     const details = plan.map((row) => row.detail).join('\n');
     expect(details).toContain('idx_identifier_category');

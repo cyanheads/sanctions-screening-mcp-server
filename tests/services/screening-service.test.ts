@@ -4051,6 +4051,20 @@ describe('a completion keeps a company whose whole name is in the query', () => 
       'un:NAT-3 approximate 1/3 ООО Зелван',
     ]);
   });
+
+  it('after a romanized name that holds the whole query, whatever its own coverage says', async () => {
+    await svc.ingestDesignations([
+      listed('eu', 'INI-1', 'И. Р. Сандров Групп', 'organization'),
+      // Its two initials read as one pair, so it covers two of the four words by itself.
+      listed('eu', 'INI-2', 'I. R. Sandrov Grupp', 'organization'),
+      listed('un', 'INI-3', 'ООО Сандров', 'organization'),
+    ]);
+    expect(rows((await screen('И. Р. Сандров Групп')).hits)).toEqual([
+      'eu:INI-1 exact И. Р. Сандров Групп',
+      'eu:INI-2 approximate 2/4 I. R. Sandrov Grupp',
+      'un:INI-3 approximate 1/4 ООО Сандров',
+    ]);
+  });
 });
 
 describe('per-list completion of a name in another script (issue #87)', () => {

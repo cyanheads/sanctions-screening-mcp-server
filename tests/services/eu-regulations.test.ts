@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_SOURCE_URLS } from '@/config/server-config.js';
+import { DEFAULT_SOURCE_URLS, resetServerConfig } from '@/config/server-config.js';
 import {
   checkRegulations,
   countsAsNewer,
@@ -161,6 +161,39 @@ describe('checkRegulations', () => {
     ]);
   });
 
+  it('posts one query to the configured address, by publication day and for English titles', async () => {
+    vi.stubEnv('EU_PUBLICATIONS_BASE_URL', 'https://mirror.test/eu/');
+    resetServerConfig();
+    const requests: { init: RequestInit; url: string }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      requests.push({ init, url });
+      return new Response(answerOf([]));
+    });
+    try {
+      await found(undefined, { fileDate: '2026-12-29' });
+    } finally {
+      vi.unstubAllEnvs();
+      resetServerConfig();
+    }
+    expect(requests).toHaveLength(1);
+    const [{ init, url } = {} as (typeof requests)[number]] = requests;
+    expect(url).toBe('https://mirror.test/eu/webapi/rdf/sparql');
+    expect(init).toMatchObject({
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        Accept: 'application/sparql-results+json',
+        'User-Agent': 'sanctions-screening-mcp-server',
+      },
+    });
+    expect([...(init.body as URLSearchParams)]).toEqual([
+      [
+        'query',
+        'PREFIX cdm: <http://publications.europa.eu/ontology/cdm#> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT DISTINCT ?celex ?published ?title WHERE { VALUES ?published { "2026-12-30"^^xsd:date "2026-12-31"^^xsd:date } ?act cdm:official-journal-act_date_publication ?published ; cdm:resource_legal_id_celex ?celex . ?text cdm:expression_belongs_to_work ?act ; cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> ; cdm:expression_title ?title . }',
+      ],
+    ]);
+  });
+
   it('reads the day a file prints, not the one it is in UTC', async () => {
     serveActs([]);
     // 23:30 UTC on 28 December.
@@ -235,7 +268,8 @@ describe('checkRegulations', () => {
   });
 
   describe('when the look-up fails', () => {
-    const held = checkOf(COUNTED.slice(0, 1), '2026-12-30T04:00:00.000Z');
+    /** Made anew each time: a failed look-up hands back the very object it was given. */
+    const held = () => checkOf(COUNTED.slice(0, 1), '2026-12-30T04:00:00.000Z');
 
     it.each<[string, () => Response, number]>([
       ['a server error', () => new Response('down', { status: 503 }), 2],
@@ -251,7 +285,7 @@ describe('checkRegulations', () => {
       ['no act of any kind in fifteen days', () => new Response(answerOf([])), 1],
     ])('%s leaves what was held, and its time', async (_label, respond, requests) => {
       serve(respond);
-      expect(await found(held)).toEqual(held);
+      expect(await found(held())).toEqual(held());
       expect(asked).toHaveLength(requests);
       expect(await found(undefined)).toBeUndefined();
     });
@@ -260,7 +294,7 @@ describe('checkRegulations', () => {
       serve((request) =>
         request === 1 ? new Response('down', { status: 503 }) : new Response(answerOf(COUNTED)),
       );
-      expect((await found(held))?.regulations).toHaveLength(8);
+      expect((await found(held()))?.regulations).toHaveLength(8);
       expect(asked).toHaveLength(2);
     });
 
@@ -280,7 +314,7 @@ describe('checkRegulations', () => {
           });
         },
       );
-      expect(await found(held)).toEqual(held);
+      expect(await found(held())).toEqual(held());
       expect(asked).toHaveLength(2);
       expect(ended).toHaveBeenCalledExactlyOnceWith(30_000);
     });
@@ -291,7 +325,7 @@ describe('checkRegulations', () => {
         controller.abort(new Error('stopped by the caller'));
         return Promise.reject(signal.reason);
       });
-      const outcome = await check(held, { signal: controller.signal });
+      const outcome = await check(held(), { signal: controller.signal });
       expect(outcome).toHaveProperty('error');
     });
   });

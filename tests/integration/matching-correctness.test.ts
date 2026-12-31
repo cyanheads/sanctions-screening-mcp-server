@@ -835,8 +835,12 @@ describe('company names on both tool surfaces', () => {
       organization('un:2', `${name} Europe`),
     ]);
     // A strict hit on a company leaves the lists without one searched for its shorter names.
-    for (const matchMode of ['strict', 'fuzzy'] as const) {
-      const beside = await runToolContract(screenNameTool, { name, matchMode, minScore: 1 });
+    // Strict keeps its default floor: nothing that scores under 1 comes with them.
+    for (const [matchMode, floor] of [
+      ['strict', {}],
+      ['fuzzy', { minScore: 1 }],
+    ] as const) {
+      const beside = await runToolContract(screenNameTool, { name, matchMode, ...floor });
       expect(beside.structuredContent).toMatchObject({
         hits: [
           { source: 'un', matchType: 'exact' },

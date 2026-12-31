@@ -132,6 +132,7 @@ const CALLS: [string, () => Promise<Result>][] = [
     'screen_name empty',
     () => runToolContract(screenNameTool, { name: 'Zzqxwv Qqpzm', sources: ['eu'] }),
   ],
+  ['screen_identifier hit', () => runToolContract(screenIdentifierTool, { value: 'X1234567' })],
   [
     'screen_identifier empty',
     () => runToolContract(screenIdentifierTool, { value: 'ZZ99887766', sources: ['eu'] }),

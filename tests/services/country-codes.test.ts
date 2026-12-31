@@ -152,10 +152,6 @@ describe('isListedIn', () => {
     ['a nationality', listing('eu', { nationalities: ['CHAD', 'RUSSIAN FEDERATION'] })],
     ['the program Canada prints', listing('ca', {}, 'Russia')],
     ['the end of an address in the regulation', listing('eu_833', ending('Russian Federation'))],
-    [
-      'an annex of Russian banks that prints no country',
-      listing('eu_833', {}, 'Annex XIV: transaction ban'),
-    ],
     ['the registration in the regulation', listing('eu_833', registered('Russian Federation'))],
     [
       'a place in it',
@@ -165,6 +161,13 @@ describe('isListedIn', () => {
   ])('knows the country by %s', (_by, held) => {
     expect(isListedIn('RU', held)).toBe(true);
   });
+
+  it.each(['III', 'V', 'VI', 'XII', 'XIII', 'XIV', 'XIX'])(
+    'counts Annex %s, of Russian banks and state companies, as Russia’s',
+    (annex) => {
+      expect(isListedIn('RU', listing('eu_833', {}, `Annex ${annex}: restrictions`))).toBe(true);
+    },
+  );
 
   it.each([
     ['another country', listing('uk', { nationalities: ['Belarus'] })],

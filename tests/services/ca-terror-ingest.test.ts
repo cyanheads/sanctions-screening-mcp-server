@@ -201,6 +201,12 @@ describe('the names of an item', () => {
       ],
     ],
     [
+      'a last part that opens with `and` and holds another',
+      'Al Qaida in the Maghreb (AQIM) (also known among other names as GSPC, and Salafist Group for Preaching and Combat)',
+      'Al Qaida in the Maghreb',
+      ['AQIM', 'GSPC', 'Salafist Group for Preaching and Combat'],
+    ],
+    [
       'one name whose bracket holds a comma and an `and`',
       'Boko Haram (also known among other names as Jama’atu Ahlis Sunna Lidda’awati Wal-Jihad (JAS, People of the Tradition of the Prophet for Preaching and Striving / Group Committed to Propagating the Prophet’s Teachings and Jihad))',
       'Boko Haram',
@@ -339,6 +345,8 @@ describe('a document that is not the list', () => {
       'Haqqani Network (also known as HQN or HN)',
       'Haqqani Network (also known as the Miran Shah Shura, HQN or HN)',
       'Haqqani Network (Formerly the Miran Shah Shura)',
+      'Haqqani Network (previously the Miran Shah Shura)',
+      'Haqqani Network (HQN, known under the name HN)',
       'Haqqani Network (AKA HQN)',
       'Haqqani Network (HQN or HN)',
       'Haqqani Network, Also Known As HQN',
@@ -389,14 +397,22 @@ describe('a document that is not the list', () => {
   });
 
   it.each([
-    ['is cut inside its list', good.slice(0, good.indexOf('James Mason'))],
-    ['is cut before its end', good.slice(0, -8)],
-    ['is a page with status 200', '<!DOCTYPE html><html><body>Not found</body></html>'],
-    ['is empty', ''],
-  ])('yields nothing when it %s', async (_case, body) => {
+    [
+      'is cut inside its list',
+      good.slice(0, good.indexOf('James Mason')),
+      /ended before its closing <\/Regulation>/,
+    ],
+    ['is cut before its end', good.slice(0, -8), /ended before its closing <\/Regulation>/],
+    [
+      'is a page with status 200',
+      '<!DOCTYPE html><html><body>Not found</body></html>',
+      /opens with <html>, not <Regulation>/,
+    ],
+    ['is empty', '', /ended before its XML root element opened/],
+  ])('yields nothing when it %s', async (_case, body, message) => {
     const { entries, error, report } = await harvest(body);
     expect(entries).toEqual([]);
-    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: expect.stringMatching(message) });
     expect(report.accepted).toBe(0);
   });
 });

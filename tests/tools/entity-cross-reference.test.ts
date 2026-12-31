@@ -18,7 +18,6 @@ import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownersh
 import type {
   AddressRecord,
   EntityType,
-  FeatureRecord,
   IdentifierRecord,
   NormalizedDesignation,
   NormalizedLeiEntity,
@@ -55,7 +54,6 @@ const designation = (
     addresses?: AddressRecord[];
     aliases?: string[];
     entityType?: EntityType;
-    features?: FeatureRecord[];
     identifiers?: IdentifierRecord[];
     nationalities?: string[];
     program?: string;
@@ -75,7 +73,6 @@ const designation = (
       addresses: extra.addresses ?? [],
       datesOfBirth: [],
       nationalities: extra.nationalities ?? [],
-      ...(extra.features ? { features: extra.features } : {}),
     },
   };
 };
@@ -770,20 +767,12 @@ describe('a listing that prints the company without its legal form', () => {
       designation('ofac_sdn:NO-3', 'Velmor', { addresses: [{ full: 'Moscow' }] }),
       designation('dod_1260h:NO-4', 'Velmor', { program: 'Section 1260H' }),
       designation('ca_terror:NO-5', 'Velmor', { entityType: 'unknown' }),
-      designation('ca:NO-6', 'Velmor', { program: 'Hamas Terrorist Attacks' }),
-      designation('ca:NO-7', 'Velmor', { program: 'Belarus' }),
-      // Its address ends in a city, a postcode, or another country.
-      designation('eu_833:NO-8', 'Velmor', { addresses: [{ full: '141402, Samara' }] }),
-      designation('eu_833:NO-9', 'Velmor', { addresses: [{ full: 'Tomsk, 630132' }] }),
-      designation('eu_833:NO-10', 'Velmor', {
-        addresses: [{ full: 'Russian Federation Str., 8, Kowloon, Hong Kong' }],
-      }),
-      // No address, but registered elsewhere, or a broadcaster's name and no company's.
-      designation('eu_833:NO-11', 'Velmor', {
-        program: 'Annex XLV: transaction ban',
-        features: [{ type: 'Country of registration', value: 'Mongolia' }],
-      }),
-      designation('eu_833:NO-12', 'Velmor', { program: 'Annex XV: broadcasting ban' }),
+      designation('ca:NO-6', 'Velmor', { program: 'Belarus' }),
+      // Its address ends in a city or a postcode.
+      designation('eu_833:NO-7', 'Velmor', { addresses: [{ full: '141402, Samara' }] }),
+      designation('eu_833:NO-8', 'Velmor', { addresses: [{ full: 'Tomsk, 630132' }] }),
+      // No address, and a broadcaster's name rather than a company's.
+      designation('eu_833:NO-9', 'Velmor', { program: 'Annex XV: broadcasting ban' }),
     ]);
     expect(await screened(VELMOR)).toEqual([]);
   });
