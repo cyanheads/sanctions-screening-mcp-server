@@ -174,7 +174,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .enum(['strict', 'fuzzy'])
       .default('strict')
       .describe(
-        'strict (default): exact names, then names holding every word, with spellings of one legal form equal (Ltd and Limited); lists without a settled match also get approximate matches, as the tool description explains. fuzzy: also a scored similarity and sound pass over every selected list.',
+        'Strict (default) finds exact names, then names holding every word, with spellings of one legal form equal (Ltd and Limited). In this mode, lists without a settled match also get approximate matches, as the tool description explains. Fuzzy mode adds a scored similarity and sound pass over every selected list. A full fuzzy search can find an organization or untyped listing by its entire name or alias within a longer query when every name word matches exactly and at least one is distinctive.',
       ),
     minScore: z
       .number()
@@ -206,7 +206,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Potential matches: exact, then strong, then approximate. When distinctive, broad, place, and common words mix, approximate hits rank before the score by: a listed name whose own words all match the query exactly (requiring an exact distinctive word when the query has one, else an exact broad word when it has one, or otherwise an exact place word, a shared legal form, or two or more words in order), more words first; three or more words matched (at least one exact), more first; more distinctive words matched, exact before loose; more rare (distinctive or broad) words matched, exact before loose; more exact place words matched; and a full name whose words stand together in order. Next come score, name words matched by spelling or sound (exact before loose), queryTokenCoverage, then fewer tokens matched by sound alone. At the same score, a name that shares only a two-letter acronym comes last beside a rare word. List and entry ID break remaining ties without implying relevance.',
+        'Potential matches appear in order of exact, strong, then approximate. When distinctive, broad, place, and common words mix, approximate hits favor a whole listed name matched exactly, more words first. It must include a distinctive word if present, else a broad word if present, otherwise an exact place, a shared legal form, or two or more words together in order. Next come three or more words paired by spelling (at least one exact), more first, then a whole name of two or more common or broad words together in order, excluding places. Then come more distinctive words, more rare words (distinctive or broad), more exact place words, and a whole name in order. For both distinctive and rare words, exact spellings beat near ones, then looser matches. Next come score, name words matched by spelling or sound (exact before loose), queryTokenCoverage, then fewer tokens matched by sound alone. At the same score, a name that shares only a two-letter acronym comes last beside a rare word. List and entry ID break remaining ties without implying relevance.',
       ),
     ofacRemovals: z
       .array(RemovedNameSchema)

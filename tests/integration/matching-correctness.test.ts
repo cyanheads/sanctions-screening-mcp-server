@@ -706,19 +706,166 @@ describe('company names on both tool surfaces', () => {
 
   /** 201 names that hold `word` and nothing else a query here has, which makes it a common word. */
   const holding = (word: string) => Array.from({ length: 201 }, (_, i) => `${word} Filler ${i}`);
-  /** The matched names of a page from each tool, which must agree, in order. */
-  const matchedOnBoth = async (name: string, limit: number) => {
+
+  it('selects a near alias before a higher-scoring loose spelling on both tools (#164)', async () => {
+    await loadNames(['MAVERICK GROUP S.R.L.', ...holding('Trading'), ...holding('Group')]);
+    const primaryName = 'MEARS GROUP PLC';
+    const alias = 'Maersk A/S';
+    const row = organization('eu:BEST', primaryName);
+    await harness.service.ingestDesignations([
+      { ...row, payload: { ...row.payload, aliases: [{ name: alias, nameType: 'aka' }] } },
+    ]);
+    await harness.service.ingestLeiEntities([
+      {
+        lei: 'NEAR0000000000000042',
+        legalName: primaryName,
+        otherNames: [alias],
+        status: 'ISSUED',
+        jurisdiction: 'GB',
+      },
+    ]);
+    const name = 'Maersc Trading Group';
+    const expected = [
+      { matchedName: alias, score: 0.9333, queryTokenCoverage: { covered: 1, total: 3 } },
+      {
+        matchedName: 'MAVERICK GROUP S.R.L.',
+        score: 1,
+        queryTokenCoverage: { covered: 2, total: 3 },
+      },
+    ];
+    for (const [offset, hit] of expected.entries()) {
+      const input = { name, limit: 1, offset };
+      const screen = await runToolContract(screenNameTool, input);
+      const resolve = await runToolContract(resolveEntityTool, input);
+      expect(screen.structuredContent).toMatchObject({ hits: [hit] });
+      expect(resolve.structuredContent).toMatchObject({ matches: [hit] });
+      for (const response of [screen, resolve]) {
+        expect(textOf(response)).toContain(`**Matched on:** "${hit.matchedName}"`);
+        expect(textOf(response)).toContain(
+          `score ${hit.score} · covers ${hit.queryTokenCoverage.covered}/3`,
+        );
+      }
+    }
+  });
+
+  it('chooses the complete common alias ahead of a partial match on a distinctive word (#166)', async () => {
+    await loadNames(['Global Cargo', ...holding('Machine'), ...holding('Group')]);
+    const row = organization('ofac_sdn:48827', 'Limited Trade Development Machine Group');
+    await harness.service.ingestDesignations([
+      {
+        ...row,
+        payload: { ...row.payload, aliases: [{ name: 'Machine Group Ltd', nameType: 'aka' }] },
+      },
+    ]);
+    for (const name of ['Machine Group Ltd Cargo', 'Cargo Machine Group Limited']) {
+      const screen = await runToolContract(screenNameTool, { name, limit: 1 });
+      expect(screen.structuredContent).toMatchObject({
+        hits: [
+          {
+            matchedName: 'Machine Group Ltd',
+            matchedNameType: 'aka',
+            score: 1,
+            queryTokenCoverage: { covered: 3, total: 4 },
+          },
+        ],
+      });
+      expect(textOf(screen)).toContain('**Matched on:** "Machine Group Ltd" (aka)');
+    }
+  });
+
+  it('admits only complete distinctive company names on a full sanctions pass (#167)', async () => {
+    await loadNames(['Rosneft', 'Rosneft Oil Company', 'Rosneff', ...holding('Services')]);
+    const row = organization('ofac_sdn:17022', 'Open Joint-Stock Company Rosneft Oil Company');
+    const payload = { ...row.payload, aliases: [{ name: 'Rosneft', nameType: 'aka' as const }] };
+    await harness.service.ingestDesignations([
+      { ...row, payload },
+      { ...organization('ofac_consolidated:17022', row.primaryName), payload },
+      { ...organization('bis_el:1', 'Rosneft'), entityType: 'unknown' },
+      { ...organization('uk:1', 'Rosneft'), entityType: 'vessel' },
+      { ...organization('uk:2', 'Rosneft'), entityType: 'aircraft' },
+      { ...organization('uk:3', 'John'), entityType: 'person' },
+    ]);
+    for (const name of [
+      'Rosneft Consulting Services',
+      'Consulting Роснефть Services',
+      'Rosneft Volna Consulting',
+    ]) {
+      const res = await runToolContract(screenNameTool, { name });
+      const match = {
+        matchedName: 'Rosneft',
+        score: 1,
+        queryTokenCoverage: { covered: 1, total: 3 },
+      };
+      expect(res.structuredContent).toMatchObject({
+        hits: [
+          { ...match, matchedNameType: 'aka', sources: ['ofac_sdn', 'ofac_consolidated'] },
+          { ...match, source: 'eu' },
+          { ...match, source: 'bis_el', entityType: 'unknown' },
+        ],
+        totalAvailable: 3,
+        totalAvailableBasis: 'lower_bound',
+      });
+      expect(textOf(res)).toContain('**Matched on:** "Rosneft" (aka)');
+      expect(textOf(res)).toContain('**Type:** unknown');
+      const resolve = await runToolContract(resolveEntityTool, { name });
+      expect(resolve.structuredContent).toMatchObject({ matches: [] });
+      expect(textOf(resolve)).toContain('No LEI candidates found');
+    }
+    const john = await runToolContract(screenNameTool, {
+      name: 'John Michael Smith',
+      sources: ['uk'],
+    });
+    expect(john.structuredContent).toMatchObject({ hits: [] });
+
+    const name = 'Rosneft Consulting Services';
+    for (const entityType of ['person', 'vessel', 'aircraft'] as const) {
+      const other = await runToolContract(screenNameTool, { name, entityType });
+      expect(other.structuredContent).toMatchObject({ hits: [] });
+    }
+    const typed = await runToolContract(screenNameTool, {
+      name,
+      entityType: 'organization',
+      sources: ['bis_el'],
+    });
+    expect(typed.structuredContent).toMatchObject({
+      hits: [{ matchedName: 'Rosneft', entityType: 'unknown' }],
+    });
+    await harness.service.ingestDesignations([
+      organization('un:1', name),
+      organization('un:2', `${name} Europe`),
+    ]);
+    const strict = await runToolContract(screenNameTool, { name });
+    expect(strict.structuredContent).toMatchObject({
+      hits: [{ matchType: 'exact' }, { matchType: 'strong' }],
+    });
+    const fuzzy = await runToolContract(screenNameTool, { name, matchMode: 'fuzzy', minScore: 1 });
+    expect(fuzzy.structuredContent).toMatchObject({
+      hits: [
+        { matchType: 'exact' },
+        { matchType: 'strong' },
+        { source: 'ofac_sdn' },
+        { source: 'eu' },
+        { source: 'bis_el' },
+      ],
+    });
+  });
+
+  /** Both the structured names and the rendered headings must follow each tool's ranking. */
+  const expectRankedNames = async (name: string, listed: string[], registry = listed) => {
+    const limit = listed.length;
     const screen = await runToolContract(screenNameTool, { name, limit });
     const resolve = await runToolContract(resolveEntityTool, { name, limit });
     const { hits } = screen.structuredContent as { hits: { matchedName: string }[] };
     const { matches } = resolve.structuredContent as { matches: { matchedName: string }[] };
-    const names = hits.map(({ matchedName }) => matchedName);
-    expect(matches.map(({ matchedName }) => matchedName)).toEqual(names);
-    for (const result of [screen, resolve]) {
+    expect(hits.map(({ matchedName }) => matchedName)).toEqual(listed);
+    expect(matches.map(({ matchedName }) => matchedName)).toEqual(registry);
+    for (const [result, names] of [
+      [screen, listed],
+      [resolve, registry],
+    ] as const) {
       const headings = [...textOf(result).matchAll(/^### (.+?) — /gm)].map(([, title]) => title);
       expect(headings).toEqual(names);
     }
-    return names;
   };
 
   it('ranks a listed name the query holds in full, three shared words, then a rare word, on each tool (issues #139, #161)', async () => {
@@ -731,22 +878,41 @@ describe('company names on both tool surfaces', () => {
       'International Trading',
       ...['International', 'Trading', 'Bureau'].flatMap(holding),
     ]);
-    // Under #161, common-only `International Trading` no longer claims fullNameWords beside rare `Alrosa`.
-    expect(await matchedOnBoth('Alrosa International Trading', 5)).toEqual([
-      'Alrosa',
-      'Alrosa Finance',
-      'International Pacific Trading',
-      'Pacific International Trading Bureau',
-      'International Trading',
-    ]);
-    // Three words of the query outrank its rare one; two do not.
-    expect(await matchedOnBoth('Alrosa International Trading Bureau', 5)).toEqual([
-      'Alrosa',
-      'Pacific International Trading Bureau',
-      'Alrosa Finance',
-      'International Pacific Trading',
-      'International Trading',
-    ]);
+    // The secondary sanctions preference follows both fullNameWords and spelledPairs.
+    await expectRankedNames(
+      'Alrosa International Trading',
+      [
+        'Alrosa',
+        'International Trading',
+        'Alrosa Finance',
+        'International Pacific Trading',
+        'Pacific International Trading Bureau',
+      ],
+      [
+        'Alrosa',
+        'Alrosa Finance',
+        'International Pacific Trading',
+        'Pacific International Trading Bureau',
+        'International Trading',
+      ],
+    );
+    await expectRankedNames(
+      'Alrosa International Trading Bureau',
+      [
+        'Alrosa',
+        'Pacific International Trading Bureau',
+        'International Trading',
+        'Alrosa Finance',
+        'International Pacific Trading',
+      ],
+      [
+        'Alrosa',
+        'Pacific International Trading Bureau',
+        'Alrosa Finance',
+        'International Pacific Trading',
+        'International Trading',
+      ],
+    );
   });
 
   it('prefers, of two names held in full, the one whose words the query has in order (issue #139)', async () => {
@@ -756,10 +922,7 @@ describe('company names on both tool surfaces', () => {
       ...holding('Trading'),
       ...holding('Bank'),
     ]);
-    expect(await matchedOnBoth('Bank Alrosa Trading', 2)).toEqual([
-      'Alrosa Trading',
-      'Trading Alrosa',
-    ]);
+    await expectRankedNames('Bank Alrosa Trading', ['Alrosa Trading', 'Trading Alrosa']);
   });
 
   it('shows, of a record’s names, the one held in full over one that shares two common words (issue #139)', async () => {
@@ -2782,11 +2945,16 @@ describe('rare-required fullNameWords, broad frequency tier, and one-edit near a
       record('uk:108', 'organization', 'ПАО Газпром Нефть'),
     ]);
 
-    for (const [query, expectedId, expectedName] of [
+    for (const [query, expectedId, expectedName, completeId] of [
       // #162: distinctive + broad + common (including multi-word company with no 1-word alias)
-      ['Hikvision Security Services', '100', 'Hangzhou Hikvision Digital Technology Co., Ltd.'],
-      ['Rosneft Logistics International', '101', 'Rosneft Oil Company'],
-      ['Wagner Security Services', '102', 'Private Military Company Wagner'],
+      [
+        'Hikvision Security Services',
+        '100',
+        'Hangzhou Hikvision Digital Technology Co., Ltd.',
+        '10',
+      ],
+      ['Rosneft Logistics International', '101', 'Rosneft Oil Company', '12'],
+      ['Wagner Security Services', '102', 'Private Military Company Wagner', '10'],
       ['Fidesys Gas Group', '103', 'Fidesys'],
       // #162: 2-word distinctive + broad (no common word)
       ['Hikvision Security', '100', 'Hangzhou Hikvision Digital Technology Co., Ltd.'],
@@ -2794,19 +2962,24 @@ describe('rare-required fullNameWords, broad frequency tier, and one-edit near a
       // #162: broad + place keeps Huawei #1 ahead of Tehran Ltd
       ['Huawei Tehran', '104', 'Huawei Technologies Co., Ltd.'],
       // #163: 5–7 letter single-letter substitution beside two common words
-      ['Huavei International Trading', '104', 'Huawei Technologies Co., Ltd.'],
-      ['Gasprom International Trading', '105', 'Public Joint Stock Company Gazprom Neft'],
+      ['Huavei International Trading', '104', 'Huawei Technologies Co., Ltd.', '13'],
+      ['Gasprom International Trading', '105', 'Public Joint Stock Company Gazprom Neft', '13'],
       ['Sepeh Bank International', '106', 'Sepah Holdings Ltd'],
       ['Lukeil Oil Trading', '107', 'PJSC Lukoil Holdings'],
       // Combined #161 + #162 + #163: misspelled distinctive + broad + common
-      ['Huavei Security Services', '104', 'Huawei Technologies Co., Ltd.'],
-      ['Gasprom Logistics International', '105', 'Public Joint Stock Company Gazprom Neft'],
+      ['Huavei Security Services', '104', 'Huawei Technologies Co., Ltd.', '10'],
+      ['Gasprom Logistics International', '105', 'Public Joint Stock Company Gazprom Neft', '12'],
     ] as const) {
       const res = await runToolContract(screenNameTool, { name: query, limit: 10 });
       const { hits } = res.structuredContent as {
         hits: { sourceEntryId: string; matchedName: string }[];
       };
-      expect(hits[0]?.sourceEntryId, query).toBe(expectedId);
+      // Only an exact whole phrase may precede the distinctive match in these fixtures.
+      const first = completeId ? [completeId, expectedId] : [expectedId];
+      expect(
+        hits.slice(0, first.length).map((h) => h.sourceEntryId),
+        query,
+      ).toEqual(first);
       expect(textOf(res), query).toContain(`### ${expectedName}`);
     }
 
@@ -2829,17 +3002,13 @@ describe('rare-required fullNameWords, broad frequency tier, and one-edit near a
     expect(rpaHits[0]?.matchedName).toBe('Research Production Association North');
     expect(rpaHits.map((h) => h.matchedName)).not.toContain('Shanghai Electric');
 
-    // Two distinctive words still refuse bare single-word Fidesys.
-    const twoRare = await runToolContract(screenNameTool, {
-      name: 'Fidesys Volna Oil Group',
-      sources: ['uk'],
-      limit: 25,
-    });
-    expect(
-      (twoRare.structuredContent as { hits: { sourceEntryId: string }[] }).hits.some(
-        (h) => h.sourceEntryId === '103',
-      ),
-    ).toBe(false);
+    for (const name of ['Fidesys Volna Oil Group', 'Fidesys Volna Consulting']) {
+      const twoRare = await runToolContract(screenNameTool, { name, sources: ['uk'] });
+      expect(twoRare.structuredContent).toMatchObject({
+        hits: [{ sourceEntryId: '103', matchedName: 'Fidesys', score: 1 }],
+      });
+      expect(textOf(twoRare)).toContain('### Fidesys — approximate · score 1');
+    }
 
     // Explicit minScore above JW (0.9222) still rejects the one-edit match.
     const strictFloor = await runToolContract(screenNameTool, {

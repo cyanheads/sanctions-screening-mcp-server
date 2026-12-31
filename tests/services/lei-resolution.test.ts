@@ -1599,6 +1599,13 @@ describe('GLEIF address places, exact full-name ranking, and common-only order (
       ...commonFillers('International'),
       ...commonFillers('Trading'),
       ...commonFillers('Group'),
+      {
+        lei: lei('AAA00'),
+        legalName: 'MEARS GROUP PLC',
+        otherNames: [],
+        jurisdiction: 'GB',
+        status: 'ISSUED',
+      },
       // Contiguous common-only names sorting ahead by LEI.
       {
         lei: lei('AAA01'),
@@ -1641,6 +1648,12 @@ describe('GLEIF address places, exact full-name ranking, and common-only order (
 
     const maersc = await resolve({ query: 'Maersc Trading Group', matchMode: 'fuzzy' });
     const maerscLeis = maersc.matches.map((m) => m.lei);
+    expect(maerscLeis.slice(0, 4)).toEqual([
+      lei('ZZZ01'),
+      lei('ZZZ02'),
+      lei('AAA00'),
+      lei('AAA01'),
+    ]);
     expect(maerscLeis).toContain(lei('ZZZ01'));
     expect(maerscLeis).toContain(lei('ZZZ02'));
     expect(maerscLeis.indexOf(lei('ZZZ01'))).toBeLessThan(maerscLeis.indexOf(lei('AAA01')));

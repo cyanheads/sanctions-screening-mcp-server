@@ -32,7 +32,8 @@ Entry IDs can change when a record is edited, on every list but `ofac_*`, `eu`, 
 ### Before calling a match the same party
 
 - Compare the hit with what you know. For a person, that means birth date, nationality, address country, and document numbers; for a company, its registration number and address; for a vessel, its IMO number. Open the full record for anything the hit leaves out. If nothing beyond the name can be compared, say so.
-- Read `matchType` as a statement about names. `strong` means the listed name holds every word of the query: a search for Muammar Gaddafi is also `strong` on his son Hannibal Muammar Gaddafi. An approximate `score` is the spelling similarity of the closest pair of words, so one shared word is enough for a 1. Read it with `queryTokenCoverage`, which counts the words of the query the name accounts for.
+- Read `matchType` as a statement about names. A `strong` hit holds every word of the query. A search for Muammar Gaddafi can also match his son Hannibal Muammar Gaddafi that way.
+- Keep approximate hits in the order returned. The `score` measures spelling similarity for the closest word pair or, when higher, the whole names. One shared word can give a score of 1. Check `matchedName` and `queryTokenCoverage` to see which name matched and how much of the query it accounts for.
 - Ask for the full given name when you have only an initial. `V. Putin` also returns other people named Putin and Putina.
 - Treat a different legal form as a difference to explain. `Ltd` and `Limited` are one form, while `Ltd` and `LLC` point to two companies until a registration number says otherwise.
 - In a company cross-reference, read `matchedOn` before the hit itself. An LEI or registration number is strong evidence. A short trading name is weak: "Rosneft" alone matches Rosneft Trading S.A. and Rosneft Marine (UK) Limited.

@@ -23,6 +23,7 @@ interface Options {
   minScore?: number;
   owner?: NameOwner;
   places?: string[];
+  screening?: 'company' | 'other';
   sound?: boolean;
 }
 const match = (query: string, name: string, options: Options = {}) => {
@@ -40,6 +41,7 @@ const match = (query: string, name: string, options: Options = {}) => {
     prepareName(readName(name, owner)),
     minScore,
     sound ? soundKeys() : undefined,
+    options.screening,
   );
 };
 const person = { owner: 'person' } as const;
@@ -280,12 +282,122 @@ describe('words pair one to one', () => {
 describe('common words', () => {
   const common = ['group', 'oil', 'trading', 'international'];
 
+  it('reports the best word score separately from coverage for competing spellings', () => {
+    const query = 'Gasprom International Trading';
+    const near = match(query, 'Public Joint Stock Company Gazprom Neft', { common });
+    expect(near?.score).toBeCloseTo(0.9238, 4);
+    expect(near).toMatchObject({ covered: 1, complete: false, exactWords: 0, rareWords: 1 });
+    expect(match(query, 'Greenland Oil & Gas Trading FZE', { common })).toMatchObject({
+      score: 1,
+      covered: 2,
+      complete: false,
+      exactWords: 1,
+      rareWords: 1,
+    });
+  });
+
+  it('counts near spelling on the paired rare word, even when another word scores 1 (#164)', () => {
+    const query = 'Malchite Design Bureau';
+    for (const broad of [[], ['malchite']]) {
+      const options = { common: ['design', 'bureau'], broad };
+      expect(match(query, 'Malachite Design Bureau', options)).toMatchObject({
+        score: 1,
+        covered: 3,
+        spelledPairs: 3,
+        nearDistinctiveWords: broad.length === 0 ? 1 : 0,
+        nearRareWords: 1,
+        exactRareWords: 0,
+      });
+      expect(match(query, 'Machine Design Bureau', options)).toMatchObject({
+        score: 1,
+        covered: 3,
+        spelledPairs: 3,
+        nearRareWords: 0,
+        exactRareWords: 0,
+      });
+      expect(match(query, 'Malchite Design', options)).toMatchObject({
+        nearRareWords: 0,
+        exactRareWords: 1,
+      });
+    }
+  });
+
+  it('requires a complete common or broad phrase in order, with no place word (#166)', () => {
+    const options = {
+      common: ['industries', 'general', 'technology', 'abu', 'ali', 'hassan', 'mohamed'],
+      broad: ['marine', 'hussein'],
+      places: ['hong', 'kong'],
+      screening: 'other',
+    } satisfies Options;
+    for (const [query, name, orderedCommonName] of [
+      ['Marine Industries Consulting', 'Marine Industries', true],
+      ['Consulting General Technology Ltd', 'General Technology Limited', true],
+      ['Hassan Mohamed Hussein', 'HASSAN Mohamed', true],
+      ['Marine Consulting Industries', 'Marine Industries', false],
+      ['Industries Marine Consulting', 'Marine Industries', false],
+      ['Marine Industries Consulting', 'Pacific Marine Industries', false],
+      ['Marine Industries Consulting', 'Marime Industries', false],
+      ['Abu Maryam Ali', 'Abu Ali', false],
+      ['Rosneft Hong Kong', 'Hong Kong', false],
+      ['Rosneft Hong Kong Industries', 'Hong Kong Industries', false],
+    ] as const) {
+      expect(match(query, name, options), query).toMatchObject({
+        fullNameWords: 0,
+        orderedCommonName,
+      });
+    }
+    expect(
+      match('Marine Industries Consulting', 'Marine Industries', {
+        common: ['industries'],
+        broad: ['marine'],
+        sound: false,
+      }),
+    ).toMatchObject({ orderedCommonName: false });
+  });
+
+  it('requires all the company words exactly and at least one distinctive word (#167)', () => {
+    const options = {
+      common,
+      broad: ['marine'],
+      places: ['singapore'],
+      screening: 'company',
+    } satisfies Options;
+    expect(match('Volna Hikvision Consulting', 'Hikvision', options)).toMatchObject({
+      complete: false,
+      score: 1,
+      covered: 1,
+      exactDistinctiveWords: 0,
+      fullNameWords: 0,
+    });
+    expect(match('Fidesys Volna Oil Group Consulting', 'Oil Fidesys Ltd', options)).toMatchObject({
+      covered: 2,
+      complete: false,
+    });
+    for (const name of [
+      'Hikvison',
+      'Hikvision Digital',
+      'Hikvision Hikvision',
+      'Marine',
+      'Singapore',
+      'Group',
+    ]) {
+      expect(match('Hikvision Volna Marine Singapore Group', name, options), name).toBeUndefined();
+    }
+  });
+
   it('admits a name that holds every word few names hold', () => {
     expect(match('Fidesys Oil Group', 'Fidesys')).toBeUndefined();
     expect(match('Fidesys Oil Group', 'Fidesys', { common })).toMatchObject({ rareWords: 1 });
     expect(match('International Fidesys Trading', 'Fidesys LLC', { common })).toBeDefined();
-    // Not by sound, and not without all of them.
-    expect(match('Fidesys Volna Oil Group', 'Fidesys', { common })).toBeUndefined();
+    const query = 'Fidesys Volna Oil Group';
+    expect(match(query, 'Fidesys', { common, screening: 'company' })).toMatchObject({
+      score: 1,
+      covered: 1,
+      complete: false,
+      fullNameWords: 1,
+    });
+    expect(match(query, 'Fidesys', { common, screening: 'other' })).toBeUndefined();
+    expect(match(query, 'Fidesys', { common, sound: false })).toBeUndefined();
   });
 
   it('drops no name the rule without them admits', () => {
@@ -741,8 +853,10 @@ describe('rare-required fullNameWords and one-edit near admission (issues #161, 
       }),
     ).toBeUndefined();
 
-    // Two rare words in a mixed query still require both to admit bare single-word Fidesys.
-    expect(match('Fidesys Volna Oil Group', 'Fidesys', { common: corpCommon })).toBeUndefined();
+    // A misspelling cannot claim the exact company exception.
+    const options = { common: corpCommon, screening: 'company' } as const;
+    expect(match('Fidesys Volna Oil Group', 'Fidesys', options)).toMatchObject({ exactWords: 1 });
+    expect(match('Fidesys Volna Oil Group', 'Fidesis', options)).toBeUndefined();
   });
 
   it('denies fullNameWords to zero-rare place+common and common-only names beside a rare word (issue #161)', () => {

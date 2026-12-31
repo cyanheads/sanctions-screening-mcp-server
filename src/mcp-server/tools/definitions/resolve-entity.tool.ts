@@ -138,7 +138,7 @@ export const resolveEntityTool = tool('sanctions_resolve_entity', {
           .describe('One LEI candidate — confirm against the GLEIF record before relying on it.'),
       )
       .describe(
-        'LEI candidates: exact, then strong, then approximate. When rare, place, and common words mix, approximate candidates rank before the score by: a name whose own words all match the query exactly (requiring an exact rare word when present, or otherwise an exact place word, a shared legal form, or two or more words in order), more words first; three or more words matched (at least one exact), more first; more rare words matched, exact before loose; more exact place words matched; and a full name whose words stand together in order. Next come score, matched name words (exact before loose), and queryTokenCoverage. At the same score, a name that shares only a two-letter acronym comes last beside a rare word. LEI order breaks remaining ties without implying relevance.',
+        'LEI candidates appear in order of exact, strong, then approximate. When rare, place, and common words mix, approximate candidates favor a whole name matched exactly, more words first. It must include a rare word if present, otherwise an exact place, a shared legal form, or two or more words together in order. Next come three or more words paired by spelling (at least one exact), more first, then more rare words (exact before near, then looser spellings), more exact place words, and a whole name in order. Next come score, matched name words (exact before loose), and queryTokenCoverage. At the same score, a name that shares only a two-letter acronym comes last beside a rare word. LEI order breaks remaining ties without implying relevance.',
       ),
   }),
   enrichment: {

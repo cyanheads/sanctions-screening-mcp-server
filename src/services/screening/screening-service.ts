@@ -1748,6 +1748,10 @@ export class ScreeningService {
             typeFilter,
             minScore,
             completed,
+            allowExactCompany:
+              opts.entityType === 'any' ||
+              opts.entityType === 'organization' ||
+              opts.entityType === 'unknown',
             includeJoined: opts.entityType !== 'person',
           })
         : undefined;
@@ -1955,6 +1959,7 @@ export class ScreeningService {
     handle: SqliteHandle,
     args: {
       completed: ReadonlySet<SourceCode>;
+      allowExactCompany: boolean;
       includeJoined: boolean;
       queries: Record<NameOwner, PreparedName>;
       minScore: number;
@@ -2054,8 +2059,15 @@ export class ScreeningService {
     const soundKey = soundKeys();
     const byDesignation = new Map<string, Ranked<ScreeningHit>>();
     for (const row of rows) {
-      const match = this.matchRow(queries, row, args.minScore, soundKey);
-      if (!match || (args.completed.has(row.source as SourceCode) && !match.complete)) continue;
+      const completion = args.completed.has(row.source as SourceCode);
+      const match = this.matchRow(
+        queries,
+        row,
+        args.minScore,
+        soundKey,
+        args.allowExactCompany && !completion,
+      );
+      if (!match || (completion && !match.complete)) continue;
       keepBest(byDesignation, row.designation_id, {
         match: this.approximateHit(row, match, args.queryTokens.length),
         name: match,
@@ -2194,13 +2206,25 @@ export class ScreeningService {
     row: NameJoinRow,
     minScore: number,
     soundKey: SoundKey,
+    allowExactCompany = false,
   ): NameMatch | undefined {
     const readings = ownersOf(row.entity_type).map((owner) =>
       readName(row.name, owner, row.normalized),
     );
     let best: NameMatch | undefined;
     for (const reading of readings.some(namesCompany) ? readings.slice(0, 1) : readings) {
-      const match = matchName(queries[reading.owner], prepareName(reading), minScore, soundKey);
+      // An untyped listing may be a company. Only its entity reading qualifies.
+      const company =
+        allowExactCompany &&
+        (row.entity_type === 'organization' ||
+          (row.entity_type === 'unknown' && reading.owner === 'entity'));
+      const match = matchName(
+        queries[reading.owner],
+        prepareName(reading),
+        minScore,
+        soundKey,
+        company ? 'company' : 'other',
+      );
       if (match && (!best || compareNameMatch(match, best) < 0)) best = match;
     }
     return best;
@@ -4033,8 +4057,9 @@ function compareFuzzyRank(a: Ranked<unknown>, b: Ranked<unknown>): number {
 /**
  * The leading keys say something only of a query that mixes word tiers
  * (distinctive > broad > place > common). A listed name held in full goes first,
- * then one that shares three of its words, then more distinctive words (exact
- * before loose), then more rare (distinctive or broad) words (exact before loose),
+ * then one that shares three of its words, then (on sanctions only) a complete
+ * ordered common or broad name. More distinctive words come next, then more
+ * rare (distinctive or broad) words, each by exact then near then looser spelling,
  * then more place words, then an in-order full name. After score and letters-alone
  * tie-break, more matched own words go first, exact before loose.
  */
@@ -4042,10 +4067,13 @@ function compareNameMatch(a: NameMatch, b: NameMatch): number {
   return (
     b.fullNameWords - a.fullNameWords ||
     b.spelledPairs - a.spelledPairs ||
+    Number(b.orderedCommonName) - Number(a.orderedCommonName) ||
     b.distinctiveWords - a.distinctiveWords ||
     b.exactDistinctiveWords - a.exactDistinctiveWords ||
+    b.nearDistinctiveWords - a.nearDistinctiveWords ||
     b.rareWords - a.rareWords ||
     b.exactRareWords - a.exactRareWords ||
+    b.nearRareWords - a.nearRareWords ||
     b.placeWords - a.placeWords ||
     Number(b.fullNameInOrder) - Number(a.fullNameInOrder) ||
     b.score - a.score ||

@@ -119,6 +119,12 @@ export interface NameMatch {
   readonly fullNameWords: number;
   /** Whether it shares only the query's two-letter acronym, beside words few names hold: `AN Marine` for `A.N. Tupolev`. */
   readonly lettersAlone: boolean;
+  /** Of distinctiveWords, those paired by near spelling after exact pairs were assigned. */
+  readonly nearDistinctiveWords: number;
+  /** Of rareWords, those paired by near spelling, including nearDistinctiveWords. */
+  readonly nearRareWords: number;
+  /** On the lists, a whole name of two or more common or broad words together in order. */
+  readonly orderedCommonName: boolean;
   /** Of `covered`, those matched by sound alone. */
   readonly phonetic: number;
   /**
@@ -390,19 +396,23 @@ const tokenCount = (parts: readonly NamePart[]): number =>
  *   nor within one edit at length >= 5 additionally require `holdsNoOther` or at
  *   least two spelled words): `Fidesys` for `Fidesys Oil Group` and `Fidesys Gas Group`.
  *   Place words never trigger rare-word admission.
+ * - In a full sanctions pass, a company name or alias pairs every own word
+ *   exactly, including a distinctive word, even in a single-tier query.
  */
 export function matchName(
   query: PreparedName,
   name: PreparedName,
   minScore: number,
   soundKey?: SoundKey,
+  screening?: 'company' | 'other',
 ): NameMatch | undefined {
   if (query.words.length === 0 || name.words.length === 0) return;
   const { best, reach, sameLetter } = compareWords(query, name, minScore, soundKey);
   const pairs = pairWords(reach, name.words.length);
   const count = (by: Pairing) => pairs.filter((pair) => pair === by).length;
   const exact = count('exact');
-  const spelled = exact + count('near') + count('spelling');
+  const near = count('near');
+  const spelled = exact + near + count('spelling');
   const soundCount = count('sound');
   const onInitial = spelled === 0 && sameLetter && soundCount > 0;
 
@@ -464,12 +474,14 @@ export function matchName(
     targetRare.every(isSpelled) &&
     (targetRare.every(isTight) || holdsNoOther || spelled >= 2);
   const accounted = spelled + count('letter') + Number(holdsOpening);
+  const allExact = exact === name.words.length;
   const admitted =
     wholeAdmits ||
     ((spelled > 0 || onInitial) &&
       (accounted >= asked ||
         (holdsNoOther && spelled * 2 >= distinctOf(own.filter(isWord))) ||
-        rareAdmits));
+        rareAdmits ||
+        (screening === 'company' && allExact && distinctivePairs.includes('exact'))));
   if (!admitted) return;
 
   const covered = own.filter((_, i) => pairs[i] !== undefined);
@@ -498,8 +510,14 @@ export function matchName(
     ? exactDistinctiveWords + broadPairs.filter((pair) => pair === 'exact').length
     : 0;
   const placeWords = mixed ? placePairs.filter((pair) => pair === 'exact').length : 0;
-  const allExact = mixed && exact === name.words.length;
+  const nearDistinctiveWords =
+    mixed && near > 0 ? distinctivePairs.filter((pair) => pair === 'near').length : 0;
+  const nearRareWords =
+    mixed && near > nearDistinctiveWords
+      ? nearDistinctiveWords + broadPairs.filter((pair) => pair === 'near').length
+      : nearDistinctiveWords;
   const inFull =
+    mixed &&
     allExact &&
     (hasDistinctive
       ? exactDistinctiveWords > 0
@@ -523,6 +541,20 @@ export function matchName(
       !mixed &&
       spelledLetterParts.size > 0 &&
       spelledLetterParts.size === rankWords,
+    nearDistinctiveWords,
+    nearRareWords,
+    orderedCommonName:
+      screening !== undefined &&
+      mixed &&
+      allExact &&
+      exact >= 2 &&
+      inOrder &&
+      own.every(
+        (part, i) =>
+          pairs[i] !== 'exact' ||
+          (!query.places.has(part.text) &&
+            (query.common.has(part.text) || query.broad.has(part.text))),
+      ),
     phonetic: tokenCount(own.filter((_, i) => pairs[i] === 'sound')),
     placeWords,
     rankWords,
