@@ -44,7 +44,7 @@ afterEach(() => {
 });
 
 describe('sanctions source boundaries', () => {
-  it('harvests all seventeen sources through fourteen external requests', async () => {
+  it('harvests all eighteen sources through fifteen external requests', async () => {
     const fetch = vi.fn(async (input: string | URL | Request) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const body = sourceBodies.get(url);
@@ -78,6 +78,7 @@ describe('sanctions source boundaries', () => {
       'state_acn',
       'eu_833',
       'ca',
+      'ca_terror',
       'dhs_uflpa',
       'dod_1260h',
       'fincen_sm',
@@ -87,7 +88,7 @@ describe('sanctions source boundaries', () => {
     expect(
       harvested.slice(11).map(({ source, records }) => [source, records.map(({ id }) => id)]),
     ).toEqual(DOCUMENT_IDS);
-    expect(fetch).toHaveBeenCalledTimes(14);
+    expect(fetch).toHaveBeenCalledTimes(15);
     expect(
       new Set(
         fetch.mock.calls.map(([input]) =>

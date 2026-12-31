@@ -122,7 +122,7 @@ function emptyNotice(
     NOT_A_CLEARANCE,
     ...(identifierType === undefined
       ? []
-      : ['An identifier published only in free-text remarks is not indexed by category.']),
+      : ['An identifier published only in free-text remarks or notes is not indexed by category.']),
     ...(designated
       ? [
           'A designation date is not when a list published the entry: one published in this window can carry an earlier date.',

@@ -18,7 +18,7 @@ import {
   walkRemovals,
 } from '@/services/screening/index-build.js';
 import {
-  dropIdentifierIndex,
+  dropIdentifierIndexes,
   ensureDesignationAuxSchema,
   IDENTIFIER_STAMP_TABLE,
   IDENTIFIER_TABLE,
@@ -31,7 +31,7 @@ import type { IdentifierRecord } from '@/services/screening/types.js';
  * build used. Every index an earlier release wrote carries another prefix, or
  * none, and is rebuilt before a lookup reads it.
  */
-const IDENTIFIER_STAMP_VERSION = 'v2:';
+const IDENTIFIER_STAMP_VERSION = 'v3:';
 
 /** Record `stamp` ({@link syncStamp}) as the run the index now holds, under the current rules. */
 export function writeIdentifierStamp(handle: SqliteHandle, stamp: string): void {
@@ -71,15 +71,14 @@ export function identifierIndexStale(handle: SqliteHandle, state: SyncState): bo
  * Rebuild the identifier index alone from the stored payloads — dropped and
  * recreated, so whatever shape or rows it held before — and record the run
  * `state` describes as the one it was built after. The index of OFAC's removed
- * entries is written again with it, so one stamp speaks for the key rules of both.
- * The caller owns the transaction.
+ * entries is dropped and written again with it, so one stamp speaks for the
+ * columns and key rules of both. The caller owns the transaction.
  */
 export function rebuildIdentifierIndex(handle: SqliteHandle, state: SyncState): void {
-  dropIdentifierIndex(handle);
+  dropIdentifierIndexes(handle);
   ensureDesignationAuxSchema(handle);
   const insert = prepareIdentifierInsert(handle);
   walkDesignations(handle, (row, payload) => writeIdentifiers(insert, row.id, payload.identifiers));
-  handle.exec(`DELETE FROM ${OFAC_REMOVAL_IDENTIFIER_TABLE}`);
   const insertRemoved = prepareIdentifierInsert(handle, OFAC_REMOVAL_IDENTIFIER_TABLE);
   walkRemovals(handle, (row, payload) =>
     writeIdentifiers(insertRemoved, row.id, payload.identifiers),
@@ -89,6 +88,26 @@ export function rebuildIdentifierIndex(handle: SqliteHandle, state: SyncState): 
 
 /** An identifier index: the listed designations', or that of OFAC's removed entries. */
 export type IdentifierTable = typeof IDENTIFIER_TABLE | typeof OFAC_REMOVAL_IDENTIFIER_TABLE;
+
+/** The columns of either identifier index that hold an identifier as published. */
+export interface IndexedIdentifierRow {
+  country: string | null;
+  note: string | null;
+  type: string;
+  validity: string | null;
+  value: string;
+}
+
+/** The published identifier an index row holds: a column that is null is a field the list left out. */
+export function indexedIdentifier(row: IndexedIdentifierRow): IdentifierRecord {
+  return {
+    type: row.type,
+    value: row.value,
+    ...(row.country ? { country: row.country } : {}),
+    ...(row.validity ? { validity: row.validity } : {}),
+    ...(row.note ? { note: row.note } : {}),
+  };
+}
 
 /**
  * A subquery of the rows of `table` any probe matches, under a whole value's key or
@@ -118,8 +137,8 @@ export function prepareIdentifierInsert(
   table: IdentifierTable = IDENTIFIER_TABLE,
 ): SqliteStatement {
   return handle.prepare(
-    `INSERT INTO ${table} (designation_id, category, key, number_key, type, value, country, validity)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO ${table} (designation_id, category, key, number_key, type, value, country, validity, note)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 }
 
@@ -145,6 +164,7 @@ export function writeIdentifiers(
       identifier.value,
       identifier.country ?? null,
       identifier.validity ?? null,
+      identifier.note ?? null,
     );
   }
 }

@@ -834,20 +834,74 @@ describe('company names on both tool surfaces', () => {
       organization('un:1', name),
       organization('un:2', `${name} Europe`),
     ]);
-    const strict = await runToolContract(screenNameTool, { name });
-    expect(strict.structuredContent).toMatchObject({
-      hits: [{ matchType: 'exact' }, { matchType: 'strong' }],
-    });
-    const fuzzy = await runToolContract(screenNameTool, { name, matchMode: 'fuzzy', minScore: 1 });
-    expect(fuzzy.structuredContent).toMatchObject({
-      hits: [
-        { matchType: 'exact' },
-        { matchType: 'strong' },
-        { source: 'ofac_sdn' },
-        { source: 'eu' },
-        { source: 'bis_el' },
-      ],
-    });
+    // A strict hit on a company leaves the lists without one searched for its shorter names.
+    for (const matchMode of ['strict', 'fuzzy'] as const) {
+      const beside = await runToolContract(screenNameTool, { name, matchMode, minScore: 1 });
+      expect(beside.structuredContent).toMatchObject({
+        hits: [
+          { source: 'un', matchType: 'exact' },
+          { source: 'un', matchType: 'strong' },
+          { source: 'ofac_sdn', matchedName: 'Rosneft', matchType: 'approximate' },
+          { source: 'eu', matchedName: 'Rosneft', matchType: 'approximate' },
+          { source: 'bis_el', matchedName: 'Rosneft', matchType: 'approximate' },
+        ],
+        matchModeUsed: matchMode,
+        totalAvailable: 5,
+      });
+      expect(textOf(beside).match(/\*\*Matched on:\*\* "Rosneft"/g)).toHaveLength(3);
+    }
+  });
+
+  it('ranks a misspelled name whose every word pairs above a company whose name is one of its words', async () => {
+    const full = 'Freedom Star General Trading Company LLC';
+    const partial = 'Freedom General Trading Port';
+    await loadNames([partial, ...holding('General'), ...holding('Trading')]);
+    const row = organization('ofac_sdn:47579', full);
+    const aliases = [{ name: 'Star Company', nameType: 'aka' as const }];
+    await harness.service.ingestDesignations([
+      { ...row, payload: { ...row.payload, aliases } },
+      organization('ofac_sdn:1', 'Joint Stock Company Star'),
+      organization('ofac_sdn:2', 'Freedom Star LLC'),
+    ]);
+    const name = 'Freedom Star Genral Trading Co LLC';
+    const expected = [
+      // Held in full and half of the query's own words, so more than the exception admits it.
+      { matchedName: 'Freedom Star LLC', covered: 3 },
+      // Its own alias `Star Company` holds one of the four words, so the full name stands for it.
+      { matchedName: full, covered: 6 },
+      { matchedName: 'Joint Stock Company Star', covered: 1 },
+      { matchedName: partial, covered: 3 },
+    ].map(({ covered, matchedName }) => ({
+      matchedName,
+      score: 1,
+      queryTokenCoverage: { covered, total: 6 },
+    }));
+    const whole = await runToolContract(screenNameTool, { name });
+    expect(whole.structuredContent).toMatchObject({ hits: expected, totalAvailable: 4 });
+    const headings = [...textOf(whole).matchAll(/^\*\*Matched on:\*\* "(.+?)"/gm)];
+    expect(headings.map(([, shown]) => shown)).toEqual(expected.map((hit) => hit.matchedName));
+    for (const [offset, hit] of expected.entries()) {
+      const page = await runToolContract(screenNameTool, { name, limit: 1, offset });
+      expect(page.structuredContent).toMatchObject({ hits: [hit], totalAvailable: 4 });
+    }
+    const past = await runToolContract(screenNameTool, { name, limit: 1, offset: 4 });
+    expect(past.structuredContent).toMatchObject({ hits: [], totalAvailable: 4 });
+  });
+
+  it('keeps a company typed beside business words above names that share only those words', async () => {
+    const partial = 'International Trading Services Bureau';
+    await loadNames([
+      partial,
+      'Meteksim',
+      ...['International', 'Trading', 'Consulting', 'Services'].flatMap(holding),
+    ]);
+    const name = 'Meteksim International Trading Consulting Services';
+    const hits = [
+      { matchedName: 'Meteksim', queryTokenCoverage: { covered: 1, total: 5 } },
+      { matchedName: partial, queryTokenCoverage: { covered: 3, total: 5 } },
+    ];
+    const screen = await runToolContract(screenNameTool, { name });
+    expect(screen.structuredContent).toMatchObject({ hits });
   });
 
   /** Both the structured names and the rendered headings must follow each tool's ranking. */

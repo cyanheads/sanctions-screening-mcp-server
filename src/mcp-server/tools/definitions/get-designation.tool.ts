@@ -14,7 +14,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { clampPageLimit, pageLimitSchema } from '@/mcp-server/normalize-inputs.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
+import {
+  earlierParserNotices,
+  harvestNotices,
+  regulationNotices,
+} from '@/services/screening/source-harvest.js';
 import {
   type DesignationRelationship,
   isOfacSource,
@@ -26,12 +30,12 @@ import {
   designationNotFound,
   ENTRY_ID_TEXT,
   HARVEST_AND_PARSER_NOTICE_TEXT,
+  IdentifierSchema,
   identifierValueText,
   LISTS_NOT_LOADED_RECOVERY,
   PROGRAM_TEXT,
   renderNotice,
   SCREENING_CAVEAT,
-  ValiditySchema,
 } from './_shared.js';
 
 const RELATIONSHIPS_PAGE_LIMIT = 100;
@@ -125,22 +129,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       )
       .describe('All published aliases / name variants.'),
     identifiers: z
-      .array(
-        z
-          .object({
-            type: z
-              .string()
-              .describe(
-                'Identifier category as the source labels it (e.g. Passport, National ID, SWIFT/BIC, Digital Currency Address - XBT). Contact details are labelled alike on every list that publishes them: Website, Email Address, Phone Number, Fax Number.',
-              ),
-            value: z
-              .string()
-              .describe('Identifier value exactly as published, letter case included.'),
-            country: z.string().optional().describe('Issuing country/authority, when published.'),
-            validity: ValiditySchema,
-          })
-          .describe('One structured identifier.'),
-      )
+      .array(IdentifierSchema)
       .describe(
         'Published identifiers: identity documents (passport, national ID, tax, registration) and, where the source publishes them, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone and fax numbers, email addresses, and websites.',
       ),
@@ -183,7 +172,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
             type: z
               .string()
               .describe(
-                "The source's own label for the value, verbatim (e.g. Vessel Flag, VESSEL TYPE, Secondary sanctions risk:, CurrentBelievedFlagOfShip; function on eu and DESIGNATION on un both name a role or office). Where a web page or notice prints none, a plain one (Grounds, Note, Final Rule link).",
+                "The source's own label for the value, verbatim (e.g. Vessel Flag, VESSEL TYPE, Secondary sanctions risk:, CurrentBelievedFlagOfShip; function on eu, Position on uk, and DESIGNATION on un each name a role or office). On uk and un, the name of a document (Passport, National Identifier, National Identification Number) labels a note the list prints on a document without a number. Where a web page or notice prints none, a plain one (Grounds, Note, Final Rule link).",
               ),
             value: z
               .string()
@@ -198,7 +187,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
           .describe('One published descriptive value.'),
       )
       .describe(
-        "Values the source publishes to describe the party rather than identify it, in published order: OFAC's vessel flag, type, and tonnage, aircraft model and operator, title, gender, and sanctions notes; the EU list's functions, in each language it writes them; the UN list's roles or offices; the UK list's designation source and measures imposed (DesignationSource, SanctionsImposed), then its ship details; the grounds, sections, schedules, start and end dates, and notice links of the lists from eu_833 to mdb_debarred; and, on ca and mdb_debarred, a name field as printed where it was divided into names. Empty when the source publishes none of these. Screening never matches on them.",
+        "Values the source publishes to describe the party rather than identify it, in published order: OFAC's vessel flag, type, and tonnage, aircraft model and operator, title, gender, and sanctions notes; the EU list's functions, in each language it writes them; the UN list's titles and roles or offices (TITLE, DESIGNATION); the UK list's titles, designation source and measures imposed (Title, DesignationSource, SanctionsImposed), then a person's positions, an entity's type (TypeOfEntity), or ship details; the grounds, sections, schedules, start and end dates, and notice links of the lists from eu_833 to mdb_debarred; and, on ca and mdb_debarred, a name field as printed where it was divided into names. On ca_terror, inforce-start-date is the day the entry's present wording took effect, not the day the entity was listed. Empty when the source publishes none of these. Screening never matches on them.",
       ),
     parentCompanies: z
       .array(z.string())
@@ -246,7 +235,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .string()
       .optional()
       .describe(
-        'Free-form remarks published by the source, when present. On eu, the remark on the entity, then the notes the list prints on single names ("low quality alias", "formerly known as"), each distinct text once and separated by a line break; a name note does not say which alias it describes. EU remarks on documents, addresses, birth details, and citizenships are not read.',
+        'Free-form remarks published by the source, when present. On ofac_*, the comment on the party. On eu, the remark on the entity, then the notes the list prints on single names ("low quality alias", "formerly known as"), each distinct text once and separated by a line break; a name note does not say which alias it describes. EU remarks on documents, addresses, birth details, and citizenships are not read.',
       ),
     caveat: z
       .string()
@@ -363,6 +352,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
     }
     notices.push(
       ...harvestNotices(harvestStates),
+      ...regulationNotices(harvestStates),
       ...earlierParserNotices(harvestStates, 'record'),
     );
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));

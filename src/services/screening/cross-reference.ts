@@ -3,14 +3,14 @@
  * and, per node, `sanctions_trace_ownership` (`screenNodes: true`). It screens
  * the entity's legal name and every other and transliterated name strict —
  * exact, then all tokens present with a legal form matching any spelling of
- * the same form (`Ltd` and `Limited`, `LLC` and `OOO`), never fuzzy — and looks
- * up its LEI and its
- * registration-authority ID as non-document identifiers, the registration ID
- * matching only an identifier published for the country of the entity's legal
- * jurisdiction. An ownership node with no Level 1 record has only its LEI, which
- * is looked up and never screened as a name. Hits merge to one per designation,
- * an OFAC entry's SDN and Consolidated records to one, each naming every input
- * that produced it, and the cap applies after the merge.
+ * the same form (`Ltd` and `Limited`, `LLC` and `OOO`), never fuzzy. A listing that
+ * prints the name without its legal form is a strong hit too, when it is of the
+ * country of the entity's legal jurisdiction. It also looks up the entity's LEI and
+ * its registration-authority ID as non-document identifiers, the registration ID
+ * matching only an identifier published for that country. An ownership node with no
+ * Level 1 record has only its LEI, which is looked up and never screened as a name.
+ * Hits merge to one per designation, an OFAC entry's SDN and Consolidated records to
+ * one, each naming every input that produced it, and the cap applies after the merge.
  * @module services/screening/cross-reference
  */
 
@@ -228,15 +228,15 @@ export function mergeCrossReferenceHits(results: readonly InputResult[]): CrossR
  * Cross-reference one GLEIF entity against every loaded watchlist and return the
  * first `limit` merged hits. Each distinct name fold is screened once and its
  * hits attributed to every input with that fold; an other name that folds to
- * nothing cannot be screened and is not listed. The registration number is
- * looked up only when the entity publishes a jurisdiction to gate it by, and a
- * not-available placeholder (`N/A`, `n.a.`) is no number: never looked up or
- * listed, by the rule ingest applies to every list's detail values. An
+ * nothing cannot be screened and is not listed. Listings without the legal form and
+ * the registration number are looked up only when the entity publishes a jurisdiction
+ * to gate them by, and a not-available placeholder (`N/A`, `n.a.`) is no number: never
+ * looked up or listed, by the rule ingest applies to every list's detail values. An
  * entity with no Level 1 record has no name, other name, or registration number,
  * so it is looked up by its LEI alone.
  */
 export async function crossReferenceEntity(
-  svc: Pick<ScreeningService, 'screenIdentifier' | 'screenName'>,
+  svc: Pick<ScreeningService, 'screenIdentifier' | 'screenName' | 'screenNameWithoutLegalForm'>,
   entity: CrossReferenceEntity,
   limit: number,
   ctx: Context,
@@ -278,7 +278,9 @@ export async function crossReferenceEntity(
         ctx,
       );
       if (result.totalAvailableBasis === 'lower_bound') totalAvailableBasis = 'lower_bound';
-      nameHits = result.hits;
+      const formless = country ? await svc.screenNameWithoutLegalForm(input.value, country) : [];
+      const held = new Set(result.hits.map((hit) => hit.designationId));
+      nameHits = [...result.hits, ...formless.filter((hit) => !held.has(hit.designationId))];
       screensByFold.set(key, nameHits);
     }
     return { input, nameHits };

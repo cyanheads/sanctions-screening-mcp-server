@@ -27,9 +27,36 @@ describe('vetCounterpartyPrompt', () => {
     const text = messages[0]!.content.type === 'text' ? messages[0]!.content.text : '';
     expect(text).not.toMatch(/beneficial owner/i);
     expect(vetCounterpartyPrompt.description).not.toMatch(/beneficial owner/i);
-    expect(text).toMatch(/accounting-consolidation parents/i);
+    expect(text).toContain('No link shows who owns a company or gives a percentage');
     // A parent GLEIF does not name is reported as such, not read as "no parent".
     expect(text).toMatch(/reporting exception/i);
+  });
+
+  it('keeps consolidating parents apart from fund managers, funds, and head offices', async () => {
+    const messages = await vetCounterpartyPrompt.generate({ name: 'Acme Corp' });
+    const text = messages[0]!.content.type === 'text' ? messages[0]!.content.text : '';
+    expect(text).toContain(
+      'It returns accounting-consolidation parents and subsidiaries, and also fund managers, umbrella funds, master funds, and the head offices of international branches: relationshipType on each edge says which.',
+    );
+    expect(text).toContain('a manager, not a parent company');
+    expect(text).toContain('vet a branch through its head office, which is the same legal entity');
+    expect(text).toContain('parentStatus covers accounting consolidation alone');
+    expect(text).toContain('say by which type of link the trace reached it');
+    // Every link the trace returned, not one chain of consolidation, groups the hits.
+    expect(text).not.toContain('accounting-consolidation parents and subsidiaries only');
+    expect(text).not.toContain('accounting-consolidation chain');
+  });
+
+  it('says when to leave fund links out of a trace, carries that to each branch, and reports it', async () => {
+    const messages = await vetCounterpartyPrompt.generate({ name: 'Acme Corp' });
+    const text = messages[0]!.content.type === 'text' ? messages[0]!.content.text : '';
+    expect(text).toContain(
+      "For a group whose funds hide its subsidiaries, such as a bank's or an insurer's, set includeFundLinks to false; leave it true when the counterparty is itself a fund or a fund manager.",
+    );
+    expect(text).toContain(
+      'with its lei, direction, depth, and any includeFundLinks, and screenNodes true',
+    );
+    expect(text).toContain('branches not traced, fund links left out, and hits not read');
   });
 
   it('summarizes what produced each match, a name or an identifier (#37, #56)', async () => {
@@ -97,6 +124,9 @@ describe('vetCounterpartyPrompt', () => {
     expect(text).not.toContain('byteTargetExceeded');
     expect(text).toContain('sanctionsScreen.hasMore');
     expect(text).toContain('so a hit it adds was not necessarily cut off');
+    expect(text).toContain(
+      'a listing without the legal form that the trace counted as strong is approximate there',
+    );
     expect(text).toContain('across every loaded list: leave sources unset');
     expect(text).toContain('official agency lists and Federal Register publications');
     expect(text).toContain('not proof of when the list last changed');

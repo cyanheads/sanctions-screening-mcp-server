@@ -9,8 +9,10 @@
  * @module services/screening/source-harvest
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import type { SqliteHandle, SyncState } from '@cyanheads/mcp-ts-core/mirror';
 import type { LocalCopyFingerprint } from '@/services/screening/document-ingest.js';
+import type { EuRegulation, RegulationCheck } from '@/services/screening/eu-regulations.js';
 import type { HarvestOutcome } from '@/services/screening/sanctions-ingest.js';
 import { DESIGNATION_TABLE, SOURCE_HARVEST_TABLE } from '@/services/screening/schema.js';
 import { entryIdCanChange, SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
@@ -43,6 +45,15 @@ const PARSER_ADDITIONS: readonly Partial<Record<SourceCode, ParserAddition>>[] =
     uk: { names: ['low-quality alias marks'] },
     un: { names: ['former-name marks'], record: ['roles', 'last-updated dates'] },
   },
+  {
+    ofac_sdn: { identifiers: ['notes on identifiers'], record: ['remarks'] },
+    ofac_consolidated: { identifiers: ['notes on identifiers'], record: ['remarks'] },
+    uk: {
+      identifiers: ['notes on identifiers'],
+      record: ['positions', 'titles', 'entity types'],
+    },
+    un: { identifiers: ['notes on identifiers'], record: ['titles'] },
+  },
 ];
 
 /** The parser version this release records on each list it harvests. */
@@ -70,6 +81,11 @@ export interface SourceFreshness {
    * reads.
    */
   publishedAt?: string;
+  /**
+   * The EU sanctions regulations published after the day of {@link publishedAt}, and
+   * when that was last looked up. On `eu` alone, once a look-up has finished.
+   */
+  regulationCheck?: RegulationCheck;
   /**
    * Stored entries that harvest's document no longer published and the run kept,
    * since they were more than half of the list. Absent when there are none.
@@ -125,6 +141,8 @@ export interface SourceHarvestState {
    * that recorded none; {@link LIST_PARSER_VERSION} for a list with no entries.
    */
   parserVersion: number;
+  /** {@link SourceFreshness.publishedAt} and its later regulations, when there are any. */
+  regulationsSince?: { fileDate: string; regulations: readonly EuRegulation[] };
   standing: HarvestStanding;
   /** {@link SourceFreshness.withheld}. */
   withheld?: number;
@@ -138,12 +156,13 @@ interface HarvestRow {
   local_copy_stamp: string | null;
   parser_stamp: string | null;
   published_at: string | null;
+  regulations_stamp: string | null;
   source: string;
   withheld_stamp: string | null;
 }
 
 const HARVEST_COLUMNS =
-  'source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp, local_copy_stamp';
+  'source, harvested_at, published_at, attempt_started_at, attempt_status, parser_stamp, withheld_stamp, local_copy_stamp, regulations_stamp';
 
 /** Every recorded row by list. A list no run has recorded has none. */
 function readRows(handle: SqliteHandle): Map<string, HarvestRow> {
@@ -172,6 +191,13 @@ function readCurrentRows(
 const attemptOf = (row: HarvestRow | undefined): string | undefined =>
   row?.attempt_started_at ?? undefined;
 
+/** The part of a row that says which harvest it records and which run last attempted it. */
+type StampedRow = Pick<HarvestRow, 'attempt_started_at' | 'harvested_at'>;
+
+/** What every stamp ends or opens with, so that it counts beside that row alone. */
+const rowKey = (row: StampedRow): string =>
+  `${row.harvested_at ?? ''}|${row.attempt_started_at ?? ''}`;
+
 /**
  * The stamp that ties a number to the row it was written with: the parser version
  * that read a harvest, or the entries that harvest withheld. A release that does
@@ -180,11 +206,8 @@ const attemptOf = (row: HarvestRow | undefined): string | undefined =>
  * failed after committing pages. The stamp then no longer matches its row and
  * stops counting.
  */
-function rowStamp(
-  value: number,
-  row: Pick<HarvestRow, 'attempt_started_at' | 'harvested_at'>,
-): string {
-  return `${value}:${row.harvested_at ?? ''}|${row.attempt_started_at ?? ''}`;
+function rowStamp(value: number, row: StampedRow): string {
+  return `${value}:${rowKey(row)}`;
 }
 
 /** The number a row's `column` holds, or 0 when it holds none written with that row. */
@@ -199,11 +222,33 @@ function stampedValue(
 }
 
 /** The stamp that ties a local `file:` copy's `(mtimeMs, sha256)` to the row it was written with. */
-function localCopyRowStamp(
-  copy: LocalCopyFingerprint,
-  row: Pick<HarvestRow, 'attempt_started_at' | 'harvested_at'>,
-): string {
-  return `${copy.mtimeMs}:${copy.sha256}:${row.harvested_at ?? ''}|${row.attempt_started_at ?? ''}`;
+function localCopyRowStamp(copy: LocalCopyFingerprint, row: StampedRow): string {
+  return `${copy.mtimeMs}:${copy.sha256}:${rowKey(row)}`;
+}
+
+/** What `regulations_stamp` holds: a {@link RegulationCheck}, and the row it was written with. */
+const RegulationStampSchema = z.object({
+  checkedAt: z.string(),
+  regulations: z.array(z.object({ celex: z.string(), publishedOn: z.string() })),
+  row: z.string(),
+});
+
+/**
+ * The regulation check a row holds, or undefined when none was written with that row.
+ * A stamp in any other form is none, as for the other stamps, and the next `eu` harvest
+ * writes it again. Read any other way, that one row would fail every harvest and most screens.
+ */
+function stampedRegulations(row: HarvestRow | undefined): RegulationCheck | undefined {
+  if (!row?.harvested_at || !row.regulations_stamp) return;
+  let stamp: unknown;
+  try {
+    stamp = JSON.parse(row.regulations_stamp);
+  } catch {
+    return;
+  }
+  const { data } = RegulationStampSchema.safeParse(stamp);
+  if (data?.row !== rowKey(row)) return;
+  return { checkedAt: data.checkedAt, regulations: data.regulations };
 }
 
 /** The local-copy fingerprint a row holds, or undefined when none was written with that row. */
@@ -238,9 +283,9 @@ export function readLocalCopyStamp(
 /**
  * Record each list's result in a run under that run's `startedAt`. A harvested
  * list replaces its harvest time, publisher date, parser version, withheld count,
- * and local-copy stamp; a failed one records only the attempt, so all five keep
- * what its last success wrote (re-stamped with the new attempt start). The caller
- * owns the transaction.
+ * local-copy stamp, and newer regulations; a failed one records only the attempt, so
+ * all six keep what its last success wrote (re-stamped with the new attempt start).
+ * The caller owns the transaction.
  */
 export function writeHarvestOutcomes(
   handle: SqliteHandle,
@@ -250,7 +295,7 @@ export function writeHarvestOutcomes(
   if (outcomes.length === 0) return;
   const held = readRows(handle);
   const write = handle.prepare(
-    `INSERT INTO ${SOURCE_HARVEST_TABLE} (${HARVEST_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status, parser_stamp = excluded.parser_stamp, withheld_stamp = excluded.withheld_stamp, local_copy_stamp = excluded.local_copy_stamp`,
+    `INSERT INTO ${SOURCE_HARVEST_TABLE} (${HARVEST_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO UPDATE SET harvested_at = excluded.harvested_at, published_at = excluded.published_at, attempt_started_at = excluded.attempt_started_at, attempt_status = excluded.attempt_status, parser_stamp = excluded.parser_stamp, withheld_stamp = excluded.withheld_stamp, local_copy_stamp = excluded.local_copy_stamp, regulations_stamp = excluded.regulations_stamp`,
   );
   for (const outcome of outcomes) {
     const before = held.get(outcome.source);
@@ -258,6 +303,7 @@ export function writeHarvestOutcomes(
     const version = harvested ? LIST_PARSER_VERSION : stampedValue(before, 'parser_stamp');
     const withheld = harvested ? (outcome.withheld ?? 0) : stampedValue(before, 'withheld_stamp');
     const localCopy = harvested ? outcome.localCopy : stampedLocalCopy(before);
+    const regulations = harvested ? outcome.regulationCheck : stampedRegulations(before);
     const row = {
       harvested_at: harvested ? outcome.harvestedAt : (before?.harvested_at ?? null),
       published_at: harvested ? (outcome.publishedAt ?? null) : (before?.published_at ?? null),
@@ -272,6 +318,7 @@ export function writeHarvestOutcomes(
       version > 0 ? rowStamp(version, row) : null,
       withheld > 0 ? rowStamp(withheld, row) : null,
       localCopy && row.harvested_at ? localCopyRowStamp(localCopy, row) : null,
+      regulations ? JSON.stringify({ ...regulations, row: rowKey(row) }) : null,
     );
   }
 }
@@ -294,11 +341,13 @@ export function readSanctionsFreshness(
       if (!row?.harvested_at) return { code };
       const withheld = stampedValue(row, 'withheld_stamp');
       const fromLocalCopy = stampedLocalCopy(row) !== undefined;
+      const regulationCheck = stampedRegulations(row);
       return {
         code,
         lastHarvestedAt: row.harvested_at,
         ...(fromLocalCopy ? { fromLocalCopy: true as const } : {}),
         ...(row.published_at ? { publishedAt: row.published_at } : {}),
+        ...(regulationCheck ? { regulationCheck } : {}),
         ...(withheld > 0 ? { withheld } : {}),
       };
     }),
@@ -399,10 +448,14 @@ export function readHarvestStates(
   return SOURCE_CODES.filter((code) => sources.includes(code)).map((code) => {
     const row = rows.get(code);
     const withheld = stampedValue(row, 'withheld_stamp');
+    const regulations = stored.has(code) ? (stampedRegulations(row)?.regulations ?? []) : [];
     return {
       code,
       standing: standingOf(code),
       parserVersion: stored.has(code) ? stampedValue(row, 'parser_stamp') : LIST_PARSER_VERSION,
+      ...(row?.published_at && regulations.length > 0
+        ? { regulationsSince: { fileDate: row.published_at, regulations } }
+        : {}),
       ...(withheld > 0 ? { withheld } : {}),
     };
   });
@@ -410,7 +463,10 @@ export function readHarvestStates(
 
 const inWords = new Intl.ListFormat('en', { type: 'conjunction' });
 
-/** The UTC day of a recorded time: a list is refreshed about daily, so the hour says nothing. */
+/**
+ * The day a recorded time or a document's date prints. A list is refreshed about daily,
+ * so the hour says nothing.
+ */
 const dayOf = (at: string): string => at.slice(0, 10);
 
 /**
@@ -444,6 +500,31 @@ function groupBySentence(
  */
 export function harvestNotices(states: readonly SourceHarvestState[]): string[] {
   return [...standingNotices(states), ...withheldNotices(states)];
+}
+
+/**
+ * That `eu` was read from a file older than EU sanctions regulations since published,
+ * how many of those are known, and the day of the latest. Empty when none is known, and
+ * for a result that does not cover the list. It holds of the list, not of a page, so a
+ * paged tool passes whether this is its `firstPage`, and later pages leave it out.
+ *
+ * It claims what the dates prove: the parties of those regulations are not in the file.
+ * Not that there are any, and not how many regulations there are in all.
+ */
+export function regulationNotices(
+  states: readonly Pick<SourceHarvestState, 'code' | 'regulationsSince'>[],
+  firstPage = true,
+): string[] {
+  if (!firstPage) return [];
+  return states.flatMap(({ code, regulationsSince }) => {
+    const latest = regulationsSince?.regulations.at(-1)?.publishedOn;
+    if (!regulationsSince || !latest) return [];
+    const { fileDate, regulations } = regulationsSince;
+    const file = `${code} was read from a file dated ${dayOf(fileDate)}.`;
+    return regulations.length === 1
+      ? `${file} At least 1 EU sanctions regulation was published after that, on ${latest}, so parties it adds, changes, or removes are not reflected here.`
+      : `${file} At least ${regulations.length} EU sanctions regulations were published after that, the latest on ${latest}, so parties they add, change, or remove are not reflected here.`;
+  });
 }
 
 /**

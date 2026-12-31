@@ -17,7 +17,11 @@ import {
   SCREENING_CAVEAT,
 } from '@/mcp-server/tools/definitions/_shared.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
+import {
+  earlierParserNotices,
+  harvestNotices,
+  regulationNotices,
+} from '@/services/screening/source-harvest.js';
 import {
   isOfacSource,
   SOURCE_CODES,
@@ -44,7 +48,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
   name: 'sanctions-screening-mcp-server: designation',
   title: 'sanctions-screening-mcp-server: designation',
   description:
-    "The full record of one designation, by source list and entry ID, the list's published reference number, or, on uk and eu, the UN reference number it implements. It holds what sanctions_get_designation returns, except that an OFAC record's links to other designations come all at once, not in pages. On each link, direction says which side this entry is on: from, this entry is the subject of type (this entry, type, linked entry); to, the linked entry is the subject (linked entry, type, this entry). notice, when present, says that the list's latest refresh did not complete, that no harvest of it is recorded, that it kept entries its latest document leaves out, or that an earlier version of this server harvested it, with the fields its entries may be missing. An entry OFAC has removed is not found; when its removal is on record here, the error gives the date and OFAC's change file. Values are as published, but not every published field is read, so a missing field does not show that the source omitted it. A screening aid, not a determination.",
+    "The full record of one designation, by source list and entry ID, the list's published reference number, or, on uk and eu, the UN reference number it implements. It holds what sanctions_get_designation returns, except that an OFAC record's links to other designations come all at once, not in pages. On each link, direction says which side this entry is on: from, this entry is the subject of type (this entry, type, linked entry); to, the linked entry is the subject (linked entry, type, this entry). notice, when present, says that the list's latest refresh did not complete, that no harvest of it is recorded, that it kept entries its latest document leaves out, or that an earlier version of this server harvested it, with the fields its entries may be missing. On eu it also says how many EU sanctions regulations are known to be published after the day of the file the list was read from; the absence of that sentence does not show that the file is current. An entry OFAC has removed is not found; when its removal is on record here, the error gives the date and OFAC's change file. Values are as published, but not every published field is read, so a missing field does not show that the source omitted it. On ca_terror, the inforce-start-date feature is the day the entry's present wording took effect, not the day the entity was listed. A screening aid, not a determination.",
   mimeType: 'application/json',
   // A designation only changes when its source list republishes, which this
   // server picks up on the daily refresh cron. Scoped private, not public: the
@@ -122,6 +126,7 @@ export const designationResource = resource('sanctions://designation/{source}/{e
       : undefined;
     const notice = [
       ...harvestNotices(harvestStates),
+      ...regulationNotices(harvestStates),
       ...earlierParserNotices(harvestStates, 'record'),
     ].join(' ');
     return {

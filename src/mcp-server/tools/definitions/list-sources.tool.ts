@@ -100,7 +100,7 @@ export const SourcesPayloadSchema = z.object({
   sanctionsReady: z
     .boolean()
     .describe(
-      'True once the lists can be screened: a refresh has loaded every list, or every one but eu_833, ca, dhs_uflpa, dod_1260h, fincen_sm, or mdb_debarred. coverageNotice names a list that holds no records.',
+      'True once the lists can be screened: a refresh has loaded every list, or every one but eu_833, ca, ca_terror, dhs_uflpa, dod_1260h, fincen_sm, or mdb_debarred. coverageNotice names a list that holds no records.',
     ),
   sanctionsAsOf: z
     .string()
@@ -145,7 +145,9 @@ export const SourcesPayloadSchema = z.object({
           relationshipCount: z
             .number()
             .optional()
-            .describe('GLEIF Level 2 ownership relationships loaded (gleif only).'),
+            .describe(
+              'GLEIF Level 2 relationships loaded, the links that sanctions_trace_ownership follows (gleif only).',
+            ),
           reportingExceptionCount: z
             .number()
             .optional()
@@ -168,7 +170,34 @@ export const SourcesPayloadSchema = z.object({
             .string()
             .optional()
             .describe(
-              "The date the publisher put on the document that harvest read, ISO 8601 at the precision and offset published (a date-only value stays YYYY-MM-DD): OFAC DateOfIssue, EU generationDate, UK DateGenerated, UN dateGenerated, each CSL list's source_last_updated, the date of the consolidated text of eu_833, the page date of dhs_uflpa, and the latest notice read for dod_1260h. It dates the document, not the last change to the list's content: some publishers move it when nothing in the list changed (the UN file is regenerated daily), and amendments to eu_833 after its date are missing until the next text. Absent with lastHarvestedAt, or when the document carried no date this server reads.",
+              "The date the publisher put on the document that harvest read, ISO 8601 at the precision and offset published (a date-only value stays YYYY-MM-DD): OFAC DateOfIssue, EU generationDate, UK DateGenerated, UN dateGenerated, each CSL list's source_last_updated, the date of the consolidated text of eu_833, the day up to which the regulation behind ca_terror is consolidated, the page date of dhs_uflpa, and the latest notice read for dod_1260h. It dates the document, not the last change to the list's content: some publishers move it when nothing in the list changed (the UN file is regenerated daily), and amendments to eu_833 after its date are missing until the next text. Absent with lastHarvestedAt, or when the document carried no date this server reads.",
+            ),
+          newerRegulations: z
+            .object({
+              checkedAt: z
+                .string()
+                .describe(
+                  'When they were last looked up (UTC ISO 8601). A look-up that fails changes neither this nor the regulations found before it.',
+                ),
+              regulations: z
+                .array(
+                  z
+                    .object({
+                      number: z.string().describe('The regulation as it is cited, e.g. 2026/2829.'),
+                      publishedOn: z
+                        .string()
+                        .describe('The day the Official Journal published it, YYYY-MM-DD.'),
+                      url: z.string().describe('The regulation on EUR-Lex.'),
+                    })
+                    .describe('One EU sanctions regulation.'),
+                )
+                .describe(
+                  "Those found, earliest first. Empty when none was found. There can be more, since the Publications Office's answers sometimes leave acts out.",
+                ),
+            })
+            .optional()
+            .describe(
+              'EU sanctions regulations published after the day of publishedAt, so nothing they change is in the stored list (eu only). Many change entries, or only articles, and add nobody: read the regulation itself. Those that amend Regulation 833/2014 are left out, since eu_833 is that list. Absent until a look-up has finished, which means unknown, not none.',
             ),
           url: z
             .string()
@@ -182,7 +211,7 @@ export const SourcesPayloadSchema = z.object({
         ),
     )
     .describe(
-      "All supported sources, the screened lists then the GLEIF dataset. coverageNotice names those with nothing loaded or with withheld removals. A miss says nothing of what a list leaves out: restrictions on many lists, eu_833 and the OFAC, EU, and UK sanctions among them, also reach companies that a listed party owns, named there or not; eu_833 leaves out parties that the regulation names only in an article, such as the Russian Direct Investment Fund; ca holds the listings under Canada's two autonomous sanctions acts, not its listed terrorist entities or its United Nations measures; mdb_debarred leaves out other banks' debarments of a year or less, those the IDB does not enforce, and every other bank, and keeps an entry whose end date has passed; fincen_sm leaves out rescinded measures, affiliates named only in an order, and measures against a country or a class of transactions.",
+      "All supported sources, the screened lists then the GLEIF dataset. coverageNotice names those with nothing loaded or with withheld removals. A miss says nothing of what a list leaves out: restrictions on many lists, eu_833 and the OFAC, EU, and UK sanctions among them, also reach companies that a listed party owns, named there or not; eu_833 leaves out parties that the regulation names only in an article, such as the Russian Direct Investment Fund; ca holds the listings under Canada's two autonomous sanctions acts, not its United Nations measures; ca_terror comes from a consolidated text that a new listing can take weeks to reach; mdb_debarred leaves out other banks' debarments of a year or less, those the IDB does not enforce, and every other bank, and keeps an entry whose end date has passed; fincen_sm leaves out rescinded measures, affiliates named only in an order, and measures against a country or a class of transactions.",
     ),
   ofacRemovals: z
     .object({
@@ -219,6 +248,20 @@ export const SourcesPayloadSchema = z.object({
       "The record of entries OFAC has removed, read from OFAC's change files. loaded false means a removed entry looks the same as one never listed.",
     ),
 });
+
+/** The `format()` line for the regulations newer than the `eu` file, for a harvested list. */
+function newerRegulationsLine(
+  newer: z.infer<typeof SourcesPayloadSchema>['sources'][number]['newerRegulations'],
+): string {
+  const label = '**EU sanctions regulations published after this document:**';
+  if (!newer) return `${label} unknown, no look-up for them has finished`;
+  const checked = `last looked up ${newer.checkedAt}`;
+  if (newer.regulations.length === 0) return `${label} none found, ${checked}`;
+  const named = newer.regulations.map(
+    ({ number, publishedOn, url }) => `${markdownLink(number, url)} (${publishedOn})`,
+  );
+  return `${label} at least ${named.length}, ${checked}: ${named.join(', ')}`;
+}
 
 export const listSourcesTool = tool('sanctions_list_sources', {
   title: 'sanctions-screening-mcp-server: list sources',
@@ -290,6 +333,9 @@ export const listSourcesTool = tool('sanctions_list_sources', {
             ? '**Last harvested:** not recorded'
             : `**Last harvested:** ${s.lastHarvestedAt}${s.fromLocalCopy ? ' (from a local copy)' : ''} | **Document date:** ${s.publishedAt ?? 'none read from the document'}`,
         );
+      }
+      if (s.newerRegulations || (s.code === 'eu' && s.lastHarvestedAt !== undefined)) {
+        lines.push(newerRegulationsLine(s.newerRegulations));
       }
       if (s.reportingExceptionCount !== undefined) {
         lines.push(`**Reporting exceptions:** ${s.reportingExceptionCount}`);

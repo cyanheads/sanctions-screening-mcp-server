@@ -242,9 +242,16 @@ export function identifierProbes(
   return probes.filter((probe) => probe.key.length > 0);
 }
 
-/** The same published identifier: a number marked `Fraudulent` and the same number unmarked are two. */
+/**
+ * The same published identifier: a number marked `Fraudulent` and the same number
+ * unmarked are two, and so is one number printed with two notes.
+ */
 const sameIdentifier = (a: IdentifierRecord, b: IdentifierRecord): boolean =>
-  a.type === b.type && a.value === b.value && a.country === b.country && a.validity === b.validity;
+  a.type === b.type &&
+  a.value === b.value &&
+  a.country === b.country &&
+  a.validity === b.validity &&
+  a.note === b.note;
 
 /** `held` with each identifier of `more` it does not already list appended, in order. */
 export function mergeIdentifiers(

@@ -795,7 +795,7 @@ describe('a 0.6.1 mirror (schema version 2) opened by the current service', () =
     const after = await runToolContract(listSourcesTool, {});
     expect(after.isError).toBeFalsy();
     const refreshed = after.structuredContent as SourcesPayload;
-    expect(recorded()).toBe(17);
+    expect(recorded()).toBe(18);
     expect(refreshed).not.toHaveProperty('lastRefresh');
     for (const row of refreshed.sources.filter((source) => source.code !== 'gleif')) {
       expect(row.lastHarvestedAt! >= startedAt!, row.code).toBe(true);
@@ -839,7 +839,7 @@ describe('a 0.7.0 mirror opened by the current service', () => {
     ).toBe(1);
     expect(
       upgraded.prepare<{ stamp: string }>('SELECT stamp FROM designation_identifier_stamp').get(),
-    ).toEqual({ stamp: `v2:${startedAt}` });
+    ).toEqual({ stamp: `v3:${startedAt}` });
   });
 });
 
@@ -970,7 +970,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
     expect(await screenIdentifier('IMO 9900112')).toEqual(['ofac_sdn:MARKED-1']);
     const handle = await getScreeningService().designations.raw();
     expect(markedRows(handle)).toEqual(MARKED_ROWS);
-    expect(stamp(handle)).toBe('v2:|2026-09-24T04:00:00.000Z');
+    expect(stamp(handle)).toBe('v3:|2026-09-24T04:00:00.000Z');
 
     // The mark reaches the lookup's hit; an unmarked identifier has no such field.
     const lookUp = (value: string) =>
@@ -994,7 +994,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
     expect(await screenIdentifier('IMO 9900112')).toEqual(['ofac_sdn:MARKED-1']);
     const handle = await getScreeningService().designations.raw();
     expect(markedRows(handle)).toEqual(MARKED_ROWS);
-    expect(stamp(handle)).toBe('v2:|2026-09-24T04:00:00.000Z');
+    expect(stamp(handle)).toBe('v3:|2026-09-24T04:00:00.000Z');
   });
 
   describe('while the current service is serving it (#124)', () => {
@@ -1045,7 +1045,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
         expect(stamp(other)).toBe('v1:|2026-09-24T04:00:00.000Z');
         expect(await markedHit()).toEqual(MARKED_HIT);
         expect(markedRows(other)).toEqual(MARKED_ROWS);
-        expect(stamp(other)).toBe('v2:|2026-09-24T04:00:00.000Z');
+        expect(stamp(other)).toBe('v3:|2026-09-24T04:00:00.000Z');
       }
     });
 
@@ -1073,7 +1073,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
       setRun('complete', '2026-09-25T04:00:00.000Z');
       expect(await screenIdentifier('9900124')).toEqual(['ofac_sdn:MARKED-1']);
       expect(await screenIdentifier('9900112')).toEqual([]);
-      expect(stamp(other)).toBe('v2:2026-09-25T04:00:00.000Z');
+      expect(stamp(other)).toBe('v3:2026-09-25T04:00:00.000Z');
     });
 
     it('serves an index under the current rules through a run, neither rebuilding it nor waiting for the writer', async () => {
@@ -1087,7 +1087,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
       } finally {
         other.exec('ROLLBACK');
       }
-      expect(stamp(other)).toBe('v2:|2026-09-24T04:00:00.000Z');
+      expect(stamp(other)).toBe('v3:|2026-09-24T04:00:00.000Z');
     });
 
     it('rebuilds an index an earlier release rewrote during a run', async () => {
@@ -1301,6 +1301,136 @@ describe('a 0.9.1 mirror opened by the current service', () => {
     } finally {
       await store.close();
     }
+  });
+});
+
+describe('a 0.9.5 mirror opened by the current service', () => {
+  /** Both identifier indexes in the columns 0.9.5 gives them, which hold no note. */
+  const V095_IDENTIFIER_DDL = ['designation_identifier', 'ofac_removal_identifier']
+    .map(
+      (table) => `
+  DROP TABLE IF EXISTS ${table};
+  CREATE TABLE ${table} (
+    designation_id TEXT NOT NULL,
+    category       TEXT NOT NULL,
+    key            TEXT NOT NULL,
+    number_key     TEXT,
+    type           TEXT NOT NULL,
+    value          TEXT NOT NULL,
+    country        TEXT,
+    validity       TEXT
+  );`,
+    )
+    .join('');
+
+  /** The columns an earlier open left on `table`. */
+  const columnsOf = (handle: SqliteHandle, table: string) =>
+    handle
+      .prepare<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`)
+      .all()
+      .map((column) => column.name);
+
+  /** Hand the closed file to `write`, then leave an unopened service on it. */
+  async function asEarlierRelease(write: (handle: SqliteHandle) => void): Promise<void> {
+    await getScreeningService().close();
+    resetScreeningService();
+    const store = sqliteMirrorStore({ path, ...designationStoreSpec });
+    write(await store.raw());
+    await store.close();
+    initScreeningService();
+  }
+
+  /** What 0.9.5's open leaves of both indexes: its own tables, and one row to find the removal by. */
+  function openAsV095(handle: SqliteHandle): void {
+    handle.exec(V095_IDENTIFIER_DDL);
+    handle.exec(
+      "INSERT INTO ofac_removal_identifier (designation_id, category, key, type, value) SELECT id, 'digital_currency_address', '0xfedcba9876543210fedcba9876543210fedcba98', 'Digital Currency Address - ETH', '0xfedcba9876543210fedcba9876543210fedcba98' FROM ofac_removal WHERE source_entry_id = 'FX-1101' LIMIT 1",
+    );
+    handle.exec(
+      "INSERT OR REPLACE INTO designation_identifier_stamp (id, stamp) VALUES (1, 'v2:|2026-09-24T04:00:00.000Z')",
+    );
+  }
+
+  const REMOVED_WALLET = '0xfedcba9876543210fedcba9876543210fedcba98';
+  const removalsOf = async (value: string) =>
+    (
+      await getScreeningService().screenRemovedIdentifier({
+        value,
+        type: 'any',
+        sources: ['ofac_sdn', 'ofac_consolidated'],
+      })
+    ).map((match) => match.sourceEntryId);
+
+  beforeEach(async () => {
+    const service = getScreeningService();
+    await service.recordChangePublications(
+      [{ publicationId: 2, uploadedAt: '2023-03-21T00:00:00' }],
+      '2026-12-28T04:00:00.000Z',
+    );
+    for (const file of FIXTURE_CHANGE_FILES) await service.ingestChangeFile(file);
+    await asEarlierRelease(openAsV095);
+  });
+
+  it('answers a lookup of a listed entry and of one OFAC removed, without a reload', async () => {
+    expect(await screenIdentifier('X1234567')).toEqual(['ofac_sdn:FX-1001']);
+    expect(await removalsOf(REMOVED_WALLET)).toEqual(['FX-1101']);
+    const handle = await getScreeningService().designations.raw();
+    expect(columnsOf(handle, 'designation_identifier')).toContain('note');
+    expect(columnsOf(handle, 'ofac_removal_identifier')).toContain('note');
+  });
+
+  it('gains the column for newer EU regulations in place, keeping its harvest dates', async () => {
+    await getScreeningService().rebuildSearchIndexes([
+      { source: 'eu', status: 'harvested', harvestedAt: '2026-12-30T04:01:00.000Z' },
+    ]);
+    await asEarlierRelease((handle) => {
+      handle.exec('ALTER TABLE source_harvest DROP COLUMN regulations_stamp');
+      expect(columnsOf(handle, 'source_harvest')).not.toContain('regulations_stamp');
+    });
+    const eu = (await getScreeningService().sanctionsFreshness()).sources.find(
+      ({ code }) => code === 'eu',
+    );
+    expect(eu).toEqual({ code: 'eu', lastHarvestedAt: '2026-12-30T04:01:00.000Z' });
+    const handle = await getScreeningService().designations.raw();
+    expect(columnsOf(handle, 'source_harvest')).toContain('regulations_stamp');
+  });
+
+  it('can still store a removal after the upgrade', async () => {
+    const service = getScreeningService();
+    for (const file of FIXTURE_CHANGE_FILES) await service.ingestChangeFile(file);
+    expect(await removalsOf(REMOVED_WALLET)).toEqual(['FX-1101']);
+  });
+
+  it('is rebuilt with its notes after 0.9.5 has opened it again', async () => {
+    const noted: NormalizedDesignation = {
+      id: 'uk:NOTED-1',
+      source: 'uk',
+      sourceEntryId: 'NOTED-1',
+      entityType: 'person',
+      primaryName: 'Noted Holder',
+      payload: {
+        aliases: [],
+        identifiers: [{ type: 'Passport', value: 'NT700700', note: 'Officially cancelled.' }],
+        addresses: [],
+        datesOfBirth: [],
+        nationalities: [],
+      },
+    };
+    const service = getScreeningService();
+    await service.ingestDesignations([noted]);
+    const held = async () =>
+      (
+        await getScreeningService().screenIdentifier({
+          value: 'NT700700',
+          type: 'passport',
+          sources: ['uk'],
+        })
+      ).map((hit) => hit.matchedIdentifiers);
+    expect(await held()).toEqual([noted.payload.identifiers]);
+
+    await asEarlierRelease(openAsV095);
+    expect(await held()).toEqual([noted.payload.identifiers]);
+    expect(await removalsOf(REMOVED_WALLET)).toEqual(['FX-1101']);
   });
 });
 

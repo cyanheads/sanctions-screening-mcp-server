@@ -14,6 +14,7 @@ interface ListedRow {
   designationDate?: string;
   entityType: string;
   matchingIdentifierCount?: number;
+  matchingIdentifiers?: IdentifierRecord[];
   primaryName: string;
   program?: string;
   referenceNumber?: string;

@@ -142,6 +142,19 @@ export const REQUIRED_ANNEXES = {
   ),
 } as const;
 
+/**
+ * The table of Article 5bc's countries, which a text can print at the end of Annex LV.
+ * Its first title is the heading of {@link COUNTRY_ANNEX}, but for a no-break space.
+ */
+export const COUNTRY_TABLE = table(
+  row('List of countries referred to in Article\u{a0}5bc', 'Date of application'),
+  row('Kyrgyzstan', '7.1.2027'),
+);
+
+/** Annex LVII, which lists countries: its heading, and `body` when the table stands where it belongs. */
+export const countryAnnex = (body = '<p class="norm"/>') =>
+  annex('LVII', 'List of countries referred to in Article 5bc', body);
+
 export const REFERENCE_LINE = '02014R0833 — EN — 25.06.2024 — 021.001';
 
 /** A whole text: its reference line, an article, and its annexes. */

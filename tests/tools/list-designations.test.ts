@@ -10,13 +10,14 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
-import type { NormalizedDesignation } from '@/services/screening/types.js';
+import { IDENTIFIER_TYPES, publishedKeys } from '@/services/screening/identifier-matching.js';
+import type { NormalizedDesignation, SourceCode } from '@/services/screening/types.js';
 import {
   emptyGlobalService,
   type SeededService,
   seededGlobalService,
 } from '../services/_helpers.js';
-import { list, makeDesignation } from './_listing.js';
+import { list, makeDesignation, walk, withIdentifiers } from './_listing.js';
 import { CONSTRUCT_VALUES, expectReadBack } from './_markdown-readback.js';
 
 /** Corpus covering all program delimiters, identifier categories, and OFAC copy overlaps. */
@@ -286,7 +287,7 @@ describe('sanctions_list_designations (seeded + custom corpus)', () => {
     const plan = raw
       .prepare<{ detail: string }>(
         `EXPLAIN QUERY PLAN
-         SELECT d.source, d.source_entry_id, d.program, COUNT(*) AS matching_count
+         SELECT d.source, d.source_entry_id, d.program
          FROM designation_identifier i
          JOIN designation d ON d.id = i.designation_id
          WHERE i.category = ?
@@ -457,7 +458,8 @@ describe('sanctions_list_designations (seeded + custom corpus)', () => {
 
   it('collapses shared OFAC copies, counts them once, and completes sources when only Consolidated matched', async () => {
     // 1. Both OFAC lists selected, both copies match SHARED-PROG + digital_currency_address:
-    //    keeps ofac_sdn (2 wallets, date 2025-10-22), sources names both lists, totalAvailable = 1.
+    //    keeps ofac_sdn (date 2025-10-22), sources names both lists, totalAvailable = 1, and the
+    //    count covers both records: the 2 wallets they share and the Consolidated record's 2 more.
     const bothMatch = await list({
       sources: ['ofac_sdn', 'ofac_consolidated'],
       program: 'SHARED-PROG',
@@ -470,7 +472,7 @@ describe('sanctions_list_designations (seeded + custom corpus)', () => {
       sourceEntryId: '17022',
       sources: ['ofac_sdn', 'ofac_consolidated'],
       designationDate: '2025-10-22',
-      matchingIdentifierCount: 2,
+      matchingIdentifierCount: 4,
     });
     expect(bothMatch.text).toContain(
       '**Also listed on:** OFAC Consolidated Sanctions List (`ofac_consolidated`)',
@@ -516,6 +518,235 @@ describe('sanctions_list_designations (seeded + custom corpus)', () => {
 
     const consOnly = await list({ sources: ['ofac_consolidated'], program: 'SHARED-PROG' });
     expect(consOnly.designations[0]?.sources).toEqual(['ofac_consolidated']);
+  });
+
+  describe('with includeIdentifiers', () => {
+    const wallet = (digit: number) => ({
+      type: 'Digital Currency Address - ETH',
+      value: `0x${String(digit).repeat(40)}`,
+    });
+
+    it('returns the identifiers of the category as published, on both surfaces', async () => {
+      const result = await list({
+        sources: ['ofac_sdn'],
+        program: 'DPRK3',
+        identifierType: 'digital_currency_address',
+        includeIdentifiers: true,
+      });
+      expect(result.designations.map((row) => row.matchingIdentifiers)).toEqual([
+        [
+          {
+            type: 'Digital Currency Address - ETH',
+            value: '0x098B716B8Aaf21512996dC57EB0615e2383E2f96',
+          },
+          {
+            type: 'Digital Currency Address - ETH',
+            value: '0xa0e1c89Ef1a489c9C7dE96311eD5Ce5D32c20E4B',
+          },
+          { type: 'Digital Currency Address - XBT', value: '1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7' },
+        ],
+        [wallet(1)],
+      ]);
+      expect(result.text).toContain(
+        '**Matching identifiers:** 3\n- **Digital Currency Address - ETH:** 0x098B716B8Aaf21512996dC57EB0615e2383E2f96\n- **Digital Currency Address - ETH:** 0xa0e1c89Ef1a489c9C7dE96311eD5Ce5D32c20E4B\n- **Digital Currency Address - XBT:** 1KAt6STtisWMMVo5XGdos9P7DBNNsFfjx7\n\n### Multi-Program Cyber Org\n',
+      );
+      expect(result.text).not.toContain('KP-999');
+    });
+
+    it('shows the country, the mark, and the note of each, and counts one number marked and unmarked as two', async () => {
+      const published = [
+        { type: 'Passport', value: 'P 100', country: 'Testland', validity: 'Fraudulent' },
+        { type: 'Passport', value: 'P 100', country: 'Testland' },
+        { type: 'Stateless Person Passport', value: 'S-9', note: 'Expired 25 June 2014.' },
+      ];
+      await seeded.service.ingestDesignations([
+        makeDesignation({
+          source: 'un',
+          sourceEntryId: 'UN-MARKED',
+          primaryName: 'Marked Holder',
+          program: 'MARKED',
+          payload: withIdentifiers(...published, { type: 'Tax ID No.', value: 'T-1' }),
+        }),
+      ]);
+      const result = await list({
+        program: 'MARKED',
+        identifierType: 'passport',
+        includeIdentifiers: true,
+      });
+      expect(result.designations[0]).toMatchObject({
+        matchingIdentifierCount: 3,
+        matchingIdentifiers: published,
+      });
+      expect(result.text).toContain(
+        '**Matching identifiers:** 3\n- **Passport:** P 100 (Testland; validity: Fraudulent)\n- **Passport:** P 100 (Testland)\n- **Stateless Person Passport:** S-9 (note: Expired 25 June 2014.)\n',
+      );
+    });
+
+    it('carries every one of a row’s identifiers, past 100, on both surfaces', async () => {
+      const addresses = Array.from({ length: 134 }, (_, at) => ({
+        type: 'Digital Currency Address - XBT',
+        value: `1Fixture${String(at).padStart(4, '0')}Wa11et`,
+      }));
+      await seeded.service.ingestDesignations([
+        makeDesignation({
+          source: 'ofac_sdn',
+          sourceEntryId: '18647',
+          primaryName: 'Many Wallets',
+          program: 'MANY',
+          payload: withIdentifiers(...addresses),
+        }),
+      ]);
+      const { designations, text } = await list({
+        program: 'MANY',
+        identifierType: 'digital_currency_address',
+        includeIdentifiers: true,
+        limit: 1,
+      });
+      expect(designations[0]?.matchingIdentifierCount).toBe(134);
+      expect(designations[0]?.matchingIdentifiers).toEqual(addresses);
+      for (const { value } of addresses) expect(text).toContain(`:** ${value}\n`);
+    });
+
+    it('joins the identifiers of a party’s two OFAC records, each once, and counts the same set', async () => {
+      const shared = {
+        program: 'SHARED-PROG',
+        identifierType: 'digital_currency_address',
+        includeIdentifiers: true,
+      };
+      const both = await list({ ...shared, sources: ['ofac_sdn', 'ofac_consolidated'] });
+      expect(both.designations).toHaveLength(1);
+      expect(both.designations[0]).toMatchObject({
+        source: 'ofac_sdn',
+        matchingIdentifierCount: 4,
+        matchingIdentifiers: [wallet(2), wallet(3), wallet(4), wallet(5)],
+      });
+
+      const sdn = await list({ ...shared, sources: ['ofac_sdn'] });
+      expect(sdn.designations[0]).toMatchObject({
+        matchingIdentifierCount: 2,
+        matchingIdentifiers: [wallet(2), wallet(3)],
+      });
+      const consolidated = await list({ ...shared, sources: ['ofac_consolidated'] });
+      expect(consolidated.designations[0]).toMatchObject({
+        matchingIdentifierCount: 4,
+        matchingIdentifiers: [wallet(2), wallet(3), wallet(4), wallet(5)],
+      });
+
+      // Only the Consolidated record is under this program; the row names both lists.
+      const reached = await list({ ...shared, program: 'CONS-ONLY-PROG' });
+      expect(reached.designations[0]).toMatchObject({
+        source: 'ofac_consolidated',
+        sources: ['ofac_sdn', 'ofac_consolidated'],
+        matchingIdentifierCount: 4,
+      });
+      expect(reached.designations[0]?.matchingIdentifiers).toHaveLength(4);
+    });
+
+    it.each(['imo', 'swift_bic', 'digital_currency_address', 'passport', 'national_id'] as const)(
+      'lists the same rows in the same order for %s with and without it, on every page of every filter',
+      async (identifierType) => {
+        for (const filter of [
+          {},
+          { sources: ['ofac_sdn', 'ofac_consolidated'] },
+          { sources: ['uk', 'eu', 'un'] },
+          { program: 'SHARED-PROG' },
+          { designatedFrom: '2014-01-01' },
+          { designatedTo: '2022-12-31', sources: ['ofac_consolidated', 'uk'] },
+        ]) {
+          for (const limit of [1, 2, 100]) {
+            const query = { ...filter, identifierType };
+            const plain = await walk(query, limit);
+            const shown = await walk({ ...query, includeIdentifiers: true }, limit);
+            const rows = shown.flatMap((page) => page.designations);
+            for (const row of rows) {
+              expect(row.matchingIdentifiers).toHaveLength(row.matchingIdentifierCount ?? 0);
+            }
+            expect(
+              shown.map(({ designations, notice: _notice, text: _text, ...page }) => ({
+                ...page,
+                designations: designations.map(({ matchingIdentifiers: _shown, ...row }) => row),
+              })),
+            ).toEqual(plain.map(({ notice: _notice, text: _text, ...page }) => page));
+            for (const [at, page] of shown.entries()) {
+              expect(page.notice?.startsWith(plain[at]?.notice ?? '')).toBe(true);
+            }
+          }
+        }
+      },
+    );
+
+    it('equals the identifiers of that category on each record it names', async () => {
+      for (const identifierType of IDENTIFIER_TYPES) {
+        const { designations } = await list({
+          identifierType,
+          includeIdentifiers: true,
+          limit: 100,
+        });
+        expect(designations.length, identifierType).toBeGreaterThan(0);
+        for (const row of designations) {
+          const published = new Set<string>();
+          for (const source of row.sources) {
+            const record = await seeded.service.getDesignation(
+              source as SourceCode,
+              row.sourceEntryId,
+            );
+            for (const identifier of record?.payload.identifiers ?? []) {
+              if (publishedKeys(identifier.type, identifier.value).category === identifierType) {
+                published.add(JSON.stringify(identifier));
+              }
+            }
+          }
+          expect(row.matchingIdentifiers?.map((held) => JSON.stringify(held)).toSorted()).toEqual(
+            [...published].toSorted(),
+          );
+        }
+      }
+    });
+
+    it('fails identifier_type_required without identifierType', async () => {
+      for (const input of [
+        { includeIdentifiers: true },
+        { includeIdentifiers: true, identifierType: '' },
+        { includeIdentifiers: true, program: 'DPRK3' },
+      ]) {
+        const result = await runToolContract(listDesignationsTool, input as never);
+        expect(result.isError, JSON.stringify(input)).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            message: 'includeIdentifiers returns the identifiers of one category, and none is set.',
+            data: {
+              reason: 'identifier_type_required',
+              recovery: { hint: expect.stringContaining('Set identifierType') },
+            },
+          },
+        });
+      }
+    });
+
+    it('returns no identifier when left out, false, or blank', async () => {
+      const query = { identifierType: 'digital_currency_address' };
+      const omitted = await list(query);
+      expect(omitted.designations[0]).toHaveProperty('matchingIdentifierCount', 4);
+      for (const row of omitted.designations) expect(row).not.toHaveProperty('matchingIdentifiers');
+      expect(omitted.text).toContain('**Matching identifiers:** 4\n\n');
+      expect(omitted.text).not.toContain('0x');
+      for (const includeIdentifiers of [false, '']) {
+        expect(await list({ ...query, includeIdentifiers })).toEqual(omitted);
+      }
+      // Nor does it matter without a category while it is off.
+      expect(await list({ includeIdentifiers: false })).toEqual(await list());
+    });
+
+    it('keeps the answers of an empty page and of an offset past the end', async () => {
+      const query = { identifierType: 'imo', includeIdentifiers: true };
+      const empty = await list({ ...query, sources: ['bis_el'] });
+      expect(empty.designations).toEqual([]);
+      expect(empty.notice).toContain('No designations found on the selected lists');
+      const past = await list({ ...query, offset: 50 });
+      expect(past.designations).toEqual([]);
+      expect(past.notice).toContain('Offset 50 is past the end');
+    });
   });
 
   it('deduplicates sources, defaults empty sources to all lists, and pages deterministically in compareDesignationIdentity order', async () => {

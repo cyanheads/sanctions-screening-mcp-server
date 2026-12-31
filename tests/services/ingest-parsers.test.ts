@@ -1776,8 +1776,14 @@ describe('published designation details (issue #22)', () => {
     it('reads AFG0055 from the individual, address, and birth-detail paths', () => {
       expect(byEntryId(records(), 'AFG0055').payload).toMatchObject({
         identifiers: [
+          // Printed once with a note and once without: two identifiers.
+          { type: 'Passport', value: 'D0009871', note: 'Afghanistan diplomatic passport' },
           { type: 'Passport', value: 'D0009871' },
-          { type: 'National Identifier', value: '545167' },
+          {
+            type: 'National Identifier',
+            value: '545167',
+            note: 'Afghan national ID card (tazkira)',
+          },
         ],
         addresses: [{ full: 'Kabul, Afghanistan', country: 'Afghanistan' }],
         datesOfBirth: [
@@ -1813,7 +1819,7 @@ describe('published designation details (issue #22)', () => {
         [full.identifiers, full.addresses, full.datesOfBirth, full.nationalities].map(
           (g) => g.length,
         ),
-      ).toEqual([2, 1, 3, 1]);
+      ).toEqual([3, 1, 3, 1]);
     });
   });
 
@@ -5277,6 +5283,214 @@ describe('document validity', () => {
       expect((await streamAll(streamEuFromText, VALIDITY_EU_XML, size)).records, label).toEqual(eu);
     }
   });
+});
+
+// ─── Notes on identifiers; UK positions, titles, and entity types; OFAC comments ─
+
+/** One UK `<Passport>` or `<NationalIdentifier>` with whichever of its two elements is given. */
+const ukDocument = (
+  element: 'NationalIdentifier' | 'Passport',
+  { note, number }: { note?: string; number?: string },
+) =>
+  `<${element}>${number === undefined ? '' : `<${element}Number>${number}</${element}Number>`}${
+    note === undefined
+      ? ''
+      : `<${element}AdditionalInformation>${note}</${element}AdditionalInformation>`
+  }</${element}>`;
+
+const UK_NOTES_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<Designations>
+  <DateGenerated>30/12/2026</DateGenerated>
+  <Designation>
+    <UniqueID>NOTES-1</UniqueID>
+    <Names><Name><Name6>NOTED</Name6><Name1>Person</Name1><NameType>Primary Name</NameType></Name></Names>
+    <Titles><Title>Haji</Title><Title>Major</Title><Title>Haji</Title><Title>N/A</Title><Title> </Title></Titles>
+    <RegimeName>Example Regulations</RegimeName><IndividualEntityShip>Individual</IndividualEntityShip>
+    <DesignationSource>UK</DesignationSource><SanctionsImposed>Asset freeze</SanctionsImposed>
+    <IndividualDetails><Individual>
+      <PassportDetails>
+        ${ukDocument('Passport', { number: 'BP4199631', note: 'Pakistan. Expired 25 June 2014. Officially cancelled as of 2013. ' })}
+        ${ukDocument('Passport', { number: 'D0009871' })}
+        ${ukDocument('Passport', { number: 'D0009871', note: 'Expires on 27 January 2024.' })}
+        ${ukDocument('Passport', { number: 'D0009871', note: 'Expires on 27 January 2024.' })}
+        ${ukDocument('Passport', { number: 'D0009871', note: 'Issued in Kabul.' })}
+        ${ukDocument('Passport', { number: 'BLANK-1', note: ' ' })}
+        ${ukDocument('Passport', { number: 'BLANK-2', note: 'N/A' })}
+        ${ukDocument('Passport', { note: 'Libyan passport number 347834, expired 21 Feb 2014' })}
+        ${ukDocument('Passport', { number: '-', note: 'Reported stolen.' })}
+        ${ukDocument('Passport', { note: '' })}
+      </PassportDetails>
+      <NationalIdentifierDetails>
+        ${ukDocument('NationalIdentifier', { number: '7712345678', note: 'INN' })}
+        ${ukDocument('NationalIdentifier', { note: 'SNILS 123-456' })}
+      </NationalIdentifierDetails>
+      <Positions>
+        <Position>Investigator of the Investigative Department</Position>
+        <Position>Chief of Staff|Deputy Commander</Position>
+        <Position>Investigator of the Investigative Department</Position>
+        <Position/>
+      </Positions>
+    </Individual></IndividualDetails>
+  </Designation>
+  <Designation>
+    <UniqueID>NOTES-2</UniqueID>
+    <Names><Name><Name6>NOTED WORKS LLC</Name6><NameType>Primary Name</NameType></Name></Names>
+    <RegimeName>Example Regulations</RegimeName><IndividualEntityShip>Entity</IndividualEntityShip>
+    <EntityDetails><Entity>
+      <TypeOfEntities><TypeOfEntity>State-owned bank</TypeOfEntity><TypeOfEntity>State-owned bank</TypeOfEntity><TypeOfEntity>n/a</TypeOfEntity></TypeOfEntities>
+      <BusinessRegistrationNumbers><BusinessRegistrationNumber>1027700043502</BusinessRegistrationNumber></BusinessRegistrationNumbers>
+    </Entity></EntityDetails>
+  </Designation>
+</Designations>`;
+
+const UN_NOTES_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<CONSOLIDATED_LIST><INDIVIDUALS>
+  <INDIVIDUAL>
+    <DATAID>7100001</DATAID><FIRST_NAME>NOTED</FIRST_NAME><SECOND_NAME>PERSON</SECOND_NAME>
+    <TITLE><VALUE>Maulavi</VALUE><VALUE>Mullah</VALUE><VALUE>Maulavi</VALUE><VALUE/><VALUE>na</VALUE></TITLE>
+    <DESIGNATION><VALUE>Deputy Minister</VALUE></DESIGNATION>
+    <INDIVIDUAL_DOCUMENT><TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT><NUMBER>954242</NUMBER><ISSUING_COUNTRY>Yemen</ISSUING_COUNTRY><NOTE>expired</NOTE></INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT><TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT><NUMBER>A717288</NUMBER><DATE_OF_ISSUE>2001</DATE_OF_ISSUE></INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT><TYPE_OF_DOCUMENT>National Identification Number</TYPE_OF_DOCUMENT><NOTE>SSN 156-92-9858 (United States of America)</NOTE></INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT><NUMBER>55130</NUMBER><NOTE>N/A</NOTE></INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT><NOTE>issued in 1993</NOTE></INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT/>
+  </INDIVIDUAL>
+</INDIVIDUALS></CONSOLIDATED_LIST>`;
+
+const OFAC_NOTES_XML = `<Sanctions>
+  <ReferenceValueSets>
+    <AliasTypeValues><AliasType ID="1403">Name</AliasType></AliasTypeValues>
+    <FeatureTypeValues>
+      <FeatureType ID="26">Title</FeatureType>
+      <FeatureType ID="344">Digital Currency Address - XBT</FeatureType>
+      <FeatureType ID="14">Website</FeatureType>
+    </FeatureTypeValues>
+    <IDRegDocTypeValues><IDRegDocType ID="1571">Passport</IDRegDocType></IDRegDocTypeValues>
+    <PartySubTypeValues><PartySubType ID="4" PartyTypeID="1">Unknown</PartySubType></PartySubTypeValues>
+    <ValidityValues><Validity ID="1">Valid</Validity><Validity ID="2">Fraudulent</Validity></ValidityValues>
+  </ReferenceValueSets>
+  <IDRegDocuments>
+    <IDRegDocument ID="1" IDRegDocTypeID="1571" IdentityID="70" ValidityID="1"><Comment>Expired</Comment><IDRegistrationNo>FU0152121</IDRegistrationNo></IDRegDocument>
+    <IDRegDocument ID="2" IDRegDocTypeID="1571" IdentityID="70" ValidityID="2"><Comment>Tazkera</Comment><IDRegistrationNo>932995</IDRegistrationNo></IDRegDocument>
+    <IDRegDocument ID="3" IDRegDocTypeID="1571" IdentityID="70" ValidityID="1"><Comment /><IDRegistrationNo>NO-NOTE</IDRegistrationNo></IDRegDocument>
+  </IDRegDocuments>
+  <DistinctParties>
+    <DistinctParty FixedRef="11355"><Comment>Member ETA;</Comment><Profile ID="11355" PartySubTypeID="4"><Identity ID="70" Primary="true">
+      <Alias AliasTypeID="1403" Primary="true"><DocumentedName><DocumentedNamePart><NamePartValue>NOTED PARTY</NamePartValue></DocumentedNamePart></DocumentedName></Alias>
+    </Identity>
+      <Feature FeatureTypeID="344"><FeatureVersion><Comment>No associated forks.</Comment><VersionDetail>17a5bpKvEp1j1Trs4qTbcNZrby53JbaS9C</VersionDetail></FeatureVersion></Feature>
+      <Feature FeatureTypeID="14"><FeatureVersion><Comment /><VersionDetail>www.example.com</VersionDetail></FeatureVersion></Feature>
+      <Feature FeatureTypeID="26"><FeatureVersion><Comment>Alternate</Comment><VersionDetail>Colonel</VersionDetail></FeatureVersion></Feature>
+    </Profile></DistinctParty>
+    <DistinctParty FixedRef="11356"><Comment /><Profile ID="11356" PartySubTypeID="4"><Identity ID="71" Primary="true">
+      <Alias AliasTypeID="1403" Primary="true"><DocumentedName><DocumentedNamePart><NamePartValue>QUIET PARTY</NamePartValue></DocumentedNamePart></DocumentedName></Alias>
+    </Identity></Profile></DistinctParty>
+  </DistinctParties>
+</Sanctions>`;
+
+describe('notes on identifiers, UK positions, titles, and entity types, and OFAC comments', () => {
+  const uk = (id: string) => byEntryId(parseUk(parseXml(UK_NOTES_XML)), id).payload;
+  const un = () => byEntryId(parseUn(parseXml(UN_NOTES_XML)), '7100001').payload;
+  const ofac = (id: string) =>
+    byEntryId(parseOfac(parseXml(OFAC_NOTES_XML), 'ofac_sdn'), id).payload;
+
+  it('UK: a note stays on the document it is printed with, and a blank one is left out', () => {
+    expect(uk('NOTES-1').identifiers).toEqual([
+      {
+        type: 'Passport',
+        value: 'BP4199631',
+        note: 'Pakistan. Expired 25 June 2014. Officially cancelled as of 2013.',
+      },
+      { type: 'Passport', value: 'D0009871' },
+      // One pair printed twice is one identifier; the number with another note is another.
+      { type: 'Passport', value: 'D0009871', note: 'Expires on 27 January 2024.' },
+      { type: 'Passport', value: 'D0009871', note: 'Issued in Kabul.' },
+      { type: 'Passport', value: 'BLANK-1' },
+      { type: 'Passport', value: 'BLANK-2' },
+      { type: 'National Identifier', value: '7712345678', note: 'INN' },
+    ]);
+  });
+
+  it('UK: titles, positions, and notes without a number are features, in published order', () => {
+    expect(uk('NOTES-1').features).toEqual([
+      { type: 'Title', value: 'Haji' },
+      { type: 'Title', value: 'Major' },
+      { type: 'DesignationSource', value: 'UK' },
+      { type: 'SanctionsImposed', value: 'Asset freeze' },
+      { type: 'Passport', value: 'Libyan passport number 347834, expired 21 Feb 2014' },
+      { type: 'Passport', value: 'Reported stolen.' },
+      { type: 'National Identifier', value: 'SNILS 123-456' },
+      { type: 'Position', value: 'Investigator of the Investigative Department' },
+      // `|` is part of the text here, never a separator.
+      { type: 'Position', value: 'Chief of Staff|Deputy Commander' },
+    ]);
+  });
+
+  it('UK: an entity type is a feature, each distinct one once', () => {
+    expect(uk('NOTES-2').features).toEqual([{ type: 'TypeOfEntity', value: 'State-owned bank' }]);
+    expect(uk('NOTES-2').identifiers).toEqual([
+      { type: 'Business Registration Number', value: '1027700043502' },
+    ]);
+  });
+
+  it('UN: a title is a feature, and a note goes on its document, or in a feature without a number', () => {
+    expect(un().identifiers).toEqual([
+      { type: 'Passport', value: '954242', country: 'Yemen', note: 'expired' },
+      { type: 'Passport', value: 'A717288' },
+      { type: 'Document', value: '55130' },
+    ]);
+    expect(un().features).toEqual([
+      { type: 'TITLE', value: 'Maulavi' },
+      { type: 'TITLE', value: 'Mullah' },
+      { type: 'DESIGNATION', value: 'Deputy Minister' },
+      {
+        type: 'National Identification Number',
+        value: 'SSN 156-92-9858 (United States of America)',
+      },
+      { type: 'Document', value: 'issued in 1993' },
+    ]);
+  });
+
+  it('OFAC: a comment on a party is its remarks, and one on an identifier is its note', () => {
+    expect(ofac('11355').remarks).toBe('Member ETA;');
+    expect(ofac('11355').identifiers).toEqual([
+      // A comment that says expired is no validity mark.
+      { type: 'Passport', value: 'FU0152121', note: 'Expired' },
+      { type: 'Passport', value: '932995', validity: 'Fraudulent', note: 'Tazkera' },
+      { type: 'Passport', value: 'NO-NOTE' },
+      {
+        type: 'Digital Currency Address - XBT',
+        value: '17a5bpKvEp1j1Trs4qTbcNZrby53JbaS9C',
+        note: 'No associated forks.',
+      },
+      { type: 'Website', value: 'www.example.com' },
+    ]);
+    // A comment on a descriptive feature is not read.
+    expect(ofac('11355').features).toEqual([{ type: 'Title', value: 'Colonel' }]);
+    expect(ofac('11356')).not.toHaveProperty('remarks');
+  });
+
+  it.each([
+    ['UK', UK_NOTES_XML, parseUk, streamUkFromText],
+    ['UN', UN_NOTES_XML, parseUn, streamUnFromText],
+    [
+      'OFAC',
+      OFAC_NOTES_XML,
+      (doc: Record<string, unknown>) => parseOfac(doc, 'ofac_sdn'),
+      (chunks: AsyncIterable<string>, state: HarvestState) =>
+        streamOfacFromText(chunks, 'ofac_sdn', state),
+    ],
+  ] as const)(
+    '%s: streams the same records at every chunk size',
+    async (_l, xml, parse, stream) => {
+      const oracle = parse(parseXml(xml));
+      for (const size of CHUNK_SIZES) {
+        const { records } = await streamAll(stream, xml, size);
+        expect(records, `chunk size ${size}`).toEqual(oracle);
+      }
+    },
+  );
 });
 
 // ─── EU contacts, remarks, and functions; UN roles and last-updated dates ───────

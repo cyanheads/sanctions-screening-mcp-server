@@ -28,11 +28,20 @@ import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designati
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { NAME_TABLE } from '@/services/screening/schema.js';
-import type { SourceCode } from '@/services/screening/types.js';
+import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
 import { cslDocument } from '../services/_csl-fixture.js';
 import { DOCUMENT_BODIES } from '../services/_documents/all.js';
 import { CA_SHIP, caDocument } from '../services/_documents/ca.js';
 import { responses as uflpaResponses } from '../services/_documents/dhs_uflpa.js';
+import {
+  annex,
+  euText,
+  REQUIRED_ANNEXES,
+  row,
+  table,
+  VERSIONS_URL,
+  versionsAnswer,
+} from '../services/_documents/eu_833.js';
 import {
   BLANK,
   dated,
@@ -221,6 +230,7 @@ const BASELINE_COUNTS = {
   state_acn: 1,
   eu_833: 5,
   ca: 2,
+  ca_terror: 2,
   dhs_uflpa: 3,
   dod_1260h: 1,
   fincen_sm: 1,
@@ -281,7 +291,7 @@ describe('refresh removes designations a source stopped publishing', () => {
     // Only the delisted row went: the source's other row and every other source stay.
     expect(await counts()).toEqual({ ...BASELINE_COUNTS, un: 1 });
     expect((await getDesignation('un', 'UN-1')).primaryName).toBe('Hazel Crane');
-    expect((await harness.service.sanctionsReadiness()).total).toBe(27);
+    expect((await harness.service.sanctionsReadiness()).total).toBe(29);
   });
 
   it('never surfaces a pruned designation, even before the name index is rebuilt', async () => {
@@ -446,7 +456,7 @@ describe('a failing source does not stop the sources after it', () => {
     );
     await expect(
       harness.service.syncSanctions('refresh', new AbortController().signal),
-    ).rejects.toThrow(/Sanctions harvest failed for eu \(1 of 17 sources\)[\s\S]*eu: .*404/);
+    ).rejects.toThrow(/Sanctions harvest failed for eu \(1 of 18 sources\)[\s\S]*eu: .*404/);
 
     // The sources after the failure were requested and refreshed.
     expect(requested).toEqual([
@@ -513,7 +523,7 @@ describe('a failing source does not stop the sources after it', () => {
         await harness.service.syncSanctions('refresh', new AbortController().signal);
       })(),
     ).rejects.toThrow(
-      /failed for ofac_sdn, un \(2 of 17 sources\)[\s\S]*ofac_sdn: .*404[\s\S]*; un: .*404/,
+      /failed for ofac_sdn, un \(2 of 18 sources\)[\s\S]*ofac_sdn: .*404[\s\S]*; un: .*404/,
     );
 
     // UK, between the two failures, refreshed and pruned; the failed sources kept everything.
@@ -647,6 +657,159 @@ describe('whole-document lists bound net shrinkage on relabel (#152)', () => {
   });
 });
 
+// ─── A version of a list older than the one stored ─────────────────────────────
+
+describe('a text older than the stored one never replaces it', () => {
+  /** Every feed, with Regulation 833/2014 as consolidated on `date` and `banks` in Annex XIV. */
+  function consolidated(date: `${string}-${string}-${string}`, banks: readonly string[]) {
+    const [year, month, day] = date.split('-');
+    const bodies = feeds();
+    bodies.set(
+      VERSIONS_URL,
+      versionsAnswer({ [`02014R0833-${year}${month}${day}`]: '/newest-text' }),
+    );
+    bodies.set(
+      `${DEFAULT_SOURCE_URLS.euPublicationsBase}/newest-text`,
+      euText(
+        Object.values({
+          ...REQUIRED_ANNEXES,
+          XIV: annex(
+            'XIV',
+            'List of legal persons, entities and bodies referred to in article 5h',
+            table(
+              row('Name of the legal person, entity or body', 'Date of application'),
+              ...banks.map((bank) => row(bank, '12 March 2022')),
+            ),
+          ),
+        }),
+        `02014R0833 — EN — ${day}.${month}.${year} — 036.001`,
+      ),
+    );
+    return bodies;
+  }
+  const banksStored = async () =>
+    (await storedIds()).filter((id) => id.startsWith('eu_833:annex-xiv-'));
+  async function listed() {
+    const { sources } = await listSourcesTool.handler(
+      listSourcesTool.input.parse({}),
+      ctxFor(listSourcesTool.errors),
+    );
+    return sources.find(({ code }) => code === 'eu_833');
+  }
+
+  it('keeps the stored entries and date, says the list is behind, and loads the next text as new', async () => {
+    await cycle('init', consolidated('2024-12-17', ['Kept Bank', 'Added Bank']));
+    const stored = await listed();
+    expect(stored?.publishedAt).toBe('2024-12-17');
+
+    // The lookup leaves the newest version out, and the text before it had another bank.
+    const older = consolidated('2024-06-25', ['Kept Bank', 'Removed Bank']);
+    older.set(URLS.un, without('un', 'UN-2'));
+    serve(older);
+    await expect(
+      harness.service.syncSanctions('refresh', new AbortController().signal),
+    ).rejects.toThrow(
+      /failed for eu_833 \(1 of \d+ sources\).*dated 2024-06-25, older than the stored one, dated 2024-12-17/,
+    );
+    expect(await banksStored()).toEqual([
+      'eu_833:annex-xiv-added-bank',
+      'eu_833:annex-xiv-kept-bank',
+    ]);
+    expect(await listed()).toEqual(stored);
+    // Every other list was refreshed.
+    expect(await storedIds()).not.toContain('un:UN-2');
+
+    const found = await runToolContract(screenNameTool, {
+      name: 'Added Bank',
+      sources: ['eu_833'],
+    });
+    expect(found.structuredContent).toMatchObject({
+      hits: [{ sourceEntryId: 'annex-xiv-added-bank' }],
+      notice: expect.stringMatching(/^eu_833 was last harvested .* did not complete/),
+    });
+
+    await cycle('refresh', consolidated('2024-12-17', ['Kept Bank', 'Added Bank', 'Late Bank']));
+    expect(await banksStored()).toHaveLength(3);
+    await cycle('refresh', consolidated('2025-02-25', ['Kept Bank']));
+    expect(await banksStored()).toEqual(['eu_833:annex-xiv-kept-bank']);
+    expect((await listed())?.publishedAt).toBe('2025-02-25');
+  });
+});
+
+// ─── A list that the release before did not know ───────────────────────────────
+
+describe('a mirror written before the Criminal Code list was read', () => {
+  /** The mirror as a release that does not know `ca_terror` leaves it after a complete run. */
+  async function loadedWithout(): Promise<void> {
+    await cycle('init', feeds());
+    const handle = await harness.service.designations.raw();
+    handle.exec("DELETE FROM designation WHERE source = 'ca_terror'");
+    handle.exec("DELETE FROM source_harvest WHERE source = 'ca_terror'");
+    await harness.service.rebuildSearchIndexes();
+  }
+  const NOT_SEARCHED = 'ca_terror has no stored entries, so it was not searched.';
+  const noticeFor = async (input: { name: string; sources?: SourceCode[] }) => {
+    const { structuredContent } = await runToolContract(screenNameTool, input);
+    return (structuredContent as { notice?: string }).notice ?? '';
+  };
+  const sources = async () =>
+    listSourcesTool.handler(listSourcesTool.input.parse({}), ctxFor(listSourcesTool.errors));
+
+  it('answers, says that the list was not searched, and loads it on the next refresh', async () => {
+    await loadedWithout();
+    expect(await noticeFor({ name: 'Iris Plover' })).toContain(NOT_SEARCHED);
+    expect(await sources()).toMatchObject({
+      sanctionsReady: true,
+      coverageNotice: expect.stringContaining('No records are loaded for ca_terror, so'),
+    });
+
+    await cycle('refresh', feeds());
+    expect(await noticeFor({ name: 'Iris Plover' })).not.toContain('ca_terror');
+    expect(await counts()).toEqual(BASELINE_COUNTS);
+    expect((await screen('James Nolan Mason')).hits).toEqual([
+      { id: 'ca_terror:1304746', matchedName: 'James Nolan Mason', matchType: 'exact' },
+    ]);
+  });
+
+  it('keeps every other list current when a refresh fails on this one alone', async () => {
+    await loadedWithout();
+    const refused = feeds({ un: without('un', 'UN-2') });
+    refused.set(DEFAULT_SOURCE_URLS.caTerror, 404);
+    serve(refused);
+    await expect(
+      harness.service.syncSanctions('refresh', new AbortController().signal),
+    ).rejects.toThrow(/failed for ca_terror \(1 of 18 sources\)[\s\S]*ca_terror: .*404/);
+
+    expect(await counts()).toEqual({ ...BASELINE_COUNTS, un: 1, ca_terror: 0 });
+    expect(await sources()).toMatchObject({
+      sanctionsReady: true,
+      lastRefresh: { status: 'error', failedSources: ['ca_terror'] },
+    });
+    expect(await noticeFor({ name: 'Iris Plover' })).toContain(NOT_SEARCHED);
+    const others = SOURCE_CODES.filter((code) => code !== 'ca_terror');
+    expect(await noticeFor({ name: 'Hazel Crane', sources: others })).not.toMatch(
+      /ca_terror|did not complete/,
+    );
+  });
+
+  it('keeps its entries when a later document cannot be read', async () => {
+    await cycle('init', feeds());
+    const damaged = feeds();
+    damaged.set(
+      DEFAULT_SOURCE_URLS.caTerror,
+      (DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.caTerror) as string).replace('Mason)', 'Mason'),
+    );
+    serve(damaged);
+    await expect(
+      harness.service.syncSanctions('refresh', new AbortController().signal),
+    ).rejects.toThrow(/ca_terror: ca_terror: an item has a bracket with no partner: James Mason/);
+    expect(await counts()).toEqual(BASELINE_COUNTS);
+    expect(await noticeFor({ name: 'James Mason', sources: ['ca_terror'] })).toMatch(
+      /^ca_terror was last harvested .* did not complete/,
+    );
+  });
+});
+
 // ─── #159: Local file: copy dating, fromLocalCopy, and unchanged-copy staleness ─
 
 describe('local file: copies date from mtime, flag fromLocalCopy, and fail when unchanged (#159)', () => {
@@ -658,6 +821,7 @@ describe('local file: copies date from mtime, flag fromLocalCopy, and fail when 
 
   afterEach(async () => {
     delete process.env.CA_SANCTIONS_URL;
+    delete process.env.CA_TERROR_URL;
     delete process.env.DHS_UFLPA_URL;
     delete process.env.FINCEN_SM_URL;
     delete process.env.MDB_DEBARRED_URL;
@@ -682,6 +846,21 @@ describe('local file: copies date from mtime, flag fromLocalCopy, and fail when 
       'ca-copy.xml',
       () => DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.caSanctions) as string,
       () => caScheduleXml('1, Part 2', 3),
+    ],
+    [
+      'ca_terror',
+      'CA_TERROR_URL',
+      'terror-copy.xml',
+      () =>
+        (DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.caTerror) as string).replace(
+          'current-date="2026-11-29"',
+          'current-date="2026-02-11"',
+        ),
+      () =>
+        (DOCUMENT_BODIES.get(DEFAULT_SOURCE_URLS.caTerror) as string).replace(
+          'James Nolan Mason',
+          'James N. Mason',
+        ),
     ],
     [
       'dhs_uflpa',

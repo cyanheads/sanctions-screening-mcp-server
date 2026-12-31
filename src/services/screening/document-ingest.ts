@@ -1,15 +1,15 @@
 /**
- * @fileoverview What the lists published as one small document share: Canada's
- * XML, the development banks' JSON, the EU regulation's consolidated text, and
+ * @fileoverview What the lists published as one small document share: Canada's two
+ * XML files, the development banks' JSON, the EU regulation's consolidated text, and
  * the Homeland Security, Defense, and FinCEN pages and notices. Each is read and
  * checked whole before its first entry is yielded. The sync commits pages as they
  * arrive, so a layout change found halfway through a stream would leave part of a
  * list behind; here it fails the list with nothing stored and nothing pruned.
  *
- * None of these publishers gives an entry an ID that lasts, so {@link entryKey}
- * makes one from what the entry publishes. That is not a minted ID: the same
- * published text gives the same key on every harvest, and an edit to that text
- * changes it.
+ * Only Canada's Criminal Code list gives an entry an ID that lasts. For the others
+ * {@link entryKey} makes one from what the entry publishes. That is not a minted ID:
+ * the same published text gives the same key on every harvest, and an edit to that
+ * text changes it.
  * @module services/screening/document-ingest
  */
 
@@ -18,7 +18,7 @@ import { type FileHandle, open } from 'node:fs/promises';
 import { type McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { createRejections, type IngestRejections } from '@/services/screening/ingest-validation.js';
-import type { SanctionsIngester } from '@/services/screening/sanctions-ingest.js';
+import type { PreviousHarvest, SanctionsIngester } from '@/services/screening/sanctions-ingest.js';
 import { fetchSourceDownload, SOURCE_USER_AGENT } from '@/services/screening/source-fetch.js';
 import type { NormalizedDesignation, SourceCode } from '@/services/screening/types.js';
 
@@ -65,7 +65,7 @@ export interface ListDocument {
 /** How to reach one list's document and read it. */
 export interface DocumentSourceSpec {
   /** Fetch and read the whole document. Throws {@link layoutChanged} where it is not the one expected. */
-  read(signal: AbortSignal): Promise<ListDocument>;
+  read(signal: AbortSignal, previous?: PreviousHarvest): Promise<ListDocument>;
   source: SourceCode;
   /** The address the list is read from, for provenance. */
   url(): string;
@@ -226,12 +226,12 @@ export function buildDocumentIngester(spec: DocumentSourceSpec): SanctionsIngest
       ...(publishedAt ? { publishedAt } : {}),
       ...(localCopy ? { localCopy } : {}),
     }),
-    async *harvest(signal) {
+    async *harvest(signal, previous) {
       accepted = 0;
       localCopy = undefined;
       publishedAt = undefined;
       rejected = createRejections();
-      const document = await spec.read(signal);
+      const document = await spec.read(signal, previous);
       checkDocument(source, document);
       localCopy = document.localCopy;
       publishedAt = document.publishedAt;

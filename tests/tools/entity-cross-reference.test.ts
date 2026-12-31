@@ -16,6 +16,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
 import type {
+  AddressRecord,
+  EntityType,
+  FeatureRecord,
   IdentifierRecord,
   NormalizedDesignation,
   NormalizedLeiEntity,
@@ -48,21 +51,31 @@ const zorvan: NormalizedLeiEntity = {
 const designation = (
   id: string,
   primaryName: string,
-  extra: { aliases?: string[]; identifiers?: IdentifierRecord[] } = {},
+  extra: {
+    addresses?: AddressRecord[];
+    aliases?: string[];
+    entityType?: EntityType;
+    features?: FeatureRecord[];
+    identifiers?: IdentifierRecord[];
+    nationalities?: string[];
+    program?: string;
+  } = {},
 ): NormalizedDesignation => {
   const [source, sourceEntryId] = id.split(':') as [NormalizedDesignation['source'], string];
   return {
     id,
     source,
     sourceEntryId,
-    entityType: 'organization',
+    entityType: extra.entityType ?? 'organization',
     primaryName,
+    ...(extra.program ? { program: extra.program } : {}),
     payload: {
       aliases: (extra.aliases ?? []).map((name) => ({ name, nameType: 'aka' as const })),
       identifiers: extra.identifiers ?? [],
-      addresses: [],
+      addresses: extra.addresses ?? [],
       datesOfBirth: [],
-      nationalities: [],
+      nationalities: extra.nationalities ?? [],
+      ...(extra.features ? { features: extra.features } : {}),
     },
   };
 };
@@ -662,5 +675,293 @@ describe('sanctions_trace_ownership per-node cross-reference (issues #37, #56)',
       expect(node.sanctionsHits).toBeUndefined();
       expect(node.sanctionsScreen).toBeUndefined();
     }
+  });
+});
+
+describe('a listing that prints the company without its legal form', () => {
+  let seeded: SeededService;
+
+  const VELMOR = lei('VELMORPAO');
+  const PARENT = lei('VELMORPARENT');
+  const inRussia = { addresses: [{ full: '4 Lenina St, Moscow', country: 'Russia' }] };
+
+  const entity = (
+    id: string,
+    legalName: string,
+    jurisdiction: string | undefined,
+    alternateNames: { name: string; type: string }[] = [],
+  ): NormalizedLeiEntity => ({
+    lei: id,
+    legalName,
+    otherNames: alternateNames.map(({ name }) => name),
+    alternateNames,
+    status: 'ISSUED',
+    ...(jurisdiction ? { jurisdiction } : {}),
+  });
+
+  beforeEach(async () => {
+    seeded = await seededGlobalService();
+    await seeded.service.ingestLeiEntities([entity(VELMOR, 'PJSC Velmor', 'RU')]);
+  });
+
+  afterEach(async () => {
+    await seeded.cleanup();
+  });
+
+  /** Each hit as `source:id matchType matchedName`. */
+  const hitsOf = (hits: Structured['sanctionsHits']) =>
+    hits.map(
+      (hit) => `${hit.source}:${hit.sourceEntryId} ${hit.matchType ?? 'id'} ${hit.matchedName}`,
+    );
+  const screened = async (id: string) => hitsOf((await getEntity(id)).structured.sanctionsHits);
+
+  it('is a strong hit when the list gives it the country of the company’s jurisdiction', async () => {
+    await seeded.service.ingestDesignations([
+      designation('ofac_sdn:LF-0', 'Velmor, PJSC'),
+      designation('eu:LF-1', 'PJSC Velmor'),
+      designation('uk:LF-2', 'Velmor', inRussia),
+      designation('bis_el:LF-3', 'Velmor Holding', {
+        aliases: ['VELMOR'],
+        entityType: 'unknown',
+        identifiers: [{ type: 'Tax ID No.', value: '7700000001', country: 'RUSSIAN FEDERATION' }],
+      }),
+      designation('un:LF-4', 'Velmor', { nationalities: ['Russian Federation'] }),
+      designation('ca:LF-5', 'Velmor', { program: 'Russia' }),
+      designation('eu_833:LF-6', 'Velmor', {
+        entityType: 'unknown',
+        addresses: [
+          { full: 'Samara' },
+          { full: '443009, Samara, Zavodskoye Rd., 3, Russian Federation' },
+        ],
+      }),
+      // The annexes of Russia's banks and state companies print no address or country.
+      designation('eu_833:LF-7', 'Velmor', { program: 'Annex XIV: transaction ban' }),
+    ]);
+    const { structured, text } = await getEntity(VELMOR);
+    expect(hitsOf(structured.sanctionsHits)).toEqual([
+      'eu:LF-1 exact PJSC Velmor',
+      'ofac_sdn:LF-0 strong Velmor, PJSC',
+      'uk:LF-2 strong Velmor',
+      'un:LF-4 strong Velmor',
+      'bis_el:LF-3 strong VELMOR',
+      'eu_833:LF-6 strong Velmor',
+      'eu_833:LF-7 strong Velmor',
+      'ca:LF-5 strong Velmor',
+    ]);
+    for (const hit of structured.sanctionsHits) {
+      expect(hit.matchedOn).toEqual([{ input: 'legal_name', value: 'PJSC Velmor' }]);
+      expect(hit.score).toBeUndefined();
+    }
+    expect(structured.sanctionsScreen).toMatchObject({
+      totalAvailable: 8,
+      totalAvailableBasis: 'exact',
+      hasMore: false,
+    });
+    expect(text).toContain('entry LF-5');
+    expect(text).toMatch(/entry LF-2.*strong/u);
+  });
+
+  it('is no hit for another country, or for none that the list gives', async () => {
+    await seeded.service.ingestDesignations([
+      designation('eu:NO-1', 'Velmor', {
+        addresses: [{ full: 'Rotterdam, NETHERLANDS', country: 'NETHERLANDS' }],
+      }),
+      designation('ofac_sdn:NO-2', 'Velmor'),
+      designation('ofac_sdn:NO-3', 'Velmor', { addresses: [{ full: 'Moscow' }] }),
+      designation('dod_1260h:NO-4', 'Velmor', { program: 'Section 1260H' }),
+      designation('ca_terror:NO-5', 'Velmor', { entityType: 'unknown' }),
+      designation('ca:NO-6', 'Velmor', { program: 'Hamas Terrorist Attacks' }),
+      designation('ca:NO-7', 'Velmor', { program: 'Belarus' }),
+      // Its address ends in a city, a postcode, or another country.
+      designation('eu_833:NO-8', 'Velmor', { addresses: [{ full: '141402, Samara' }] }),
+      designation('eu_833:NO-9', 'Velmor', { addresses: [{ full: 'Tomsk, 630132' }] }),
+      designation('eu_833:NO-10', 'Velmor', {
+        addresses: [{ full: 'Russian Federation Str., 8, Kowloon, Hong Kong' }],
+      }),
+      // No address, but registered elsewhere, or a broadcaster's name and no company's.
+      designation('eu_833:NO-11', 'Velmor', {
+        program: 'Annex XLV: transaction ban',
+        features: [{ type: 'Country of registration', value: 'Mongolia' }],
+      }),
+      designation('eu_833:NO-12', 'Velmor', { program: 'Annex XV: broadcasting ban' }),
+    ]);
+    expect(await screened(VELMOR)).toEqual([]);
+  });
+
+  it('is no hit under another form, with other words, or as another kind of party', async () => {
+    await seeded.service.ingestLeiEntities([entity(lei('VELMORBANK'), 'PJSC Velmor Bank', 'RU')]);
+    await seeded.service.ingestDesignations([
+      designation('un:NO-1', 'JSC Velmor', inRussia),
+      designation('un:NO-2', 'Velmor Trading', inRussia),
+      designation('un:NO-3', 'Velmor', { ...inRussia, entityType: 'person' }),
+      designation('un:NO-4', 'Velmor', { ...inRussia, entityType: 'vessel' }),
+      designation('un:NO-5', 'Velmor', { ...inRussia, entityType: 'aircraft' }),
+      // Part of `PJSC Velmor Bank`, and the whole of `PJSC Velmor`.
+      designation('un:YES-1', 'Velmor', inRussia),
+    ]);
+    expect(await screened(VELMOR)).toEqual(['un:YES-1 strong Velmor']);
+    expect(await screened(lei('VELMORBANK'))).toEqual([]);
+  });
+
+  it.each([
+    ['TRO', 'TRO Aktiebolag'],
+    ['T.R.O.', 'tro gmbh'],
+    ['TRO', 'T.R.O. S.R.L.'],
+    ['B&H', 'B&H LIMITED'],
+    ['НРД', 'АО «НРД»'],
+    ['C18', 'C18 Ltd'],
+  ])('is no hit by %j, a short alias that %j may share by chance', async (alias, legalName) => {
+    await seeded.service.ingestLeiEntities([entity(lei('SHORTALIAS'), legalName, 'RU')]);
+    await seeded.service.ingestDesignations([
+      designation('ofac_sdn:SA-1', 'Tarn Relief Organisation', { ...inRussia, aliases: [alias] }),
+    ]);
+    expect(await screened(lei('SHORTALIAS'))).toEqual([]);
+  });
+
+  it('is a hit by a short name the list gives first, or an alias of four letters', async () => {
+    const [short, longer] = [lei('SHORTPRIMARY'), lei('LONGERALIAS')];
+    await seeded.service.ingestLeiEntities([
+      entity(short, 'MTS PJSC', 'RU'),
+      entity(longer, 'UBRD, PJSC', 'RU'),
+    ]);
+    await seeded.service.ingestDesignations([
+      designation('ca:SN-1', 'MTS', { program: 'Russia' }),
+      designation('ca:SN-2', 'Ural Bank for Reconstruction', {
+        aliases: ['UBRD'],
+        program: 'Russia',
+      }),
+    ]);
+    expect(await screened(short)).toEqual(['ca:SN-1 strong MTS']);
+    expect(await screened(longer)).toEqual(['ca:SN-2 strong UBRD']);
+  });
+
+  it('keeps a country code or a ship’s prefix as part of the name', async () => {
+    const [site, bank, vessel] = [lei('VELMORRF'), lei('VELMORUAE'), lei('VELMORMV')];
+    await seeded.service.ingestLeiEntities([
+      entity(site, 'PJSC VELMOR.RF', 'RU'),
+      entity(bank, 'Velmor UAE LLC', 'AE'),
+      entity(vessel, 'M/V Velmor Ltd', 'RU'),
+      // No legal form at all: strict already says all there is to say.
+      entity(lei('VELMORONLY'), 'Velmor RF', 'RU'),
+    ]);
+    await seeded.service.ingestDesignations([
+      designation('uk:RF-1', 'VELMOR.RF', inRussia),
+      designation('uk:RF-2', 'Velmor', inRussia),
+      designation('uk:RF-3', 'Velmor UAE', {
+        addresses: [{ full: 'Dubai', country: 'United Arab Emirates' }],
+      }),
+    ]);
+    expect(await screened(site)).toEqual(['uk:RF-1 strong VELMOR.RF']);
+    expect(await screened(bank)).toEqual(['uk:RF-3 strong Velmor UAE']);
+    expect(await screened(vessel)).toEqual([]);
+    expect(await screened(lei('VELMORONLY'))).toEqual(['uk:RF-1 exact VELMOR.RF']);
+  });
+
+  it('meets letters written apart or joined, on either side', async () => {
+    const [dotted, joined] = [lei('VMRDOTTED'), lei('VMRJOINED')];
+    await seeded.service.ingestLeiEntities([
+      entity(dotted, 'V.M.R. Plant LLC', 'US-DE'),
+      entity(joined, 'VMR Plant, Inc.', 'US'),
+    ]);
+    const inUs = { addresses: [{ full: 'Dover', country: 'United States' }] };
+    await seeded.service.ingestDesignations([
+      designation('bis_el:AP-1', 'V.M.R. Plant', inUs),
+      designation('bis_el:AP-2', 'VMR PLANT', inUs),
+      designation('bis_el:AP-3', 'V. M. Plant', inUs),
+    ]);
+    const both = ['bis_el:AP-1 strong V.M.R. Plant', 'bis_el:AP-2 strong VMR PLANT'];
+    expect(await screened(dotted)).toEqual(both);
+    expect(await screened(joined)).toEqual(both);
+  });
+
+  it('is found through any name of the company, and named once with an OFAC party’s other record', async () => {
+    const id = lei('VELMOROTHER');
+    await seeded.service.ingestLeiEntities([
+      entity(id, 'ПАО «Велмор Банк»', 'RU', [
+        { name: 'Velmor Bank PJSC', type: 'ALTERNATIVE_LANGUAGE_LEGAL_NAME' },
+        { name: 'VELMOR BANK', type: 'PREVIOUS_LEGAL_NAME' },
+      ]),
+    ]);
+    await seeded.service.ingestDesignations([
+      designation('ofac_sdn:OF-1', 'PJSC Velmor Bank', inRussia),
+      designation('ofac_consolidated:OF-1', 'Velmor Bank', inRussia),
+      designation('eu:OF-2', 'Велмор Банк', inRussia),
+    ]);
+    const { structured } = await getEntity(id);
+    expect(structured.sanctionsHits).toMatchObject([
+      {
+        source: 'ofac_consolidated',
+        matchedName: 'Velmor Bank',
+        matchType: 'exact',
+        matchedOn: [
+          otherName('Velmor Bank PJSC', 'ALTERNATIVE_LANGUAGE_LEGAL_NAME'),
+          otherName('VELMOR BANK', 'PREVIOUS_LEGAL_NAME'),
+        ],
+        sources: ['ofac_sdn', 'ofac_consolidated'],
+      },
+      {
+        source: 'eu',
+        matchedName: 'Велмор Банк',
+        matchType: 'strong',
+        matchedOn: [{ input: 'legal_name', value: 'ПАО «Велмор Банк»' }],
+        sources: ['eu'],
+      },
+    ]);
+    expect(structured.sanctionsScreen?.totalAvailable).toBe(2);
+  });
+
+  it('needs the company’s own jurisdiction', async () => {
+    const id = lei('VELMORNOWHERE');
+    await seeded.service.ingestLeiEntities([entity(id, 'Velmor PJSC', undefined)]);
+    await seeded.service.ingestDesignations([designation('uk:JU-1', 'Velmor', inRussia)]);
+    expect(await screened(id)).toEqual([]);
+  });
+
+  it('reads the country Canada prints as a program in its own spelling', async () => {
+    const id = lei('VELMORMYANMAR');
+    await seeded.service.ingestLeiEntities([entity(id, 'Velmor Gems Company Limited', 'MM')]);
+    await seeded.service.ingestDesignations([
+      designation('ca:MM-1', 'Velmor Gems', { program: 'Myanmar (Burma)' }),
+    ]);
+    expect(await screened(id)).toEqual(['ca:MM-1 strong Velmor Gems']);
+  });
+
+  it('counts past the cap on each tool, and says how a re-screen rates it', async () => {
+    await seeded.service.ingestLeiEntities([entity(PARENT, 'Velmor Parent LLC', 'RU')]);
+    await seeded.service.ingestLeiRelationships([
+      {
+        childLei: VELMOR,
+        parentLei: PARENT,
+        relationshipType: 'IS_DIRECTLY_CONSOLIDATED_BY',
+        relationshipStatus: 'ACTIVE',
+      },
+    ]);
+    await seeded.service.ingestDesignations([
+      designation('eu:CAP-EXACT', 'PJSC Velmor'),
+      ...Array.from({ length: 27 }, (_unused, i) => designation(`uk:CAP-${i}`, 'Velmor', inRussia)),
+    ]);
+    const { structured, text } = await getEntity(VELMOR);
+    expect(structured.sanctionsHits).toHaveLength(25);
+    expect(structured.sanctionsHits[0]).toMatchObject({ matchType: 'exact' });
+    expect(structured.sanctionsScreen).toMatchObject({ totalAvailable: 28, hasMore: true });
+    const rating =
+      'the name re-screen can add approximate matches, which this count leaves out. A listing without the legal form is approximate there, and beside a strict hit on the same list can need matchMode fuzzy to show.';
+    expect(text).toContain(rating);
+
+    const traced = await runToolContract(traceOwnershipTool, {
+      lei: PARENT,
+      direction: 'children',
+      depth: 1,
+      screenNodes: true,
+    });
+    const { nodes } = traced.structuredContent as { nodes: ({ lei: string } & Structured)[] };
+    const node = nodes.find((held) => held.lei === VELMOR);
+    expect(node?.sanctionsHits).toHaveLength(10);
+    expect(node?.sanctionsHits.map((hit) => hit.matchType)).toEqual([
+      'exact',
+      ...Array.from({ length: 9 }, () => 'strong'),
+    ]);
+    expect(node?.sanctionsScreen).toMatchObject({ totalAvailable: 28, hasMore: true });
+    expect(textOf(traced)).toContain(rating);
   });
 });

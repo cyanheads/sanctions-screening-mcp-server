@@ -632,7 +632,8 @@ describe('designation_not_found recovery on every source', () => {
   );
 
   it('keeps the declared hint on every list whose entry IDs last', async () => {
-    for (const source of ['ofac_sdn', 'ofac_consolidated', 'eu', 'uk', 'un'] as const) {
+    const lasting = ['ofac_sdn', 'ofac_consolidated', 'eu', 'uk', 'un', 'ca_terror'] as const;
+    for (const source of lasting) {
       const { error } = await wireError(source, 'NO-SUCH-ENTRY');
       expect(error.data, source).toMatchObject({ recovery: { hint: TOOL_RECOVERY } });
     }

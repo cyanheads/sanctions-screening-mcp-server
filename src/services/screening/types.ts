@@ -24,6 +24,7 @@ export const SOURCE_CODES = [
   'state_acn',
   'eu_833',
   'ca',
+  'ca_terror',
   'dhs_uflpa',
   'dod_1260h',
   'fincen_sm',
@@ -46,6 +47,7 @@ export const SOURCE_LABELS: Record<SourceCode, string> = {
   eu_833:
     'EU Regulation 833/2014: export, port, transaction, capital-market, and broadcasting restrictions, not asset freezes',
   ca: 'Consolidated Canadian Autonomous Sanctions List',
+  ca_terror: 'Listed Terrorist Entities (Criminal Code) - Canada',
   dhs_uflpa:
     'UFLPA Entity List - Department of Homeland Security (import restriction, not an asset freeze)',
   dod_1260h:
@@ -74,6 +76,7 @@ export function isOfacSource(source: SourceCode): source is OfacSource {
 const NOT_NEEDED_TO_SCREEN: ReadonlySet<SourceCode> = new Set([
   'eu_833',
   'ca',
+  'ca_terror',
   'dhs_uflpa',
   'dod_1260h',
   'fincen_sm',
@@ -92,6 +95,7 @@ const LASTING_ID_SOURCES: ReadonlySet<SourceCode> = new Set([
   'eu',
   'uk',
   'un',
+  'ca_terror',
 ]);
 
 /**
@@ -126,6 +130,11 @@ export interface NameRecord {
 export interface IdentifierRecord {
   /** Issuing country/authority, when published. */
   country?: string;
+  /**
+   * The list's own note on this identifier, as published (e.g. "Expired 25 June
+   * 2014."): free text, never read for a date, a country, or another number.
+   */
+  note?: string;
   /** Identifier category as the source labels it (e.g. "Passport", "SWIFT/BIC", "Website"). */
   type: string;
   /** The list's own mark on this identifier (e.g. "Fraudulent"), absent when it publishes none. */
@@ -191,9 +200,9 @@ export interface DesignationPayload {
   /** Published parent companies (UKSL `<ParentCompany>`, the parent a 1260H notice names), when non-empty. */
   parentCompanies?: string[];
   /**
-   * Free-form remarks published by the source, when present. On the EU list, the
-   * entity's remark and the notes on its names, each distinct text once, joined
-   * with a newline.
+   * Free-form remarks published by the source, when present. On the OFAC lists, the
+   * comment on the party. On the EU list, the entity's remark and the notes on its
+   * names, each distinct text once, joined with a newline.
    */
   remarks?: string;
   /** Official statement of reasons (UKSL `<UKStatementofReasons>`), when published. */
@@ -342,6 +351,8 @@ export interface RemovedNameMatch extends RemovedEntry {
 /** A removed entry reached by an identifier it published. */
 export interface RemovedIdentifierMatch extends RemovedEntry {
   matchedIdentifiers: IdentifierRecord[];
+  /** The values of a list it matched, as given. Absent when one identifier was looked up. */
+  matchedValues?: string[];
 }
 
 /**
@@ -585,10 +596,13 @@ export interface ListedDesignation {
   designationDate?: string;
   entityType: EntityType;
   /**
-   * Count of published identifiers in the requested `identifierType` category
-   * on the kept `source` record. Present only when `identifierType` was supplied.
+   * How many identifiers the lists in `sources` publish for the entry in the
+   * requested `identifierType` category, each once. Present only when
+   * `identifierType` was supplied.
    */
   matchingIdentifierCount?: number;
+  /** Those identifiers, as published. Present only when `includeIdentifiers` was set. */
+  matchingIdentifiers?: IdentifierRecord[];
   /** Primary published name of the designated entity. */
   primaryName: string;
   /** Sanctioning program / regime, when published. */

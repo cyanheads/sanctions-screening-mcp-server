@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { type NameOwner, readName } from '@/services/screening/name-reading.js';
 import {
+  compareNameMatch,
   matchName,
   prepareName,
   SOUND_MIN_SIMILARITY,
@@ -382,6 +383,82 @@ describe('common words', () => {
       'Group',
     ]) {
       expect(match('Hikvision Volna Marine Singapore Group', name, options), name).toBeUndefined();
+    }
+  });
+
+  it('says when a name is a whole company name in the query, and when nothing else admits it', () => {
+    const options = { common, places: ['singapore'], screening: 'company' } satisfies Options;
+    const facts = (query: string, name: string, extra: Options = {}) => {
+      const found = match(query, name, { ...options, ...extra });
+      return found && [found.wholeCompanyName, found.wholeCompanyNameAlone];
+    };
+    // One word of four: no other rule admits it.
+    expect(facts('Volna Hikvision Zelvan Group', 'Hikvision LLC')).toEqual([true, true]);
+    // One word of two, and two of four, account for half the query.
+    expect(facts('Hikvision Zelvan', 'Hikvision')).toEqual([true, false]);
+    expect(facts('Volna Hikvision Zelvan Group', 'Volna Hikvision')).toEqual([true, false]);
+    // The only distinctive word of the query admits it by itself.
+    expect(facts('Hikvision Trading Oil Group', 'Hikvision')).toEqual([true, false]);
+    // A word of its own the query lacks, a misspelled one, or no distinctive one.
+    expect(facts('Hikvision Zelvan', 'Hikvision Digital')).toEqual([false, false]);
+    expect(facts('Hikvision Zelvan', 'Hikvison')).toEqual([false, false]);
+    expect(facts('Singapore Trading', 'Trading')).toEqual([false, false]);
+    // Where a name cannot be a company's.
+    expect(facts('Hikvision Zelvan', 'Hikvision', { screening: 'other' })).toEqual([false, false]);
+  });
+
+  it.each([
+    // It accounts for half the query, so it is a name in full like any other.
+    [
+      'Freedom Star Genral Trading',
+      ['Freedom Star', 'Freedom Star General Trading', 'Star LLC', 'Freedom General Trading Port'],
+    ],
+    // A word the query repeats counts once.
+    ['Mohamed Omar Mohamed Khalid', ['Mohamed Omar Khalid', 'Khalid LLC', 'Mohamed Mohamed Saad']],
+    // Words of one tier alone have no name in full, so the company keeps no place of its own.
+    ['John Michael Smith', ['Jon Michael Smith', 'Michael Smith', 'Smith LLC']],
+    // An initial is no word to spell.
+    ['B. Zelvan Rostok Marine', ['Zelvan Rostock Marine', 'Rostok LLC', 'Zelvan Marine Port']],
+  ])('ranks a name only the company rule admits below every word of %j', (query, ranked) => {
+    const options = {
+      common: ['trading', 'mohamed', 'marine'],
+      screening: 'company',
+    } satisfies Options;
+    const found = ranked.map((name) => ({ name, match: match(query, name, options) }));
+    const order = found.toReversed().sort((a, b) => {
+      if (!a.match || !b.match) throw new Error(`${a.name} or ${b.name} does not match`);
+      return compareNameMatch(a.match, b.match);
+    });
+    expect(order.map(({ name }) => name)).toEqual(ranked);
+  });
+
+  it('ranks any three names of one query without a cycle', () => {
+    const options = {
+      common,
+      broad: ['marine', 'star'],
+      places: ['singapore', 'dubai'],
+      screening: 'company',
+    } satisfies Options;
+    const words = ['Zelvan', 'Zelvann', 'Rostok', 'Star', 'Marine', 'Trading', 'Group', 'Dubai'];
+    const names = words.flatMap((a) => [
+      `${a} LLC`,
+      ...words.flatMap((b) => [`${a} ${b}`, `${b} Trading ${a} Singapore`, `${a} Oil ${b} Port`]),
+    ]);
+    for (const query of [
+      'Zelvan Rostok Star Trading Singapore',
+      'Zelvann Rostok Marine Group Dubai Oil',
+      'Zelvan Rostock Marinsk',
+    ]) {
+      const matches = names.flatMap((name) => match(query, name, options) ?? []);
+      const ranked = matches.toSorted(compareNameMatch);
+      // Sorted by a consistent order, each is at least as good as all after it, not just the next.
+      for (const [i, better] of ranked.entries()) {
+        for (const worse of ranked.slice(i + 1)) {
+          expect(compareNameMatch(better, worse)).toBeLessThanOrEqual(0);
+          expect(compareNameMatch(worse, better)).toBeGreaterThanOrEqual(0);
+        }
+      }
+      expect(matches.some((found) => found.wholeCompanyNameAlone)).toBe(true);
     }
   });
 

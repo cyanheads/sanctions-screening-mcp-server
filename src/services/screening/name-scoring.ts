@@ -132,6 +132,8 @@ export interface NameMatch {
    * Zero unless the query mixes tiers.
    */
   readonly placeWords: number;
+  /** The distinct words of the query's own, its initials left out. */
+  readonly queryWords: number;
   /** The query's own words the name holds, by spelling or by sound. */
   readonly rankWords: number;
   /**
@@ -143,6 +145,13 @@ export interface NameMatch {
   readonly score: number;
   /** In a query that mixes tiers, the words a name spells when it spells three or more, one of them exactly. */
   readonly spelledPairs: number;
+  /**
+   * Where a company's name may be a part of the query, whether it is that company's
+   * whole name: every word of its own pairs exactly, one of them distinctive.
+   */
+  readonly wholeCompanyName: boolean;
+  /** Whether nothing but `wholeCompanyName` admits it: it leaves out more of the query than any other rule allows. */
+  readonly wholeCompanyNameAlone: boolean;
 }
 
 const NONE: ReadonlySet<string> = new Set();
@@ -396,8 +405,10 @@ const tokenCount = (parts: readonly NamePart[]): number =>
  *   nor within one edit at length >= 5 additionally require `holdsNoOther` or at
  *   least two spelled words): `Fidesys` for `Fidesys Oil Group` and `Fidesys Gas Group`.
  *   Place words never trigger rare-word admission.
- * - In a full sanctions pass, a company name or alias pairs every own word
- *   exactly, including a distinctive word, even in a single-tier query.
+ * - Where `screening` is `company`, it is a company's whole name inside the query,
+ *   even in a single-tier one: every own word pairs exactly, a distinctive one among
+ *   them. {@link compareNameMatch} ranks a name that only this admits below the rest
+ *   that match as well.
  */
 export function matchName(
   query: PreparedName,
@@ -475,14 +486,14 @@ export function matchName(
     (targetRare.every(isTight) || holdsNoOther || spelled >= 2);
   const accounted = spelled + count('letter') + Number(holdsOpening);
   const allExact = exact === name.words.length;
-  const admitted =
+  const queryWords = distinctOf(own.filter(isWord));
+  const accountsForEnough =
     wholeAdmits ||
     ((spelled > 0 || onInitial) &&
-      (accounted >= asked ||
-        (holdsNoOther && spelled * 2 >= distinctOf(own.filter(isWord))) ||
-        rareAdmits ||
-        (screening === 'company' && allExact && distinctivePairs.includes('exact'))));
-  if (!admitted) return;
+      (accounted >= asked || (holdsNoOther && spelled * 2 >= queryWords) || rareAdmits));
+  const wholeCompanyName =
+    screening === 'company' && allExact && distinctivePairs.includes('exact');
+  if (!accountsForEnough && !wholeCompanyName) return;
 
   const covered = own.filter((_, i) => pairs[i] !== undefined);
   // An article cut to its letter: the `a` of `A-Emmeh` is the `al` of `Al-Aemeh`.
@@ -557,9 +568,75 @@ export function matchName(
       ),
     phonetic: tokenCount(own.filter((_, i) => pairs[i] === 'sound')),
     placeWords,
+    queryWords,
     rankWords,
     rareWords,
     score: onInitial ? 1 : Math.max(best, wholeAdmits ? whole : 0),
     spelledPairs: spelledWords > 2 ? spelledWords : 0,
+    wholeCompanyName,
+    wholeCompanyNameAlone: wholeCompanyName && !accountsForEnough,
   };
+}
+
+/** The words of a name held in full, unless it is one only the company rule admits. */
+const fullNameRank = ({ fullNameWords, wholeCompanyNameAlone }: NameMatch): number =>
+  wholeCompanyNameAlone ? 0 : fullNameWords;
+
+/**
+ * The words a name spells. In a query that mixes tiers, a name only the company rule
+ * admits stands directly below those that spell every word of the query: for
+ * `Rosneft Marine Consulting Group`, `Rosneft` comes after `Rosneff Marine Consulting
+ * Group` and before `Marine Consulting Group Europe`.
+ */
+const spelledRank = (match: NameMatch): number =>
+  match.wholeCompanyNameAlone && match.fullNameWords > 0
+    ? match.queryWords - 0.5
+    : match.spelledPairs;
+
+/**
+ * Ranks two names that match one query, the better first. Every key is a number of one
+ * name alone, so the order is total up to ties, which callers break by identity.
+ *
+ * The leading keys say something only of a query that mixes word tiers
+ * (distinctive > broad > place > common). A listed name held in full goes first, then one
+ * that shares three of its words ({@link spelledRank} says where a name only the company
+ * rule admits falls among them), then (on sanctions only) a complete ordered common or
+ * broad name. More distinctive words come next, then more rare (distinctive or broad)
+ * words, each by exact then near then looser spelling, then more place words, then an
+ * in-order full name. After score and letters-alone tie-break, more matched own words go
+ * first, exact before loose.
+ */
+export function compareNameMatch(a: NameMatch, b: NameMatch): number {
+  return (
+    fullNameRank(b) - fullNameRank(a) ||
+    spelledRank(b) - spelledRank(a) ||
+    b.fullNameWords - a.fullNameWords ||
+    Number(b.orderedCommonName) - Number(a.orderedCommonName) ||
+    b.distinctiveWords - a.distinctiveWords ||
+    b.exactDistinctiveWords - a.exactDistinctiveWords ||
+    b.nearDistinctiveWords - a.nearDistinctiveWords ||
+    b.rareWords - a.rareWords ||
+    b.exactRareWords - a.exactRareWords ||
+    b.nearRareWords - a.nearRareWords ||
+    b.placeWords - a.placeWords ||
+    Number(b.fullNameInOrder) - Number(a.fullNameInOrder) ||
+    b.score - a.score ||
+    Number(a.lettersAlone) - Number(b.lettersAlone) ||
+    b.rankWords - a.rankWords ||
+    b.exactWords - a.exactWords ||
+    b.covered - a.covered ||
+    a.phonetic - b.phonetic
+  );
+}
+
+/** What a completion keeps a name for: it accounts for the whole query, or is a company's whole name in it. */
+const completionRank = ({ complete, wholeCompanyName }: NameMatch): number =>
+  complete ? 2 : Number(wholeCompanyName);
+
+/**
+ * {@link compareNameMatch} for a completion beside a strict hit: a name that accounts for
+ * the whole query goes before a company's shorter one, which that order can put first.
+ */
+export function compareCompletedName(a: NameMatch, b: NameMatch): number {
+  return completionRank(b) - completionRank(a) || compareNameMatch(a, b);
 }

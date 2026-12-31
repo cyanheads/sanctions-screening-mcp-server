@@ -12,7 +12,11 @@ import {
   completeOfacSources,
   groupOfacCopies,
 } from '@/services/screening/designation-parties.js';
-import type { IdentifierType } from '@/services/screening/identifier-matching.js';
+import {
+  type IndexedIdentifierRow,
+  indexedIdentifier,
+} from '@/services/screening/identifier-index.js';
+import { type IdentifierType, mergeIdentifiers } from '@/services/screening/identifier-matching.js';
 import {
   askedPrograms,
   compareProgram,
@@ -47,6 +51,8 @@ export interface ListDesignationsOptions {
   designated?: DateWindow;
   /** Require at least one published identifier in this category. */
   identifierType?: IdentifierType;
+  /** Return each entry's identifiers in `identifierType`, not only their number. */
+  includeIdentifiers?: boolean;
   limit: number;
   /** Zero-based index of the first designation to return; defaults to 0. */
   offset?: number;
@@ -81,7 +87,6 @@ export interface ListDesignationsResult {
 interface ThinRow {
   /** Read only for a date window. */
   designationDate?: string;
-  matchingIdentifierCount?: number;
   source: SourceCode;
   sourceEntryId: string;
   sources: SourceCode[];
@@ -93,7 +98,9 @@ interface ThinRow {
  * fast; folds an OFAC party's two records into one ({@link groupOfacCopies},
  * {@link completeOfacSources}); and orders by {@link compareDesignationIdentity},
  * or newest designation first within a date window. A listing by program also says
- * where that program stands among the published ones.
+ * where that program stands among the published ones. One by identifier category
+ * reads the page's identifiers from every list a row names, so their number is
+ * that of the identifiers `includeIdentifiers` returns.
  *
  * `opts.sources` names each selected list once, and `sourceFilter` is the SQL
  * predicate restricting `d` to them: ` AND …`, or empty for every list.
@@ -110,13 +117,11 @@ export function listDesignations(
     'd.source_entry_id',
     ...(designated === undefined ? [] : ['d.designation_date']),
     ...(asked === undefined ? [] : ['d.program']),
-    ...(identifierType === undefined ? [] : ['COUNT(*) AS matching_count']),
   ].join(', ');
   const hasProgram = asked === undefined ? '' : ' AND d.program IS NOT NULL';
   const rows = handle
     .prepare<{
       designation_date?: string | null;
-      matching_count?: number;
       program?: string;
       source: SourceCode;
       source_entry_id: string;
@@ -138,7 +143,6 @@ export function listDesignations(
       sourceEntryId: row.source_entry_id,
       sources: [row.source],
       ...(row.designation_date ? { designationDate: row.designation_date } : {}),
-      ...(row.matching_count === undefined ? {} : { matchingIdentifierCount: row.matching_count }),
     }));
   const { placed, unplaced } = designated
     ? placeInWindow(matching, designated)
@@ -155,8 +159,12 @@ export function listDesignations(
     parties.slice(offset, offset + opts.limit),
     opts.sources,
   );
+  const designations = readPage(handle, page);
   return {
-    designations: readPage(handle, page),
+    designations:
+      identifierType === undefined
+        ? designations
+        : withIdentifiers(handle, designations, identifierType, opts.includeIdentifiers ?? false),
     totalAvailable: parties.length,
     unplaced,
     ...(asked ? { program: compareProgram(asked, readListPrograms(handle, sourceFilter)) } : {}),
@@ -229,9 +237,41 @@ function readPage(handle: SqliteHandle, page: readonly ThinRow[]): ListedDesigna
       ...(row.un_reference_number ? { unReferenceNumber: row.un_reference_number } : {}),
       ...(row.program ? { program: row.program } : {}),
       ...(row.designation_date ? { designationDate: row.designation_date } : {}),
-      ...(entry.matchingIdentifierCount === undefined
-        ? {}
-        : { matchingIdentifierCount: entry.matchingIdentifierCount }),
+    };
+  });
+}
+
+/**
+ * Each entry with the number of its identifiers in `category` and, when `include` is
+ * set, the identifiers themselves, as published. They are those of every list the
+ * entry names in `sources`, its own record's first and each once
+ * ({@link mergeIdentifiers}): the two OFAC files are refreshed apart, so one record can
+ * publish an identifier, or a mark on one, that the other does not hold yet.
+ */
+function withIdentifiers(
+  handle: SqliteHandle,
+  page: readonly ListedDesignation[],
+  category: IdentifierType,
+  include: boolean,
+): ListedDesignation[] {
+  const recordIds = ({ source, sourceEntryId, sources }: ListedDesignation) =>
+    [...new Set([source, ...sources])].map((code) => `${code}:${sourceEntryId}`);
+  const rows = handle
+    .prepare<IndexedIdentifierRow & { designation_id: string }>(
+      `SELECT designation_id, type, value, country, validity, note FROM ${IDENTIFIER_TABLE}
+       WHERE category = ? AND designation_id IN (SELECT value FROM json_each(?))
+       ORDER BY rowid`,
+    )
+    .all(category, JSON.stringify(page.flatMap(recordIds)));
+  const byRecord = Map.groupBy(rows, (row) => row.designation_id);
+  return page.map((entry) => {
+    const identifiers = recordIds(entry)
+      .map((id) => (byRecord.get(id) ?? []).map(indexedIdentifier))
+      .reduce(mergeIdentifiers);
+    return {
+      ...entry,
+      matchingIdentifierCount: identifiers.length,
+      ...(include ? { matchingIdentifiers: identifiers } : {}),
     };
   });
 }

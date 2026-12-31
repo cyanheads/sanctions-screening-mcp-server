@@ -1,8 +1,9 @@
 /**
  * @fileoverview `sanctions_get_entity` — the full GLEIF Level 1 record for one
  * LEI, plus the sanctions cross-reference of that entity: its legal name and
- * every other and transliterated name screened strict, and its LEI and
- * country-matched registration number looked up as identifiers. Combines the
+ * every other and transliterated name screened strict, a country-matched listing
+ * without the legal form among them, and its LEI and country-matched registration
+ * number looked up as identifiers. Combines the
  * who-is-who reference data with a cross-reference screen so an agent sees both
  * "who is this entity" and "is it on a watchlist" in one call. The
  * cross-reference says what it could not do: `screeningStatus` reports whether
@@ -17,10 +18,15 @@ import { canonicalLei, LeiInputSchema } from '@/mcp-server/normalize-inputs.js';
 import { crossReferenceEntity } from '@/services/screening/cross-reference.js';
 import { leiChecksumValid } from '@/services/screening/lei-checksum.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
+import {
+  earlierParserNotices,
+  harvestNotices,
+  regulationNotices,
+} from '@/services/screening/source-harvest.js';
 import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
   alsoListedText,
+  CROSS_REFERENCE_MATCH_TYPE_TEXT,
   CrossReferenceScoreSchema,
   crossReferencePointer,
   ENTRY_ID_TEXT,
@@ -50,7 +56,7 @@ const CROSS_REFERENCE_SCREEN_LIMIT = 25;
 export const getEntityTool = tool('sanctions_get_entity', {
   title: 'sanctions-screening-mcp-server: get entity',
   description:
-    "Get the GLEIF record of one company by LEI (names, addresses, jurisdiction, registration number, status, and successors), screened against every loaded list in the same call. The screen covers the legal name and every other and transliterated name, strict (exact, or every word present, never fuzzy), plus the LEI and the registration number; a registration number counts only when the list gives it the company's own country. It misses other spellings, so screen the name with sanctions_screen_name too. Entries OFAC has removed are not shown here: that screen looks for them. Each hit is one designation, and matchedOn says which names or numbers found it. A hit is a candidate to verify against the official source, and no hit is not a clearance. Check screeningStatus: under not_ready the lists were not loaded and nothing was screened. When sanctionsScreen.hasMore is true, the hits shown are not all of them. A retired or merged company can name successors, which are not screened here: call this tool again with the successor's LEI. This is a screening aid, not a compliance determination.",
+    "Get the GLEIF record of one company by LEI (names, addresses, jurisdiction, registration number, status, and successors), screened against every loaded list in the same call. The screen covers the legal name and every other and transliterated name, strict (exact, or every word present, never fuzzy), plus the LEI and the registration number; a registration number counts only when the list gives it the company's own country, and so does a name listed without the company's legal form. It misses other spellings, so screen the name with sanctions_screen_name too. Entries OFAC has removed are not shown here: that screen looks for them. Each hit is one designation, and matchedOn says which names or numbers found it. A hit is a candidate to verify against the official source, and no hit is not a clearance. Check screeningStatus: under not_ready the lists were not loaded and nothing was screened. When sanctionsScreen.hasMore is true, the hits shown are not all of them. A retired or merged company can name successors, which are not screened here: call this tool again with the successor's LEI. This is a screening aid, not a compliance determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     lei: LeiInputSchema.describe('The 20-character GLEIF Legal Entity Identifier to look up.'),
@@ -154,7 +160,7 @@ export const getEntityTool = tool('sanctions_get_entity', {
             matchType: z
               .enum(['exact', 'strong', 'approximate'])
               .optional()
-              .describe('Exact or strong, never approximate. Absent for identifier-only hits.'),
+              .describe(CROSS_REFERENCE_MATCH_TYPE_TEXT),
             score: CrossReferenceScoreSchema,
             matchedIdentifiers: z
               .array(MatchedIdentifierSchema)
@@ -267,6 +273,7 @@ export const getEntityTool = tool('sanctions_get_entity', {
       : undefined;
     const notices = [
       ...harvestNotices(harvestStates),
+      ...regulationNotices(harvestStates),
       ...earlierParserNotices(harvestStates, 'identifiers'),
     ];
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));

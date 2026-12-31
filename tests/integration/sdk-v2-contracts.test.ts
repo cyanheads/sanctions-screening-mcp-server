@@ -331,6 +331,19 @@ toolContractSuite(traceOwnershipTool, {
         const structured = result.structuredContent as { edges: unknown[]; nodes: unknown[] };
         expect(structured.nodes).toHaveLength(1);
         expect(structured.edges).toEqual([]);
+        // A trace over every link type carries no key that earlier schemas would refuse.
+        expect(structured).not.toHaveProperty('includeFundLinks');
+      },
+    },
+    {
+      name: 'says on both surfaces that fund links were left out, keeping the consolidation link',
+      input: { lei: SUBSIDIARY_LEI, direction: 'parents', includeFundLinks: false },
+      assert: (result) => {
+        const structured = result.structuredContent as { edges: unknown[] };
+        expect(structured).toMatchObject({ includeFundLinks: false, complete: true });
+        expect(structured.edges).toHaveLength(1);
+        expect(renderContent(result.content)).toContain('includeFundLinks: false');
+        expect(renderContent(result.content)).toContain('fund links aside, no link was left out');
       },
     },
   ],

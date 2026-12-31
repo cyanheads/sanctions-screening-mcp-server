@@ -612,7 +612,7 @@ describe('createSanctionsSync — pruning', () => {
       createSanctionsSync({
         ...NO_MIRROR,
         ingesters: [ingester],
-        previousLocalCopy: async () => undefined,
+        previousHarvest: async () => ({}),
         onHarvestEnd: async (outcomes) => {
           firstOutcomes = outcomes;
         },
@@ -636,7 +636,9 @@ describe('createSanctionsSync — pruning', () => {
       ...NO_MIRROR,
       pageSize: 1,
       ingesters: [ingester],
-      previousLocalCopy: async () => ({ mtimeMs: copy.mtimeMs, sha256: copy.sha256 }),
+      previousHarvest: async () => ({
+        localCopy: { mtimeMs: copy.mtimeMs, sha256: copy.sha256 },
+      }),
       staleDesignationIds: async () => {
         staleCalled = true;
         return ['ca:one'];
@@ -663,6 +665,31 @@ describe('createSanctionsSync — pruning', () => {
         accepted: 0,
         error: expect.stringContaining('the local copy has not changed'),
       },
+    ]);
+  });
+
+  it('hands each list what is recorded of its own last harvest', async () => {
+    const recorded = { publishedAt: '2026-12-18' };
+    const handed: [SourceCode, unknown][] = [];
+    const lists = (['eu_833', 'ca'] as const).map((source) =>
+      buildDocumentIngester({
+        source,
+        url: () => 'https://lists.test/',
+        read: async (_signal, previous) => {
+          handed.push([source, previous]);
+          throw new Error('read no further');
+        },
+      }),
+    );
+    const sync = createSanctionsSync({
+      ...NO_MIRROR,
+      ingesters: lists,
+      previousHarvest: async (source) => (source === 'eu_833' ? recorded : {}),
+    });
+    await expect(drainSync(sync)).rejects.toThrow('2 of 2 sources');
+    expect(handed).toEqual([
+      ['eu_833', recorded],
+      ['ca', {}],
     ]);
   });
 });
@@ -896,7 +923,7 @@ describe('createSanctionsSync — the run’s tail', () => {
     stubSourceFetch(bodies);
     const { error, events, outcomes } = await drainLogged();
 
-    expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17 sources\)/);
+    expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 18 sources\)/);
     expect(events).toEqual(['tail', 'threw']);
     expect(outcomes?.map(({ source, status }) => [source, status])).toEqual(
       SOURCE_CODES.map((code) => [code, code === 'uk' ? 'failed' : 'harvested']),
@@ -1529,6 +1556,7 @@ const PUBLISHED_AT: Record<SourceCode, string | undefined> = {
   ...CSL_LAST_UPDATED,
   eu_833: '2024-06-25',
   ca: undefined,
+  ca_terror: '2026-11-29',
   dhs_uflpa: '2026-10-28',
   dod_1260h: '2026-06-10',
   fincen_sm: undefined,
@@ -1610,7 +1638,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
     bodies.delete(DEFAULT_SOURCE_URLS.ukSanctions);
     stubSourceFetch(bodies);
     expect((await syncError(harness.service, 'refresh'))?.message).toMatch(
-      /Sanctions harvest failed for uk \(1 of 17 sources\)/,
+      /Sanctions harvest failed for uk \(1 of 18 sources\)/,
     );
     const startedAt = await runStartedAt(harness.service);
 
@@ -1760,7 +1788,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
 
         release();
         const error = await refresh;
-        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17/);
+        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 18/);
         else expect(error).toBeUndefined();
         for (const view of [harness.service, reader]) {
           const after = await view.sanctionsFreshness();
@@ -1811,7 +1839,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
     failing.delete(DEFAULT_SOURCE_URLS.ukSanctions);
     stubSourceFetch(failing);
     expect((await syncError(harness.service, 'refresh'))?.message).toMatch(
-      /Sanctions harvest failed for ofac_consolidated, uk \(2 of 17 sources\)/,
+      /Sanctions harvest failed for ofac_consolidated, uk \(2 of 18 sources\)/,
     );
     const firstRun = await runStartedAt(harness.service);
     const afterFirst = await harness.service.sanctionsFreshness();
@@ -1918,7 +1946,7 @@ describe('sanctionsFreshness — per-list harvest outcomes', () => {
       status: 'error',
       mode: 'refresh',
       startedAt: '2099-01-01T00:00:00.000Z',
-      error: 'Sanctions harvest failed for uk (1 of 17 sources)',
+      error: 'Sanctions harvest failed for uk (1 of 18 sources)',
     });
 
     // A server starting on the mirror that run left: its open rebuilds the name index under this state.
@@ -2064,7 +2092,7 @@ describe('the index rebuild a run ends with', () => {
 
         release();
         const error = await refresh;
-        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17/);
+        if (missing) expect(error?.message).toMatch(/Sanctions harvest failed for uk \(1 of 18/);
         else expect(error).toBeUndefined();
         for (const view of [reader, harness.service]) {
           const after = await view.sanctionsFreshness();

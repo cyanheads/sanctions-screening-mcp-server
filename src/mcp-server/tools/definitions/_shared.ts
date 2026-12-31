@@ -14,8 +14,10 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { DEFAULT_SOURCE_URLS, getServerConfig } from '@/config/server-config.js';
 import { isLocalCopy } from '@/services/screening/document-ingest.js';
+import { regulationNumber, regulationUrl } from '@/services/screening/eu-regulations.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
 import {
+  regulationNotices,
   type SourceHarvestState,
   standingNotices,
   withheldNotices,
@@ -86,14 +88,14 @@ export function renderNotice(notice: string | undefined): string {
 
 /** What every `notice` over the lists says beside its own guidance, on hits as on empty results. */
 export const HARVEST_NOTICE_TEXT =
-  'It also names each list searched whose latest refresh did not complete, that has no recorded harvest, that has no stored entries, or that kept entries its latest document leaves out, whether or not anything matched.';
+  'It also names each list searched whose latest refresh did not complete, that has no recorded harvest, that has no stored entries, or that kept entries its latest document leaves out, whether or not anything matched. Where eu is covered, a first page also says how many EU sanctions regulations are known to be published after the day of the file it was read from, and sanctions_list_sources names them. The absence of that sentence does not show that the file is current.';
 
 /** {@link HARVEST_NOTICE_TEXT}, where the result shows fields an earlier release may not have read. */
 export const HARVEST_AND_PARSER_NOTICE_TEXT = `${HARVEST_NOTICE_TEXT} A list last harvested by an earlier version of this server is named with the fields its entries may be missing.`;
 
 /** The lists a screen or a browse covers, by what they restrict. */
 export const LISTS_TEXT =
-  'OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export controls, EU Regulation 833/2014, UFLPA, Section 1260H, FinCEN special measures, and development-bank debarments';
+  "OFAC, EU, UK, UN, BIS, State Department, and Canadian sanctions and export controls, the terrorist entities listed under Canada's Criminal Code, EU Regulation 833/2014, UFLPA, Section 1260H, FinCEN special measures, and development-bank debarments";
 
 /** What a `program` field holds, which on some lists is no program. */
 export const PROGRAM_TEXT =
@@ -101,7 +103,7 @@ export const PROGRAM_TEXT =
 
 /** Said wherever an entry ID is described or asked for: {@link entryIdCanChange}, in words. */
 export const ENTRY_ID_TEXT =
-  'On every list but ofac_*, eu, uk, and un, an entry ID can change when the record is edited.';
+  'On every list but ofac_*, eu, uk, un, and ca_terror, an entry ID can change when the record is edited.';
 
 /** The `designation_not_found` hint where {@link entryIdCanChange}: an old ID reads as an unknown one. */
 const CHANGED_ID_HINT =
@@ -180,25 +182,32 @@ function removalCoverageNotices(coverage: RemovalCoverage): string[] {
 /**
  * What a screen over an OFAC list says of OFAC's removals, after its other notices:
  * how to read the group when it holds one, what the records cannot show, and, when
- * no listed entry `matched` exactly, which removals were never looked for. `removals`
- * is undefined where none were: on a later page, or with no records loaded.
+ * something was `unfound`, which removals were never looked for. One search is
+ * unfound when no listed entry `matched` exactly and no removal did; a search for
+ * several values says itself whether one of them was. `removals` is undefined where
+ * none were looked for: on a later page, or with no records loaded.
  */
 export function removalNotices(
   coverage: RemovalCoverage,
   screened: 'identifier' | 'name',
-  { matched, removals }: { matched: boolean; removals: number | undefined },
+  {
+    matched,
+    removals,
+    unfound = !matched && !removals,
+  }: { matched: boolean; removals: number | undefined; unfound?: boolean },
 ): string[] {
-  const limits = removalCoverageNotices(coverage);
-  if (removals) {
-    return [
-      "ofacRemovals holds entries that OFAC has removed from its lists; hits does not count them. A removal is not a clearance. OFAC also removes duplicate entries, and lists some parties again under a new entry ID, so check hits and screen the party's other names before reading it as delisted.",
-      ...limits,
-    ];
-  }
-  if (coverage.status === 'not_loaded' || removals === undefined || matched) return limits;
+  const said = [
+    ...(removals
+      ? [
+          "ofacRemovals holds entries that OFAC has removed from its lists; hits does not count them. A removal is not a clearance. OFAC also removes duplicate entries, and lists some parties again under a new entry ID, so check hits and screen the party's other names before reading it as delisted.",
+        ]
+      : []),
+    ...removalCoverageNotices(coverage),
+  ];
+  if (coverage.status === 'not_loaded' || removals === undefined || !unfound) return said;
   const start = `OFAC's removal records start on ${coverage.coversFrom}`;
   return [
-    ...limits,
+    ...said,
     screened === 'name'
       ? `${start} and are never searched for approximate matches, so an entry removed before then is not shown, and one under another spelling may not be.`
       : `${start}, so an entry removed before then is not shown.`,
@@ -233,7 +242,8 @@ export function removalLines<Removal extends RemovedEntryOutput>(
   ];
 }
 
-const inWords = new Intl.ListFormat('en', { type: 'conjunction' });
+/** A list as a sentence names it: `a, b, and c`. */
+export const inWords = new Intl.ListFormat('en', { type: 'conjunction' });
 
 /** `designation_not_found` data: a hint that replaces the declared recovery, and the removal that explains the miss. */
 interface NotFoundData extends Record<string, unknown> {
@@ -302,8 +312,9 @@ async function ofacMiss(
 
 /**
  * The `designation_not_found` failure of `sanctions_get_designation` and its
- * resource: a message that says what became of an OFAC entry ({@link ofacMiss}) and
- * when the list searched is not current, and a hint in place of the declared recovery
+ * resource: a message that says what became of an OFAC entry ({@link ofacMiss}), when
+ * the list searched is not current, and which newer regulations `eu` does not reflect,
+ * and a hint in place of the declared recovery
  * where the miss calls for another step. None of it lets a miss read as a delisting
  * where the mirror cannot show one. Entries a list kept qualify a match, not a miss,
  * so they go unmentioned here.
@@ -327,6 +338,7 @@ export async function designationNotFound(
       `No ${source} designation with entry ID, reference number, or UN reference number "${entryId}".`,
       ...says,
       ...harvest,
+      ...regulationNotices(states),
       ...(harvest.length > 0 && !data.removal ? ['This miss does not show a delisting.'] : []),
     ].join(' '),
   };
@@ -348,6 +360,8 @@ export const SOURCE_LICENSES: Record<SourceCode, string> = {
   eu_833:
     'CC BY 4.0: © European Union, https://eur-lex.europa.eu. This server divided the annexes into entries. Only the Official Journal of the European Union is authentic',
   ca: 'Open Government Licence – Canada: Contains information licensed under the Open Government Licence – Canada.',
+  ca_terror:
+    'Open Government Licence – Canada: Contains information licensed under the Open Government Licence – Canada.',
   dhs_uflpa: 'US Government public domain',
   dod_1260h: 'US Government public domain',
   fincen_sm: 'US Government public domain',
@@ -385,6 +399,7 @@ export function sourceUrls(): Record<SourceCode, string> {
     state_acn: cfg.cslUrl,
     eu_833: orPublished(cfg.euPublicationsBaseUrl, DEFAULT_SOURCE_URLS.euPublicationsBase),
     ca: orPublished(cfg.caSanctionsUrl, DEFAULT_SOURCE_URLS.caSanctions),
+    ca_terror: orPublished(cfg.caTerrorUrl, DEFAULT_SOURCE_URLS.caTerror),
     dhs_uflpa: orPublished(cfg.dhsUflpaUrl, DEFAULT_SOURCE_URLS.dhsUflpa),
     dod_1260h: orPublished(cfg.dod1260hUrl, DEFAULT_SOURCE_URLS.dod1260h),
     fincen_sm: orPublished(cfg.fincenSmUrl, DEFAULT_SOURCE_URLS.fincenSm),
@@ -401,7 +416,8 @@ export type SourcesPayload = z.infer<typeof SourcesPayloadSchema>;
  * exceptions are loaded, whether the GLEIF alternate-name index is built, and
  * whether the last full GLEIF load wrote entity status and successors. A
  * sanctions row carries its list's last recorded harvest and document date
- * only once one is recorded, and `lastRefresh` appears only while a refresh is
+ * only once one is recorded, `eu` the regulations newer than its document only once a
+ * look-up for them has finished, and `lastRefresh` appears only while a refresh is
  * running or after one failed. `ofacRemovals` dates and counts its record only once
  * some of it is loaded. Every URL is the configured one, reported as is.
  */
@@ -456,7 +472,8 @@ export async function buildSourcesPayload(svc: ScreeningService): Promise<Source
     entityStatusLoaded,
     sources: [
       ...counts.map((s) => {
-        const { fromLocalCopy, lastHarvestedAt, publishedAt } = harvests.get(s.code) ?? {};
+        const { fromLocalCopy, lastHarvestedAt, publishedAt, regulationCheck } =
+          harvests.get(s.code) ?? {};
         return {
           code: s.code,
           label: SOURCE_LABELS[s.code],
@@ -464,6 +481,18 @@ export async function buildSourcesPayload(svc: ScreeningService): Promise<Source
           ...(lastHarvestedAt ? { lastHarvestedAt } : {}),
           ...(fromLocalCopy ? { fromLocalCopy } : {}),
           ...(publishedAt ? { publishedAt } : {}),
+          ...(regulationCheck
+            ? {
+                newerRegulations: {
+                  checkedAt: regulationCheck.checkedAt,
+                  regulations: regulationCheck.regulations.map(({ celex, publishedOn }) => ({
+                    number: regulationNumber(celex),
+                    publishedOn,
+                    url: regulationUrl(celex),
+                  })),
+                },
+              }
+            : {}),
           url: urlFor[s.code],
           license: SOURCE_LICENSES[s.code],
         };
@@ -522,24 +551,37 @@ export const ValiditySchema = z
   .string()
   .optional()
   .describe(
-    "The list's own mark on an identifier it knows to be bad: Fraudulent (OFAC); Not valid (a removed OFAC entry); knownExpired, knownFalse, reportedLost, or revokedByIssuer (EU, several joined with '; '); or unknown (ValidityID N), an OFAC mark its file does not define. Absent when the list marks nothing. Only the OFAC and EU lists publish marks. Expiry dates are not read: an unmarked document can still have expired.",
+    "The list's own mark on an identifier it knows to be bad: Fraudulent (OFAC); Not valid (a removed OFAC entry); knownExpired, knownFalse, reportedLost, or revokedByIssuer (EU, several joined with '; '); or unknown (ValidityID N), an OFAC mark its file does not define. Absent when the list marks nothing. Only the OFAC and EU lists publish marks. note can say that an unmarked document is cancelled, revoked, forged, or expired, and no expiry date is read, so one that neither field marks can still have expired.",
   );
 
-/** A designation's identifier, as its list publishes it, that the cross-reference matched. */
-export const MatchedIdentifierSchema = z
+/**
+ * One identifier a designation publishes, on every surface that returns one. A use
+ * says which identifiers it holds with a `.describe()` of its own; the fields are
+ * described here alone.
+ */
+export const IdentifierSchema = z
   .object({
     type: z
       .string()
       .describe(
-        'Identifier label as the list publishes it (e.g. Legal Entity Number, Registration Number).',
+        'Identifier label as the list publishes it (e.g. Passport, Registration Number, Vessel Registration Identification, SWIFT BIC, Digital Currency Address - ETH). Contact details are labelled alike on every list that publishes them: Website, Email Address, Phone Number, Fax Number.',
       ),
-    value: z.string().describe('The identifier value, as published.'),
-    country: z.string().optional().describe('Issuing country as published, when published.'),
+    value: z.string().describe('Identifier value exactly as published, letter case included.'),
+    country: z.string().optional().describe('Issuing country/authority, when published.'),
     validity: ValiditySchema,
+    note: z
+      .string()
+      .optional()
+      .describe(
+        "The list's own note on this identifier, as published (on ofac_*, uk, and un only): what kind of number it is, who issued it and in what name, its issue and expiry dates, a status such as cancelled, revoked, or expired, or another number. Nothing is read out of it, so a number printed only in a note is not found by sanctions_screen_identifier. Absent when the list prints none.",
+      ),
   })
-  .describe(
-    "An identifier the designation publishes that equals the entity's LEI, or its registration number published for the country of its legal jurisdiction.",
-  );
+  .describe('One identifier the designation publishes.');
+
+/** A designation's identifier, as its list publishes it, that the cross-reference matched. */
+export const MatchedIdentifierSchema = IdentifierSchema.describe(
+  "An identifier the designation publishes that equals the entity's LEI, or its registration number published for the country of its legal jurisdiction.",
+);
 
 /**
  * A hit's `sources`, on every tool that returns sanctions hits. OFAC publishes a
@@ -605,16 +647,20 @@ export function screenedInputText({ input, value, nameType }: ScreenedInputOutpu
 }
 
 /**
- * An identifier's value as `format()` shows it, with its issuing country and its
- * list's mark: `040070827 (Mexico; validity: Fraudulent)`. Plain text, which the
+ * An identifier's value as `format()` shows it, with its issuing country, its
+ * list's mark, and its list's note: `040070827 (Mexico; validity: Fraudulent)`,
+ * `BP4199631 (note: Pakistan. Expired 25 June 2014.)`. Plain text, which the
  * caller escapes as one string.
  */
 export function identifierValueText({
   country,
+  note,
   validity,
   value,
-}: Pick<z.infer<typeof MatchedIdentifierSchema>, 'country' | 'validity' | 'value'>): string {
-  const details = [country, validity && `validity: ${validity}`].filter(Boolean).join('; ');
+}: Omit<z.infer<typeof IdentifierSchema>, 'type'>): string {
+  const details = [country, validity && `validity: ${validity}`, note && `note: ${note}`]
+    .filter(Boolean)
+    .join('; ');
   return details ? `${value} (${details})` : value;
 }
 
@@ -623,9 +669,13 @@ export function identifierValueText({
  * 1027700043502 (Russia)`. Plain text, a list item like {@link screenedInputText}:
  * the caller escapes the joined list as one string.
  */
-export function matchedIdentifierText(identifier: z.infer<typeof MatchedIdentifierSchema>): string {
+export function matchedIdentifierText(identifier: z.infer<typeof IdentifierSchema>): string {
   return `identifier ${identifier.type}: ${identifierValueText(identifier)}`;
 }
+
+/** What `matchType` says of a cross-reference hit, on `sanctions_get_entity` and `sanctions_trace_ownership`. */
+export const CROSS_REFERENCE_MATCH_TYPE_TEXT =
+  'Exact or strong, never approximate. strong: the listed name holds every word of a screened name, and can hold more, or it is that name without the legal form (Sovcomflot for PAO Sovcomflot), where the list gives the country of the jurisdiction. The annexes of Russian banks and state companies on eu_833 print no country and count as Russia. Absent when only an identifier matched.';
 
 /**
  * The guidance for a capped cross-reference: every name it screened, to re-run
@@ -633,7 +683,9 @@ export function matchedIdentifierText(identifier: z.infer<typeof MatchedIdentifi
  * `sanctions_screen_identifier`. A strict `sanctions_screen_name` can also add
  * approximate matches (its fuzzy completion and its romanized read), which the
  * strict cross-reference never counts, so the guidance says the re-screen can
- * return more. `legalName` is undefined for an ownership node with no Level 1 record,
+ * return more. A listing without the legal form, which the cross-reference counts as
+ * strong, is one of those matches there, and a list that a strict hit settles is not
+ * searched for them. `legalName` is undefined for an ownership node with no Level 1 record,
  * which had no name screened: the guidance is its LEI lookup alone. Returned as
  * Markdown, the whole clause escaped as one string, its quoted names and joined
  * identifiers included; interpolate it as is.
@@ -651,7 +703,7 @@ export function crossReferencePointer(
   const lookUp = `look up ${[lei, ...valuesOf('registration_number')].join(', ')} with sanctions_screen_identifier to see the rest`;
   return escapeMarkdownInline(
     names.length > 0
-      ? `re-screen ${names.map((name) => `"${name}"`).join(', ')} with sanctions_screen_name and ${lookUp}; the name re-screen can add approximate matches, which this count leaves out.`
+      ? `re-screen ${names.map((name) => `"${name}"`).join(', ')} with sanctions_screen_name and ${lookUp}; the name re-screen can add approximate matches, which this count leaves out. A listing without the legal form is approximate there, and beside a strict hit on the same list can need matchMode fuzzy to show.`
       : `${lookUp}.`,
   );
 }

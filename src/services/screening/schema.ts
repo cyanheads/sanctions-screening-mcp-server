@@ -218,7 +218,7 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * lockstep by triggers, and the one-row stamp of the sync run it was built
  * from; and the per-identifier `designation_identifier` index (one row per
  * published identifier, keyed by its category's normalized form, with the label,
- * value, country, and validity as published) with its own stamp; and
+ * value, country, validity, and note as published) with its own stamp; and
  * `source_harvest`, one row per sanctions list, written by the rebuild a
  * sanctions run ends with, before its final state: when its last successful
  * harvest completed (`harvested_at`, UTC) and the publisher's date on that
@@ -230,8 +230,11 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * that harvest kept although its document dropped them (`withheld_stamp`; null for
  * none, and when a release through 0.8.2 wrote the row), and the fingerprint of a
  * local `file:` copy (`local_copy_stamp`; null for HTTP harvests and when a
- * release through 0.9.2 wrote the row). A failed attempt leaves
- * the two harvest columns as the last success wrote them. Idempotent.
+ * release through 0.9.2 wrote the row), and, on `eu` alone, the EU sanctions
+ * regulations published after its file (`regulations_stamp`, see `eu-regulations`;
+ * null until a look-up finishes, and when a release through 0.9.5 wrote the row). A
+ * failed attempt leaves the two harvest columns as the last success wrote them.
+ * Idempotent.
  *
  * `name_fts` indexes `normalized` (the name's fold tokens) alone, in the shape
  * and under the trigger names every earlier release created: an earlier
@@ -246,8 +249,9 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * that release, which writes names without it, still can.
  *
  * `designation_identifier.number_key` holds the key of the number alone where a
- * list prints a label inside the value (`INN: 7831000122`). It and `validity`
- * are nullable, so an earlier release, which writes neither, can still insert.
+ * list prints a label inside the value (`INN: 7831000122`). It, `validity`, and
+ * `note` are nullable, so an earlier release, which writes none of them, can still
+ * insert.
  *
  * The `ofac_removal` tables hold the entries OFAC has removed, apart from
  * `designation` and `name` because every release reads those as current listings.
@@ -328,7 +332,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       value          TEXT NOT NULL,
       country        TEXT,
       number_key     TEXT,
-      validity       TEXT
+      validity       TEXT,
+      note           TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_identifier_key ON ${IDENTIFIER_TABLE}(key, category);
     CREATE INDEX IF NOT EXISTS idx_identifier_number_key
@@ -349,7 +354,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       attempt_status     TEXT NOT NULL CHECK (attempt_status IN ('harvested', 'failed')),
       parser_stamp       TEXT,
       withheld_stamp     TEXT,
-      local_copy_stamp   TEXT
+      local_copy_stamp   TEXT,
+      regulations_stamp  TEXT
     );
 
     CREATE TABLE IF NOT EXISTS ${DESIGNATION_RELATIONSHIP_TABLE} (
@@ -409,7 +415,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
       type           TEXT NOT NULL,
       value          TEXT NOT NULL,
       country        TEXT,
-      validity       TEXT
+      validity       TEXT,
+      note           TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_ofac_removal_identifier_key
       ON ${OFAC_REMOVAL_IDENTIFIER_TABLE}(key, category);
@@ -444,7 +451,7 @@ function missingHarvestColumns(handle: SqliteHandle): string[] {
       .all()
       .map((column) => column.name),
   );
-  return ['parser_stamp', 'withheld_stamp', 'local_copy_stamp'].filter(
+  return ['parser_stamp', 'withheld_stamp', 'local_copy_stamp', 'regulations_stamp'].filter(
     (column) => !columns.has(column),
   );
 }
@@ -476,13 +483,17 @@ export function dropNameIndex(handle: SqliteHandle): void {
 }
 
 /**
- * Drop the identifier index, for {@link ensureDesignationAuxSchema} to recreate.
- * Like the name index, a table in the shape an earlier release wrote is rebuilt
- * from scratch — and must be, before that DDL runs: it indexes `number_key`,
- * which releases through 0.8.0 did not create.
+ * Drop the identifier index and that of OFAC's removed entries, for
+ * {@link ensureDesignationAuxSchema} to recreate. Like the name index, a table in
+ * the shape an earlier release wrote is rebuilt from scratch — and must be, before
+ * that DDL runs: it indexes `number_key`, which releases through 0.8.0 did not
+ * create, and one insert and one lookup serve both tables, so neither can keep an
+ * earlier release's columns. Both are projections of a stored `payload`.
  */
-export function dropIdentifierIndex(handle: SqliteHandle): void {
-  handle.exec(`DROP TABLE IF EXISTS ${IDENTIFIER_TABLE}`);
+export function dropIdentifierIndexes(handle: SqliteHandle): void {
+  handle.exec(
+    `DROP TABLE IF EXISTS ${IDENTIFIER_TABLE}; DROP TABLE IF EXISTS ${OFAC_REMOVAL_IDENTIFIER_TABLE};`,
+  );
 }
 
 /**

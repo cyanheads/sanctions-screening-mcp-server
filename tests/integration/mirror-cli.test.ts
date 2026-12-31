@@ -178,6 +178,38 @@ describe('mirror verify', () => {
     );
     expect(run.stdout).not.toMatch(/ofac_sdn:.*\(local copy\)/);
   });
+
+  it.each([
+    [
+      [{ celex: '32026R2829', publishedOn: '2026-12-17' }],
+      ', newer EU regulations: at least 1, the latest on 2026-12-17 (looked up 2026-12-31T04:02:00.000Z)',
+    ],
+    [[], ', newer EU regulations: none found (looked up 2026-12-31T04:02:00.000Z)'],
+    [undefined, ', newer EU regulations not looked up yet'],
+  ])('says which EU regulations are newer than the eu file: %j', async (found, says) => {
+    const env = { MCP_LOG_LEVEL: 'error', SANCTIONS_MIRROR_PATH: mirrorPath };
+    await runMirror(['seed'], { cwd, env });
+    await withMirror((service) =>
+      service.rebuildSearchIndexes([
+        {
+          source: 'eu',
+          status: 'harvested',
+          harvestedAt: '2026-12-31T04:01:00.000Z',
+          publishedAt: '2026-12-16',
+          ...(found
+            ? { regulationCheck: { checkedAt: '2026-12-31T04:02:00.000Z', regulations: found } }
+            : {}),
+        },
+      ]),
+    );
+    const run = await runMirror(['verify'], { cwd, env });
+    expect(run.code, run.stderr).toBe(0);
+    const eu = run.stdout.split('\n').find((line) => line.startsWith('  eu:'));
+    expect(eu?.endsWith(`harvested 2026-12-31T04:01:00.000Z, published 2026-12-16${says}`)).toBe(
+      true,
+    );
+    expect(run.stdout.split('newer EU regulations')).toHaveLength(2);
+  });
 });
 
 describe('mirror seed', () => {
@@ -268,7 +300,7 @@ describe('mirror init', () => {
     const run = await runMirror(['init'], { cwd, env: env() });
     expect(run.code, run.stderr).toBe(0);
     expect(run.stdout).toContain(
-      'Sanctions lists loaded: 24 records applied, 0 removed, 24 stored.',
+      'Sanctions lists loaded: 26 records applied, 0 removed, 26 stored.',
     );
     expect(run.stdout).toContain(
       'GLEIF loaded: 1 entities, 0 relationships, 0 reporting exceptions.',

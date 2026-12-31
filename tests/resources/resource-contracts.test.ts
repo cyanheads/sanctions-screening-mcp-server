@@ -160,7 +160,7 @@ async function rewrittenRefreshService(status: 'in_progress' | 'error'): Promise
     status,
     mode: 'refresh',
     startedAt: '2099-01-01T00:00:00.000Z',
-    ...(status === 'error' ? { error: 'Sanctions harvest failed for uk (1 of 17 sources)' } : {}),
+    ...(status === 'error' ? { error: 'Sanctions harvest failed for uk (1 of 18 sources)' } : {}),
   });
   return restartGlobalService(state);
 }
@@ -743,11 +743,13 @@ describe('sanctions://sources provenance parity', () => {
 
   it('gives the publisher’s address for a list read from a local copy', () => {
     vi.stubEnv('CA_SANCTIONS_URL', 'file:///data/sema-lmes.xml');
+    vi.stubEnv('CA_TERROR_URL', 'file:///data/SOR-2002-284.xml');
     vi.stubEnv('MDB_DEBARRED_URL', 'https://copy.example/debarred.json');
     resetServerConfig();
     try {
       expect(sourceUrls()).toMatchObject({
         ca: DEFAULT_SOURCE_URLS.caSanctions,
+        ca_terror: DEFAULT_SOURCE_URLS.caTerror,
         mdb_debarred: 'https://copy.example/debarred.json',
       });
     } finally {

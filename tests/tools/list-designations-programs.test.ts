@@ -186,7 +186,7 @@ describe('sanctions_list_designations program filter', () => {
   it('says another filter emptied a published program, with its count and no spelling advice', async () => {
     const { notice } = await list({ sources: ['un'], program: 'taliban', identifierType: 'imo' });
     expect(notice).toBe(
-      'The program "taliban" is published on the selected lists: un: "Taliban" (3). None of those entries also matches identifierType "imo". This is NOT a clearance — check sanctions_list_sources for loaded lists, or check the official source directly. An identifier published only in free-text remarks is not indexed by category.',
+      'The program "taliban" is published on the selected lists: un: "Taliban" (3). None of those entries also matches identifierType "imo". This is NOT a clearance — check sanctions_list_sources for loaded lists, or check the official source directly. An identifier published only in free-text remarks or notes is not indexed by category.',
     );
 
     const both = await list({

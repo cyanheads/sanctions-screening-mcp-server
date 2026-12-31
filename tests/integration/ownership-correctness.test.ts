@@ -10,6 +10,7 @@ import { execFileSync } from 'node:child_process';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SCREENING_CAVEAT } from '@/mcp-server/tools/definitions/_shared.js';
+import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
 import type {
   NormalizedDesignation,
@@ -387,7 +388,89 @@ describe('sanctions_trace_ownership graph behavior', () => {
 
 /** A synthetic 20-character LEI: the tag, zero-padded to 18 characters, then two digits. */
 const lei = (tag: string): string => `${tag.padEnd(18, '0')}00`;
+const DIRECT = 'IS_DIRECTLY_CONSOLIDATED_BY';
 const ULT = 'IS_ULTIMATELY_CONSOLIDATED_BY';
+const MANAGED = 'IS_FUND-MANAGED_BY';
+const SUBFUND_OF = 'IS_SUBFUND_OF';
+const FEEDER = 'IS_FEEDER_TO';
+const BRANCH_OF = 'IS_INTERNATIONAL_BRANCH_OF';
+
+describe('what sanctions_trace_ownership says its links mean', () => {
+  const { nodes, edges } = traceOwnershipTool.output.shape;
+  const edge = edges.element.shape;
+  const node = nodes.element.shape;
+
+  it('says what the parent is under each GLEIF type, and that two of the six are about consolidation', () => {
+    const text = edge.relationshipType.description ?? '';
+    const [consolidation, others] = text.split('The others are not:');
+    for (const type of [DIRECT, ULT]) expect(consolidation).toContain(type);
+    for (const [type, parent] of [
+      [MANAGED, "the fund's manager, which can be the fund itself"],
+      [SUBFUND_OF, 'its umbrella fund'],
+      [FEEDER, 'its master fund'],
+      [BRANCH_OF, "the branch's head office, which is the same legal entity"],
+    ]) {
+      expect(others).toContain(`${type}, ${parent}`);
+      expect(consolidation).not.toContain(type);
+    }
+    expect(others).not.toMatch(/CONSOLIDATED_BY/);
+  });
+
+  it('describes the two ends of a link and the sides of a trace without calling them consolidation', () => {
+    for (const field of [
+      traceOwnershipTool.input.shape.direction,
+      edges,
+      edges.element,
+      edge.childLei,
+      edge.parentLei,
+      node.role,
+    ]) {
+      expect(field.description).toBeTruthy();
+      expect(field.description).not.toMatch(/consolidat/i);
+    }
+    expect(node.role.description).toContain('not a corporate relationship');
+  });
+
+  it('limits parentStatus to consolidation, and sends the reader of a branch to its head office', () => {
+    const text = node.parentStatus.description ?? '';
+    expect(text).toContain("consolidate this one's accounts, and about no other parent");
+    expect(text).toContain("a fund's manager, umbrella fund, or master fund never counts here");
+    expect(text).toMatch(/international branch usually reads none at both levels.*head office/);
+  });
+
+  it('defines every status a link can carry, an ended link included', () => {
+    expect(edge.relationshipStatus.description).toBe(
+      'ACTIVE; INACTIVE, the link has ended; or NULL, GLEIF gives no status. A trace follows a link whatever its status.',
+    );
+  });
+
+  it('says what includeFundLinks leaves out, what stays in, and when to keep it', () => {
+    const text = traceOwnershipTool.input.shape.includeFundLinks.description ?? '';
+    for (const type of [MANAGED, SUBFUND_OF, FEEDER]) expect(text).toContain(type);
+    expect(text).not.toMatch(/CONSOLIDATED_BY|BRANCH_OF/);
+    expect(text).toContain('A fund whose accounts the group consolidates stays in');
+    expect(text).toContain('Keep true (default) when the root is itself a fund or a fund manager');
+  });
+
+  it('keeps every caveat in the tool description', () => {
+    const { description } = traceOwnershipTool;
+    for (const caveat of [
+      'No link shows who owns a company or gives a percentage, and siblings are not returned.',
+      'Read parentStatus before saying that a company has no parent',
+      'no hit is not a clearance',
+      'not a compliance determination',
+    ]) {
+      expect(description).toContain(caveat);
+    }
+    expect(description).not.toContain("which company consolidates another's accounts");
+  });
+
+  it('counts the loaded links in sanctions_list_sources as relationships, not ownership', () => {
+    const { relationshipCount } = listSourcesTool.output.shape.sources.element.shape;
+    expect(relationshipCount.description).toMatch(/^GLEIF Level 2 relationships loaded/);
+    expect(relationshipCount.description).not.toMatch(/ownership relationships/);
+  });
+});
 
 describe('ownership segment pagination', () => {
   let global: SeededService;
@@ -412,7 +495,7 @@ describe('ownership segment pagination', () => {
   /** Every value a page's structuredContent carries is also in its content[] text. */
   const expectSurfaceParity = (page: TracePage): void => {
     const text = render(page);
-    expect(text).toContain(`# Ownership graph for \`${page.rootLei}\``);
+    expect(text).toContain(`# GLEIF graph for \`${page.rootLei}\``);
     expect(text).toContain(`**${page.nodes.length} node(s), ${page.edges.length} edge(s).**`);
     expect(text).toContain(
       `totalAvailable: ${page.totalAvailable} records (nodes + edges + boundaries); totalAvailableBasis: ${page.totalAvailableBasis}; hasMore: ${page.hasMore}; missingEntityCount: ${page.missingEntityCount}; truncationReasons: ${JSON.stringify(page.truncationReasons)}.`,
@@ -1234,7 +1317,7 @@ describe('sanctions_trace_ownership walk sides and ultimate edges (issues #38, #
     expect(text).toMatch(/Testland Holdings PLC.*reached only through an ultimate-parent link/);
     expect(text).toContain('**Graph coverage:** incomplete');
     expect(text).toContain(
-      '- Truncated: more ownership links are loaded than this graph shows, past the requested depth or beyond a node reached only through an ultimate-parent link, which is not followed.',
+      '- Truncated: more links are loaded than this graph shows, past the requested depth or beyond a node reached only through an ultimate-parent link, which is not followed.',
     );
     expect(text).not.toContain('Truncated at the requested depth');
 
@@ -1308,6 +1391,453 @@ describe('sanctions_trace_ownership walk sides and ultimate edges (issues #38, #
       `${ULTIMATE_PARENT}>${MID}`,
     );
     expect(up).toMatchObject({ complete: true, truncated: false });
+  });
+});
+
+describe('sanctions_trace_ownership fund links', () => {
+  let global: SeededService;
+
+  // A bank that consolidates SUB (which consolidates DEEP), MANAGER, and OWNED, and has
+  // a BRANCH. MANAGER runs an umbrella, its sub-fund, and a fund with no Level 1 record;
+  // a feeder and an SPV hang from the sub-fund. STRAY's only consolidation link is its
+  // ultimate one, and it has a subsidiary.
+  const BANK = lei('FLBANK');
+  const SUB = lei('FLSUB');
+  const DEEP = lei('FLDEEP');
+  const MANAGER = lei('FLMANAGER');
+  const OWNED = lei('FLOWNED');
+  const BRANCH = lei('FLBRANCH');
+  const UMBRELLA = lei('FLUMBRELLA');
+  const SUBFUND = lei('FLSUBFUND');
+  const FEEDERFUND = lei('FLFEEDER');
+  const SPV = lei('FLSPV');
+  const NORECORD = lei('FLNORECORD');
+  const STRAY = lei('FLSTRAY');
+  const STRAYSUB = lei('FLSTRAYSUB');
+  const FUND_TYPES = [MANAGED, SUBFUND_OF, FEEDER];
+
+  beforeEach(async () => {
+    global = await seededGlobalService();
+    await global.service.ingestLeiEntities([
+      entity(BANK, 'Quillfeather Bank'),
+      entity(SUB, 'Quillfeather Leasing'),
+      entity(DEEP, 'Quillfeather Leasing Iberia'),
+      entity(MANAGER, 'Quillfeather Asset Management'),
+      entity(OWNED, 'Quillfeather Seed Fund'),
+      entity(BRANCH, 'Quillfeather Bank Oslo Branch'),
+      entity(UMBRELLA, 'Quillfeather Funds SICAV'),
+      entity(SUBFUND, 'Quillfeather Funds SICAV Bonds'),
+      entity(FEEDERFUND, 'Quillfeather Bonds Feeder'),
+      entity(SPV, 'Quillfeather Bonds SPV'),
+      entity(STRAY, 'Quillfeather Overseas'),
+      entity(STRAYSUB, 'Quillfeather Overseas Trading'),
+    ]);
+    await global.service.ingestLeiRelationships([
+      relationship(SUB, BANK),
+      relationship(SUB, BANK, ULT),
+      relationship(DEEP, SUB),
+      relationship(DEEP, BANK, ULT),
+      // A fund link that is a shorter way to DEEP than its consolidation chain.
+      relationship(DEEP, BANK, MANAGED),
+      relationship(MANAGER, BANK),
+      relationship(MANAGER, BANK, ULT),
+      relationship(OWNED, BANK),
+      relationship(OWNED, BANK, MANAGED),
+      relationship(BRANCH, BANK, BRANCH_OF),
+      relationship(UMBRELLA, MANAGER, MANAGED),
+      relationship(SUBFUND, UMBRELLA, SUBFUND_OF),
+      relationship(SUBFUND, MANAGER, MANAGED),
+      relationship(NORECORD, MANAGER, MANAGED),
+      relationship(FEEDERFUND, SUBFUND, FEEDER),
+      relationship(SPV, SUBFUND),
+      relationship(STRAY, BANK, ULT),
+      relationship(STRAY, BANK, MANAGED),
+      relationship(STRAYSUB, STRAY),
+    ]);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await global.cleanup();
+  });
+
+  const trace = (input: Record<string, unknown>) =>
+    traceOwnershipTool.handler(traceOwnershipTool.input.parse(input), ctx());
+  type Trace = Awaited<ReturnType<typeof trace>>;
+  /** Every page of a trace, in order. */
+  const pagesOf = async (input: Record<string, unknown>): Promise<Trace[]> => {
+    const pages = [await trace(input)];
+    while (pages.at(-1)?.hasMore)
+      pages.push(await trace({ ...input, cursor: pages.at(-1)?.nextCursor }));
+    return pages;
+  };
+  const placement = (result: Trace) =>
+    Object.fromEntries(
+      result.nodes.map((node) => [
+        node.lei,
+        `${node.role} ${node.depth}${node.reachedVia ? ` ${node.reachedVia}` : ''}`,
+      ]),
+    );
+  const edgeKeys = (result: Trace) =>
+    result.edges.map((edge) => `${edge.childLei}|${edge.parentLei}|${edge.relationshipType}`);
+  const noticeOf = async (input: Record<string, unknown>) => {
+    const result = await runToolContract(traceOwnershipTool, input as never);
+    const notice = (result.structuredContent as { notice?: string }).notice;
+    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+    // Both surfaces carry the notice, or neither does.
+    if (notice) expect(text).toContain(`> ${notice}`);
+    else expect(text).not.toContain('includeFundLinks false left out');
+    return notice;
+  };
+  const payloadOf = (cursor: string | undefined) =>
+    JSON.parse(Buffer.from(cursor ?? '', 'base64url').toString());
+  const encode = (payload: unknown) => Buffer.from(JSON.stringify(payload)).toString('base64url');
+
+  it('follows every link type by default, and says nothing of the setting', async () => {
+    const query = { lei: BANK, direction: 'children', depth: 5 };
+    const result = await trace(query);
+    expect(placement(result)).toEqual({
+      [BANK]: 'root 0',
+      [SUB]: 'child 1',
+      [DEEP]: 'child 1',
+      [MANAGER]: 'child 1',
+      [OWNED]: 'child 1',
+      [BRANCH]: 'child 1',
+      [STRAY]: 'child 1',
+      [UMBRELLA]: 'child 2',
+      [SUBFUND]: 'child 2',
+      [NORECORD]: 'child 2',
+      [STRAYSUB]: 'child 2',
+      [FEEDERFUND]: 'child 3',
+      [SPV]: 'child 3',
+    });
+    expect(result.edges).toHaveLength(19);
+    expect(result).toMatchObject({ boundaries: [], missingEntityCount: 1 });
+
+    expect(await trace({ ...query, includeFundLinks: true })).toEqual(result);
+    const shallow = await trace({ ...query, depth: 2 });
+    expect(shallow.boundaries).toEqual([
+      { lei: SUBFUND, direction: 'children', reason: 'depth_limit', depth: 2 },
+      { lei: UMBRELLA, direction: 'children', reason: 'depth_limit', depth: 2 },
+    ]);
+    for (const page of [result, shallow]) {
+      expect(JSON.stringify(page)).not.toContain('includeFundLinks');
+      expect(render(page)).not.toMatch(/fund links/i);
+    }
+  });
+
+  it('resumes a 0.9.5 cursor over a graph with boundaries, and still writes that cursor', async () => {
+    // What 0.9.5 issued for this graph's third page of 7, which leaves 8 of its 29 records.
+    const CURSOR_0_9_5 =
+      'eyJ2ZXJzaW9uIjoxLCJxdWVyeSI6eyJsZWkiOiJGTEJBTkswMDAwMDAwMDAwMDAwMCIsImRpcmVjdGlvbiI6ImNoaWxkcmVuIiwiZGVwdGgiOjIsInNjcmVlbk5vZGVzIjpmYWxzZSwibGltaXQiOjd9LCJ0b3BvbG9neSI6IjBjOGJlZjRlMDc2NzA5OTdiYmMzMDAwMGIyNjdkYjE0OTI2Y2RmOWUxMzhjYjVjNGNhMWNkOGIwYmUwMGU4ODkiLCJvZmZzZXQiOjIxfQ';
+    const query = { lei: BANK, direction: 'children', depth: 2, limit: 7 };
+    const pages = await pagesOf(query);
+    expect(pages.map((page) => page.nextCursor)[2]).toBe(CURSOR_0_9_5);
+    expect((await trace({ ...query, includeFundLinks: true })).nextCursor).toBe(
+      pages[0]?.nextCursor,
+    );
+    const resumed = await trace({ ...query, cursor: CURSOR_0_9_5 });
+    expect(resumed).toEqual(pages[3]);
+    expect(resumed).toMatchObject({ totalAvailable: 29, hasMore: true });
+    expect([resumed.edges.length, resumed.boundaries.length]).toEqual([6, 1]);
+    await expect(
+      trace({ ...query, includeFundLinks: false, cursor: CURSOR_0_9_5 }),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+  });
+
+  it('leaves out fund links and what only they reach, and keeps a consolidated fund and a branch', async () => {
+    const result = await trace({
+      lei: BANK,
+      direction: 'children',
+      depth: 5,
+      includeFundLinks: false,
+    });
+    expect(placement(result)).toEqual({
+      [BANK]: 'root 0',
+      [SUB]: 'child 1',
+      [MANAGER]: 'child 1',
+      [OWNED]: 'child 1',
+      [BRANCH]: 'child 1',
+      // The shorter way to each of these was a fund link.
+      [DEEP]: 'child 2',
+      [STRAY]: 'child 1 ultimate',
+    });
+    expect(edgeKeys(result)).toEqual(
+      [
+        `${BRANCH}|${BANK}|${BRANCH_OF}`,
+        `${DEEP}|${BANK}|${ULT}`,
+        `${DEEP}|${SUB}|${DIRECT}`,
+        `${MANAGER}|${BANK}|${DIRECT}`,
+        `${MANAGER}|${BANK}|${ULT}`,
+        `${OWNED}|${BANK}|${DIRECT}`,
+        `${STRAY}|${BANK}|${ULT}`,
+        `${SUB}|${BANK}|${DIRECT}`,
+        `${SUB}|${BANK}|${ULT}`,
+      ].sort(),
+    );
+    // NORECORD is not in this graph, so nothing is missing from it.
+    expect(result).toMatchObject({
+      includeFundLinks: false,
+      missingEntityCount: 0,
+      truncationReasons: ['ultimate_leaf'],
+      boundaries: [
+        {
+          lei: STRAY,
+          direction: 'children',
+          reason: 'ultimate_leaf',
+          depth: 5,
+          includeFundLinks: false,
+        },
+      ],
+    });
+    expect(render(result)).toContain(
+      '**Fund links:** left out (includeFundLinks: false), with every entity that only a link between a fund and its manager, umbrella fund, or master fund reaches.',
+    );
+  });
+
+  it('reads a graph as complete without the fund links, and content[] never says none was left out', async () => {
+    // SPV is consolidated by the sub-fund, whose own links up are all fund links.
+    const query = { lei: SPV, direction: 'parents', depth: 1 };
+    const all = await trace(query);
+    expect(all).toMatchObject({ complete: false, truncationReasons: ['depth_limit'] });
+    const without = await trace({ ...query, includeFundLinks: false });
+    expect(placement(without)).toEqual({ [SPV]: 'root 0', [SUBFUND]: 'parent 1' });
+    expect(without).toMatchObject({ complete: true, truncated: false, boundaries: [] });
+    expect(render(without)).toContain(
+      '**Graph coverage:** complete within the loaded relationship data: fund links aside, no link was left out, and every node has a GLEIF record.',
+    );
+    expect(render(without)).not.toContain('data: no link was left out');
+
+    const unlinked = await trace({ lei: STRAYSUB, direction: 'children', depth: 1 });
+    expect(render(unlinked)).toContain('data: no link was left out, and every node');
+  });
+
+  it('joins a branch and its head office in both directions', async () => {
+    const up = await trace({ lei: BRANCH, direction: 'parents', includeFundLinks: false });
+    expect(placement(up)).toEqual({ [BRANCH]: 'root 0', [BANK]: 'parent 1' });
+    expect(edgeKeys(up)).toEqual([`${BRANCH}|${BANK}|${BRANCH_OF}`]);
+    expect(up.complete).toBe(true);
+    // No consolidating parent and no exception: what GLEIF publishes about a branch.
+    expect(up.nodes[0]?.parentStatus).toEqual({
+      direct: { status: 'none' },
+      ultimate: { status: 'none' },
+    });
+    const down = await trace({ lei: BANK, direction: 'children', includeFundLinks: false });
+    expect(placement(down)).toHaveProperty(BRANCH, 'child 1');
+  });
+
+  it('continues every boundary with the inputs it gives, reaching all that is left and no fund link', async () => {
+    const reached = new Set<string>();
+    const types = new Set<string>();
+    const pending: Record<string, unknown>[] = [
+      { lei: BANK, direction: 'children', depth: 1, includeFundLinks: false },
+    ];
+    const done = new Set<unknown>();
+    while (pending.length > 0) {
+      const query = pending.pop()!;
+      if (done.has(query.lei)) continue;
+      done.add(query.lei);
+      const result = await trace(query);
+      for (const node of result.nodes) reached.add(node.lei);
+      for (const edge of result.edges) types.add(edge.relationshipType);
+      for (const { reason: _reason, ...next } of result.boundaries) {
+        expect(render(result)).toContain(`sanctions_trace_ownership ${JSON.stringify(next)}`);
+        pending.push(next);
+      }
+    }
+    expect([...reached].sort()).toEqual(
+      [BANK, SUB, DEEP, MANAGER, OWNED, BRANCH, STRAY, STRAYSUB].sort(),
+    );
+    expect([...types].sort()).toEqual([DIRECT, BRANCH_OF, ULT]);
+    // The asset manager's only links down are fund links, so it is no boundary.
+    expect(done).toEqual(new Set([BANK, SUB, STRAY]));
+  });
+
+  it('pages a trace without fund links by its own cursor, screening only the nodes it keeps', async () => {
+    await global.service.ingestDesignations([
+      {
+        id: 'un:FL-1',
+        source: 'un',
+        sourceEntryId: 'FL-1',
+        entityType: 'organization',
+        primaryName: 'Quillfeather Leasing Iberia',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+    ]);
+    const query = {
+      lei: BANK,
+      direction: 'children',
+      depth: 5,
+      includeFundLinks: false,
+      screenNodes: true,
+    };
+    const whole = await trace(query);
+    const pages = await pagesOf({ ...query, limit: 3 });
+    expect(
+      pages.map((page) => [page.nodes.length, page.edges.length, page.boundaries.length]),
+    ).toEqual([
+      [3, 0, 0],
+      [3, 0, 0],
+      [1, 2, 0],
+      [0, 3, 0],
+      [0, 3, 0],
+      [0, 1, 1],
+    ]);
+    expect(pages.flatMap((page) => page.nodes)).toEqual(whole.nodes);
+    expect(pages.flatMap((page) => page.edges)).toEqual(whole.edges);
+    expect(pages.flatMap((page) => page.boundaries)).toEqual(whole.boundaries);
+    expect(pages.map((page) => page.screenedNodeCount)).toEqual([3, 3, 1, 0, 0, 0]);
+    // DEEP is two levels down without its fund link, so it comes last of the nodes.
+    expect(pages[2]?.nodes[0]).toMatchObject({
+      lei: DEEP,
+      sanctionsHits: [{ sourceEntryId: 'FL-1' }],
+    });
+    for (const page of pages) {
+      expect(page.includeFundLinks).toBe(false);
+      const text = render(page);
+      expect(text).toContain('**Fund links:** left out (includeFundLinks: false)');
+      if (page.nextCursor) {
+        expect(payloadOf(page.nextCursor).query).toEqual({ ...query, limit: 3 });
+        expect(text).toContain(
+          `with the same lei, direction, depth, screenNodes and limit, includeFundLinks: false, and cursor: ${page.nextCursor}`,
+        );
+      }
+    }
+  });
+
+  it('refuses a cursor from the other mode, and one holding a value no release wrote', async () => {
+    const query = { lei: BANK, direction: 'children', limit: 2 };
+    const all = await trace(query);
+    const without = await trace({ ...query, includeFundLinks: false });
+    const invalid = { data: { reason: 'invalid_cursor' } };
+    for (const input of [
+      { ...query, cursor: without.nextCursor },
+      { ...query, includeFundLinks: true, cursor: without.nextCursor },
+      { ...query, includeFundLinks: false, cursor: all.nextCursor },
+    ]) {
+      await expect(trace(input)).rejects.toMatchObject(invalid);
+    }
+    const issued = payloadOf(all.nextCursor);
+    for (const includeFundLinks of [true, null, 'false']) {
+      const cursor = encode({ ...issued, query: { ...issued.query, includeFundLinks } });
+      for (const mode of [true, false]) {
+        await expect(trace({ ...query, includeFundLinks: mode, cursor })).rejects.toMatchObject(
+          invalid,
+        );
+      }
+    }
+    // Each resumes in the mode that issued it, the default spelled out or left out.
+    for (const input of [query, { ...query, includeFundLinks: true }]) {
+      expect((await trace({ ...input, cursor: all.nextCursor })).nodes).toHaveLength(2);
+    }
+    const resumed = await trace({ ...query, includeFundLinks: false, cursor: without.nextCursor });
+    expect(resumed.includeFundLinks).toBe(false);
+  });
+
+  it('names each traced side whose links to other entities were all fund links', async () => {
+    const SELF = lei('FLSELFMANAGED');
+    const SELFPLUS = lei('FLSELFPLUS');
+    await global.service.ingestLeiEntities([
+      entity(SELF, 'Self Managed Fund'),
+      entity(SELFPLUS, 'Self And Co Managed Fund'),
+    ]);
+    await global.service.ingestLeiRelationships([
+      relationship(SELF, SELF, MANAGED),
+      relationship(SELFPLUS, SELFPLUS, MANAGED),
+      relationship(SELFPLUS, MANAGER, MANAGED),
+    ]);
+    const notice = (id: string, sides: string) =>
+      `includeFundLinks false left out every link between ${id} and another entity on its ${sides}, because all of them are fund links. Set it to true to follow them.`;
+    const without = (id: string, direction: string) =>
+      noticeOf({ lei: id, direction, includeFundLinks: false });
+
+    expect(await without(FEEDERFUND, 'parents')).toBe(notice(FEEDERFUND, 'parents side'));
+    expect(await without(UMBRELLA, 'children')).toBe(notice(UMBRELLA, 'children side'));
+    expect(await without(UMBRELLA, 'both')).toBe(notice(UMBRELLA, 'parents and children sides'));
+    // SUBFUND consolidates SPV, so its children side has a link that stays.
+    expect(await without(SUBFUND, 'both')).toBe(notice(SUBFUND, 'parents side'));
+    expect(await without(MANAGER, 'both')).toBe(notice(MANAGER, 'children side'));
+    expect(await without(SELFPLUS, 'parents')).toBe(notice(SELFPLUS, 'parents side'));
+
+    // A kept link on that side, a side with no link, or only a link to itself: nothing to say.
+    for (const [id, direction] of [
+      [SUBFUND, 'children'],
+      [OWNED, 'parents'],
+      [MANAGER, 'parents'],
+      [BANK, 'both'],
+      [FEEDERFUND, 'children'],
+      [SELF, 'parents'],
+      [SELF, 'children'],
+      [SELF, 'both'],
+    ] as const) {
+      expect([id, direction, await without(id, direction)]).toEqual([id, direction, undefined]);
+    }
+    for (const id of [FEEDERFUND, UMBRELLA, SELF]) {
+      expect(await noticeOf({ lei: id })).toBeUndefined();
+      expect(await noticeOf({ lei: id, includeFundLinks: true })).toBeUndefined();
+    }
+
+    // The root alone is still the whole of the graph asked for, on every page of it.
+    expect(
+      await trace({ lei: FEEDERFUND, direction: 'parents', includeFundLinks: false }),
+    ).toMatchObject({ totalAvailable: 1, edges: [], boundaries: [], complete: true });
+    const paged = { lei: SUBFUND, limit: 1, includeFundLinks: false };
+    const { nextCursor } = await trace(paged);
+    expect(await noticeOf({ ...paged, cursor: nextCursor })).toBe(notice(SUBFUND, 'parents side'));
+    expect(
+      await noticeOf({ lei: UMBRELLA, direction: 'children', limit: 500, includeFundLinks: false }),
+    ).toBe(`Requested limit 500 clamped to 100 records. ${notice(UMBRELLA, 'children side')}`);
+  });
+
+  it('holds in every direction, at both ends of depth, with and without node screening', async () => {
+    const reads = vi.spyOn(global.service, 'getRelationships');
+    /** The trace over all its pages, with the relationship rows and lookups one page costs. */
+    const run = async (query: Record<string, unknown>) => {
+      reads.mockClear();
+      const first = await trace(query);
+      const rows = await Promise.all(reads.mock.results.map((call) => call.value));
+      const cost = { lookups: rows.length, rows: rows.flat().length };
+      const pages = first.hasMore ? await pagesOf(query) : [first];
+      return {
+        pages,
+        cost,
+        nodes: pages.flatMap((page) => page.nodes),
+        edges: pages.flatMap((page) => page.edges),
+        boundaries: pages.flatMap((page) => page.boundaries),
+      };
+    };
+    let savedRows = 0;
+    for (const root of [BANK, SUBFUND, OWNED, DEEP, BRANCH])
+      for (const direction of ['parents', 'children', 'both'])
+        for (const depth of [1, 5])
+          for (const screenNodes of [false, true]) {
+            const query = { lei: root, direction, depth, screenNodes, limit: 4 };
+            const all = await run(query);
+            const without = await run({ ...query, includeFundLinks: false });
+            const kept = new Set(without.nodes.map((node) => node.lei));
+            const known = new Set(all.nodes.map((node) => node.lei));
+            expect([...kept].filter((id) => !known.has(id))).toEqual([]);
+            for (const edge of without.edges) {
+              expect(FUND_TYPES).not.toContain(edge.relationshipType);
+              expect([kept.has(edge.childLei), kept.has(edge.parentLei)]).toEqual([true, true]);
+            }
+            expect(without.boundaries.every((b) => b.includeFundLinks === false)).toBe(true);
+            expect(without.cost.rows).toBeLessThanOrEqual(all.cost.rows);
+            expect(without.cost.lookups).toBeLessThanOrEqual(all.cost.lookups);
+            savedRows += all.cost.rows - without.cost.rows;
+            for (const page of without.pages) {
+              expect(page.includeFundLinks).toBe(false);
+              expect(page.screenedNodeCount).toBe(screenNodes ? page.nodes.length : 0);
+            }
+            expect(JSON.stringify(all.pages)).not.toContain('includeFundLinks');
+          }
+    expect(savedRows).toBeGreaterThan(0);
   });
 });
 

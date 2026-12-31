@@ -18,7 +18,11 @@ import {
 } from '@/services/screening/designation-listing.js';
 import { IDENTIFIER_TYPES } from '@/services/screening/identifier-matching.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { harvestNotices } from '@/services/screening/source-harvest.js';
+import {
+  earlierParserNotices,
+  harvestNotices,
+  regulationNotices,
+} from '@/services/screening/source-harvest.js';
 import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import { listingNotices } from './_listing-notices.js';
 import {
@@ -26,6 +30,8 @@ import {
   ENTRY_ID_TEXT,
   HARVEST_NOTICE_TEXT,
   HitSourcesSchema,
+  IdentifierSchema,
+  identifierValueText,
   LISTS_NOT_LOADED_RECOVERY,
   LISTS_TEXT,
   PROGRAM_TEXT,
@@ -77,7 +83,13 @@ const DesignationRowSchema = z
       .min(1)
       .optional()
       .describe(
-        'Number of published identifiers in the requested identifierType category on the kept source record. Present only when identifierType was supplied.',
+        'How many identifiers in the requested identifierType category the entry publishes, on every list in sources and each counted once. Present only when identifierType was supplied.',
+      ),
+    matchingIdentifiers: z
+      .array(IdentifierSchema)
+      .optional()
+      .describe(
+        'All of those identifiers, as published: as many as matchingIdentifierCount says. A number the list marks fraudulent, expired, or revoked is among them: read validity and note. Present only when includeIdentifiers was true.',
       ),
   })
   .describe(
@@ -86,7 +98,7 @@ const DesignationRowSchema = z
 
 export const listDesignationsTool = tool('sanctions_list_designations', {
   title: 'sanctions-screening-mcp-server: list designations',
-  description: `Browse the loaded lists (${LISTS_TEXT}) by list, program, identifier category, or designation date, when there is no name or number to search. program matches one whole published program, never part of one; when none matches, the notice lists the published ones to choose from. A date window covers designation dates, which are not the day a list published the entry, and the notice counts entries left out for having no date. Rows are summaries: open one with sanctions_get_designation. They come in list and entry ID order, or newest designation first when a date is set, and are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: an empty result never means cleared.`,
+  description: `Browse the loaded lists (${LISTS_TEXT}) by list, program, identifier category, or designation date, when there is no name or number to search. program matches one whole published program, never part of one; when none matches, the notice lists the published ones to choose from. A date window covers designation dates, which are not the day a list published the entry, and the notice counts entries left out for having no date. Rows are summaries: open one with sanctions_get_designation, or set identifierType and includeIdentifiers for the numbers themselves, such as every listed wallet address or IMO number. They come in list and entry ID order, or newest designation first when a date is set, and are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: an empty result never means cleared.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { source: 'sources' },
   input: z.object({
@@ -105,6 +117,12 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .optional()
       .describe(
         'Require at least one published identifier in this category (imo, swift_bic, digital_currency_address, passport, national_id). national_id covers personal identity numbers under their local names (Cedula No., C.U.R.P., D.N.I., SSN); a number the list labels as a tax, electoral, residence, or refugee number is in none of these categories. Omit for no identifier filter.',
+      ),
+    includeIdentifiers: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Return the identifiers of the identifierType category with each entry, in matchingIdentifiers, not only their count. Needs identifierType. An entry carries all of its own, and one can hold over 100 wallet addresses, so a lower limit gives smaller pages. Values are as published: an IMO number can carry its IMO prefix, and a number can be one the list marks fraudulent.',
       ),
     designatedFrom: z
       .string()
@@ -160,7 +178,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        `Says what to do when no designation matched (never a clearance), when offset is past the end, or when limit was lowered to the maximum. For a program that matched nothing, it says whether the selected lists publish it and names published programs by list, each with how many stored entries carry it, other filters aside. With a date bound set, it counts on every page the entries each list left out for having no calendar date. ${HARVEST_NOTICE_TEXT}`,
+        `Says what to do when no designation matched (never a clearance), when offset is past the end, or when limit was lowered to the maximum. For a program that matched nothing, it says whether the selected lists publish it and names published programs by list, each with how many stored entries carry it, other filters aside. With a date bound set, it counts on every page the entries each list left out for having no calendar date. ${HARVEST_NOTICE_TEXT} On a page that shows identifiers, a list last harvested by an earlier version of this server is named with the fields they may be missing.`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -178,6 +196,13 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       when: 'designatedFrom or designatedTo is not a real calendar date in YYYY-MM-DD form (whitespace alone included), or designatedFrom is after designatedTo.',
       recovery:
         'Pass whole calendar dates as YYYY-MM-DD, designatedFrom no later than designatedTo, or omit a bound or leave it an empty string to list without it.',
+    },
+    {
+      reason: 'identifier_type_required',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'includeIdentifiers is true and identifierType is left out or empty.',
+      recovery:
+        'Set identifierType to the category to return (imo, swift_bic, digital_currency_address, passport, or national_id), or leave includeIdentifiers out.',
     },
     {
       reason: 'mirror_not_ready',
@@ -212,6 +237,12 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
         `designatedFrom ${from} is after designatedTo ${to}, so no date is in the window.`,
       );
     }
+    if (input.includeIdentifiers && input.identifierType === undefined) {
+      throw ctx.fail(
+        'identifier_type_required',
+        'includeIdentifiers returns the identifiers of one category, and none is set.',
+      );
+    }
 
     const svc = getScreeningService();
     if (!(await svc.sanctionsReady())) {
@@ -233,6 +264,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       ...(program !== undefined ? { program } : {}),
       ...(input.identifierType !== undefined ? { identifierType: input.identifierType } : {}),
       ...(from || to ? { designated: { ...(from && { from }), ...(to && { to }) } } : {}),
+      includeIdentifiers: input.includeIdentifiers,
       limit,
       offset: input.offset,
     };
@@ -246,7 +278,13 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
     });
     ctx.enrich.total(result.designations.length);
 
-    notices.push(...listingNotices(query, result), ...harvestNotices(harvestStates));
+    const showsIdentifiers = input.includeIdentifiers && result.designations.length > 0;
+    notices.push(
+      ...listingNotices(query, result),
+      ...harvestNotices(harvestStates),
+      ...regulationNotices(harvestStates, input.offset === 0),
+      ...(showsIdentifiers ? earlierParserNotices(harvestStates, 'identifiers') : []),
+    );
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
@@ -264,6 +302,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
         ...(d.matchingIdentifierCount !== undefined
           ? { matchingIdentifierCount: d.matchingIdentifierCount }
           : {}),
+        ...(d.matchingIdentifiers ? { matchingIdentifiers: d.matchingIdentifiers } : {}),
       })),
       caveat: SCREENING_CAVEAT,
     };
@@ -295,6 +334,9 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
         }
         if (d.matchingIdentifierCount !== undefined) {
           lines.push(`**Matching identifiers:** ${d.matchingIdentifierCount}`);
+        }
+        for (const i of d.matchingIdentifiers ?? []) {
+          lines.push(`- **${esc(i.type)}:** ${esc(identifierValueText(i))}`);
         }
         lines.push('');
       }

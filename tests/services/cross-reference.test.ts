@@ -185,11 +185,15 @@ describe('mergeCrossReferenceHits', () => {
 
 describe('crossReferenceEntity', () => {
   /** A service answering every name screen from `screens`, every identifier lookup with nothing. */
-  const fakeService = (screens: Record<string, Partial<ScreenNameResult>>) => {
-    const calls: { identifiers: ScreenIdentifierOptions[]; names: ScreenNameOptions[] } = {
-      identifiers: [],
-      names: [],
-    };
+  const fakeService = (
+    screens: Record<string, Partial<ScreenNameResult>>,
+    formless: Record<string, ScreeningHit[]> = {},
+  ) => {
+    const calls: {
+      formless: [name: string, country: string][];
+      identifiers: ScreenIdentifierOptions[];
+      names: ScreenNameOptions[];
+    } = { formless: [], identifiers: [], names: [] };
     return {
       calls,
       svc: {
@@ -205,6 +209,10 @@ describe('crossReferenceEntity', () => {
             poolBounded: false,
             ...screens[opts.query],
           };
+        },
+        screenNameWithoutLegalForm: async (name: string, country: string) => {
+          calls.formless.push([name, country]);
+          return formless[name] ?? [];
         },
         screenIdentifier: async (opts: ScreenIdentifierOptions): Promise<IdentifierHit[]> => {
           calls.identifiers.push(opts);
@@ -248,6 +256,65 @@ describe('crossReferenceEntity', () => {
     expect(calls.identifiers.map(({ value, type }) => ({ value, type }))).toEqual([
       { value: LEI, type: 'other' },
     ]);
+    expect(calls.formless).toEqual([]);
+  });
+
+  it('adds the listings without the legal form after the strict hits, one hit per party', async () => {
+    const { svc, calls } = fakeService(
+      {
+        'Legal Name': {
+          hits: [
+            nameHit('uk', '1', 'exact', 'Legal Name'),
+            nameHit('ofac_sdn', '2', 'strong', 'x'),
+          ],
+        },
+      },
+      {
+        'Legal Name': [
+          // Held by the strict screen, which keeps its match type and alias.
+          nameHit('uk', '1', 'strong', 'Legal'),
+          // The other record of a party the strict screen reached.
+          nameHit('ofac_consolidated', '2', 'strong', 'Legal'),
+          nameHit('ca', '3', 'strong', 'Legal'),
+        ],
+        'Trade Name': [nameHit('ca', '3', 'strong', 'Trade')],
+      },
+    );
+    const result = await crossReferenceEntity(
+      svc,
+      { ...entity, jurisdiction: 'us-de' },
+      2,
+      createMockContext(),
+    );
+    // The country of the jurisdiction, whatever the subdivision and its case.
+    expect(calls.formless).toEqual([
+      ['Legal Name', 'US'],
+      ['Trade Name', 'US'],
+    ]);
+    // The cap is over the merged parties.
+    expect(result).toMatchObject({
+      totalAvailable: 3,
+      hits: [
+        { source: 'uk', matchType: 'exact', matchedName: 'Legal Name', matchedOn: [legal] },
+        {
+          source: 'ofac_sdn',
+          matchedName: 'x',
+          matchedOn: [legal],
+          sources: ['ofac_sdn', 'ofac_consolidated'],
+        },
+      ],
+    });
+    const all = await crossReferenceEntity(
+      svc,
+      { ...entity, jurisdiction: 'US' },
+      10,
+      createMockContext(),
+    );
+    expect(all.hits[2]).toMatchObject({
+      source: 'ca',
+      matchedName: 'Legal',
+      matchedOn: [legal, { input: 'other_name', value: 'Trade Name' }],
+    });
   });
 
   it('groups an OFAC entry two inputs reached on different lists into the better-ranked record, keeping every producer', async () => {

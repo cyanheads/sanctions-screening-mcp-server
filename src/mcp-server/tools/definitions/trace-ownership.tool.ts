@@ -1,7 +1,9 @@
 /**
  * @fileoverview `sanctions_trace_ownership` — the GLEIF Level 2 ownership graph
- * for an LEI: direct and ultimate parents and children, with relationship type,
- * traversed breadth-first to a bounded depth — up from the root to its parents and
+ * for an LEI: every relationship type GLEIF publishes, of which two are about
+ * accounting consolidation and the others join a fund to its manager, umbrella, or
+ * master fund, or an international branch to its head office. It is traversed
+ * breadth-first to a bounded depth — up from the root to its parents and
  * down to its children, never sideways, with ultimate-parent edges returned but
  * never counted as a hop. Each node whose parents the walk read also says what
  * GLEIF publishes about its direct and ultimate parent — a relationship, a
@@ -26,7 +28,11 @@ import {
 import { leiChecksumValid } from '@/services/screening/lei-checksum.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
+import {
+  earlierParserNotices,
+  harvestNotices,
+  regulationNotices,
+} from '@/services/screening/source-harvest.js';
 import {
   type NormalizedLeiRelationship,
   SOURCE_CODES,
@@ -34,6 +40,7 @@ import {
 } from '@/services/screening/types.js';
 import {
   alsoListedText,
+  CROSS_REFERENCE_MATCH_TYPE_TEXT,
   CrossReferenceScoreSchema,
   crossReferencePointer,
   ENTRY_ID_TEXT,
@@ -67,6 +74,12 @@ const BoundarySchema = z
       .min(1)
       .max(5)
       .describe('The depth to pass to that trace, which counts from its own root.'),
+    includeFundLinks: z
+      .literal(false)
+      .optional()
+      .describe(
+        'Pass false to that trace too, or it returns the fund links this one left out. Present only when this trace ran with includeFundLinks false.',
+      ),
   })
   .describe('One branch this trace did not follow, with the inputs of the trace that does.');
 type Boundary = z.infer<typeof BoundarySchema>;
@@ -79,6 +92,8 @@ const CursorSchema = z.strictObject({
     depth: z.number().int(),
     screenNodes: z.boolean(),
     limit: z.number().int(),
+    /** Written only when false, so a default trace keeps the cursors earlier releases wrote. */
+    includeFundLinks: z.literal(false).optional(),
   }),
   offset: z.number().int().nonnegative(),
   topology: z.string(),
@@ -152,6 +167,21 @@ interface ParentLevelStatus {
  */
 const ULTIMATE_TYPE = PARENT_LEVELS.ultimate.relationshipType;
 
+/**
+ * The relationship types `includeFundLinks: false` leaves out. They are named, not
+ * the types that stay, so a type GLEIF adds later is followed and never dropped
+ * unseen. An international branch and its head office are one legal entity, so that
+ * link is not among them.
+ */
+const FUND_LINK_TYPES: ReadonlySet<string> = new Set([
+  'IS_FUND-MANAGED_BY',
+  'IS_SUBFUND_OF',
+  'IS_FEEDER_TO',
+]);
+
+const isFundLink = (rel: NormalizedLeiRelationship): boolean =>
+  FUND_LINK_TYPES.has(rel.relationshipType);
+
 interface GraphNode {
   /** Depth from the root (root = 0), counted over every relationship type but {@link ULTIMATE_TYPE}. */
   depth: number;
@@ -219,39 +249,52 @@ type Side = keyof typeof SIDES;
  * truncation only when it leads to an entity the graph does not return, which
  * one more hop would add as a flagged leaf; one leading to a returned node is a
  * shortcut to an entity already shown.
+ *
+ * Without `includeFundLinks`, {@link FUND_LINK_TYPES} rows are dropped where they
+ * are read, so nothing above sees one: no node, edge, or boundary comes from it, and
+ * no more rows are read than a walk over every type reads. `fundOnlySides` names each
+ * side walked where the root does have links to other entities and every one was
+ * dropped: that side reaches no entity, which nothing else in the graph explains.
  */
 async function traverse(
   svc: ScreeningService,
   rootLei: string,
   direction: 'parents' | 'children' | 'both',
   depth: number,
+  includeFundLinks: boolean,
   signal: AbortSignal,
 ): Promise<{
   edges: GraphEdge[];
   nodes: Map<string, GraphNode>;
   parentTypesByLei: Map<string, Set<string>>;
   boundaries: Boundary[];
+  fundOnlySides: Side[];
 }> {
   const nodes = new Map<string, GraphNode>([
     [rootLei, { lei: rootLei, legalName: rootLei, depth: 0, role: 'root' }],
   ]);
   const rowsRead = new Map<string, NormalizedLeiRelationship>();
   const parentRows = new Map<string, NormalizedLeiRelationship[]>();
+  const fundOnlySides = new Set<Side>();
+  const readRows = async (lei: string, side: Side): Promise<NormalizedLeiRelationship[]> => {
+    const published = await svc.getRelationships(lei, side);
+    published.sort((a, b) => lexical(edgeKeyOf(a), edgeKeyOf(b)));
+    if (includeFundLinks) return published;
+    if (lei === rootLei) {
+      const toOthers = published.filter((rel) => SIDES[side].far(rel) !== rootLei);
+      if (toOthers.length > 0 && toOthers.every(isFundLink)) fundOnlySides.add(side);
+    }
+    return published.filter((rel) => !isFundLink(rel));
+  };
   const readParents = async (lei: string): Promise<NormalizedLeiRelationship[]> => {
     const cached = parentRows.get(lei);
     if (cached) return cached;
-    const rows = (await svc.getRelationships(lei, 'parents')).sort((a, b) =>
-      lexical(edgeKeyOf(a), edgeKeyOf(b)),
-    );
+    const rows = await readRows(lei, 'parents');
     parentRows.set(lei, rows);
     return rows;
   };
   const readSide = (lei: string, side: Side) =>
-    side === 'parents'
-      ? readParents(lei)
-      : svc
-          .getRelationships(lei, 'children')
-          .then((rows) => rows.sort((a, b) => lexical(edgeKeyOf(a), edgeKeyOf(b))));
+    side === 'parents' ? readParents(lei) : readRows(lei, side);
   const ultimateLeaves: { depth: number; lei: string; role: 'parent' | 'child' }[] = [];
   /** The nodes probed one hop further on their side: each side's boundary, and every flagged leaf. */
   const probes: { lei: string; side: Side; reason: Boundary['reason'] }[] = [];
@@ -332,14 +375,20 @@ async function traverse(
         (rel) => !shown(rel) && (rel.relationshipType !== ULTIMATE_TYPE || !nodes.has(far(rel))),
       )
     ) {
-      boundaries.push({ lei, direction: side, reason, depth });
+      boundaries.push({
+        lei,
+        direction: side,
+        reason,
+        depth,
+        ...(includeFundLinks ? {} : { includeFundLinks }),
+      });
     }
   }
   edges.sort((a, b) => lexical(edgeKeyOf(a), edgeKeyOf(b)));
   boundaries.sort((a, b) =>
     lexical(`${a.lei}|${a.direction}|${a.reason}`, `${b.lei}|${b.direction}|${b.reason}`),
   );
-  return { nodes, edges, parentTypesByLei, boundaries };
+  return { nodes, edges, parentTypesByLei, boundaries, fundOnlySides: [...fundOnlySides] };
 }
 
 /**
@@ -414,16 +463,16 @@ function parentLevelText(
 export const traceOwnershipTool = tool('sanctions_trace_ownership', {
   title: 'sanctions-screening-mcp-server: trace ownership',
   description:
-    "Trace a company's parents and subsidiaries from its LEI (sanctions_resolve_entity finds one), and with screenNodes screen each of them against every loaded list. The links come from GLEIF and say which company consolidates another's accounts, with no percentages: they do not show who owns it, and siblings are not returned. Results come in pages of nodes, then edges, then boundaries: pass nextCursor as cursor, with the other inputs unchanged, while hasMore is true. Then start a new trace from each entry in boundaries, with its lei, direction, and depth; each names a branch this trace did not follow, because it is past depth or was reached only through an ultimate-parent link. Branches can overlap, so skip a lei and direction already traced. Read parentStatus before saying that a company has no parent: it can hold the reason the company gave GLEIF for naming none, or unknown. screenNodes screens the nodes of each page as sanctions_get_entity does: legal, other and transliterated names strict, never fuzzy, plus LEI and registration number, with up to ten hits a node. Entries OFAC has removed are not shown: screen the name with sanctions_screen_name to look for them. A hit is a candidate to verify, and no hit is not a clearance. This is a screening aid, not a compliance determination.",
+    "Trace a company, fund, or international branch from its LEI (sanctions_resolve_entity finds one), up to its parents and down to its children, and with screenNodes screen each of them against every loaded list. The links come from GLEIF, and a parent can be the company that consolidates the child's accounts, a fund's manager, umbrella fund, or master fund, or a head office: relationshipType says which. No link shows who owns a company or gives a percentage, and siblings are not returned. When a group's funds bury its subsidiaries, set includeFundLinks to false. Results come in pages of nodes, then edges, then boundaries: pass nextCursor as cursor, with the other inputs unchanged, while hasMore is true. Then start a new trace from each entry in boundaries, with its lei, direction, depth, and any includeFundLinks; each names a branch this trace did not follow, because it is past depth or was reached only through an ultimate-parent link. Branches can overlap, so skip a lei and direction already traced. Read parentStatus before saying that a company has no parent: it covers accounting consolidation, and can hold the reason the company gave GLEIF for naming none, or unknown. screenNodes screens the nodes of each page as sanctions_get_entity does: legal, other and transliterated names strict, never fuzzy, plus LEI and registration number, with up to ten hits a node. Entries OFAC has removed are not shown: screen the name with sanctions_screen_name to look for them. A hit is a candidate to verify, and no hit is not a clearance. This is a screening aid, not a compliance determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { maxDepth: 'depth', max_depth: 'depth' },
   input: z.object({
-    lei: LeiInputSchema.describe('The 20-character GLEIF LEI at the root of the ownership graph.'),
+    lei: LeiInputSchema.describe('The 20-character GLEIF LEI at the root of the graph.'),
     direction: z
       .enum(['parents', 'children', 'both'])
       .default('both')
       .describe(
-        "parents follows the companies that consolidate this one, children the companies it consolidates, and both (default) each side from the root. Siblings and a subsidiary's other parents are never followed.",
+        "parents follows links up from the root, children follows them down, and both (default) goes each way from the root. What a parent is to its child is in relationshipType. Siblings and a child's other parents are never followed.",
       ),
     depth: z
       .number()
@@ -434,11 +483,17 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       .describe(
         'How many levels to follow from the root (1–5), on each side when direction is both. An ultimate-parent link does not count as a level.',
       ),
+    includeFundLinks: z
+      .boolean()
+      .default(true)
+      .describe(
+        'Set false to leave out the links between a fund and its manager, umbrella fund, or master fund (IS_FUND-MANAGED_BY, IS_SUBFUND_OF, IS_FEEDER_TO), and with them every entity that only such a link reaches. Use it to see which companies a group consolidates when its funds bury them, as at a bank or an insurer. A fund whose accounts the group consolidates stays in, and so does an international branch. Keep true (default) when the root is itself a fund or a fund manager: most have no other links, so the trace would return the root alone.',
+      ),
     screenNodes: z
       .boolean()
       .default(false)
       .describe(
-        'Set true to screen every node on the page against all loaded lists: its legal, other, and transliterated names, strict, and its LEI and registration number as identifiers, the number only where the countries match. A node with no GLEIF record has only its LEI looked up. A page that holds only edges or boundaries screens nothing.',
+        'Set true to screen every node on the page against all loaded lists: its legal, other, and transliterated names, strict, and its LEI and registration number as identifiers. The number counts only where the countries match, and so does a name listed without its legal form. A node with no GLEIF record has only its LEI looked up. A page that holds only edges or boundaries screens nothing.',
       ),
     limit: z
       .number()
@@ -457,6 +512,12 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
   }),
   output: z.object({
     rootLei: z.string().describe('The LEI this trace started from.'),
+    includeFundLinks: z
+      .literal(false)
+      .optional()
+      .describe(
+        'Present only when includeFundLinks was false: links between a fund and its manager, umbrella fund, or master fund were left out, and complete, truncated, and boundaries describe the graph without them.',
+      ),
     nodes: z
       .array(
         z
@@ -477,7 +538,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
             role: z
               .enum(['root', 'parent', 'child'])
               .describe(
-                'root, the company traced; parent, reached by following parents; or child, reached by following children. A node reached both ways is a parent.',
+                'The side of the trace that reached this node, not a corporate relationship: root, where the trace started; parent, reached by following links up; or child, reached by following them down. A node reached both ways is a parent. relationshipType says what each link is.',
               ),
             reachedVia: z
               .enum(['ultimate'])
@@ -487,14 +548,16 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
               ),
             parentStatus: z
               .object({
-                direct: ParentLevelSchema.describe('What GLEIF publishes about the direct parent.'),
+                direct: ParentLevelSchema.describe(
+                  "What GLEIF publishes about the direct parent, the closest company that consolidates this one's accounts.",
+                ),
                 ultimate: ParentLevelSchema.describe(
-                  'What GLEIF publishes about the ultimate parent.',
+                  "What GLEIF publishes about the ultimate parent, the most distant company that consolidates this one's accounts.",
                 ),
               })
               .optional()
               .describe(
-                'What GLEIF publishes about the companies that consolidate this one. Present when direction is parents or both, on nodes short of depth.',
+                "What GLEIF publishes about the companies that consolidate this one's accounts, and about no other parent: a link to a fund's manager, umbrella fund, or master fund never counts here. An international branch usually reads none at both levels, because GLEIF takes no parent report from one: read the status of its head office, which is the same legal entity. Present when direction is parents or both, on nodes short of depth.",
               ),
             sanctionsScreen: z
               .object({
@@ -548,9 +611,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
                     matchType: z
                       .enum(['exact', 'strong', 'approximate'])
                       .optional()
-                      .describe(
-                        'Exact or strong, never approximate. Absent when only an identifier matched.',
-                      ),
+                      .describe(CROSS_REFERENCE_MATCH_TYPE_TEXT),
                     score: CrossReferenceScoreSchema,
                     matchedIdentifiers: z
                       .array(MatchedIdentifierSchema)
@@ -571,26 +632,38 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
                 'Potential matches on this node, up to ten, one per designation (an OFAC party on both OFAC lists counts once): exact name and identifier matches first, then strong name matches. Present only when the node was screened.',
               ),
           })
-          .describe('One entity in the ownership graph.'),
+          .describe('One entity in the graph.'),
       )
       .describe(
-        'The companies on this page, by depth and then LEI. The root is on the first page only.',
+        'The entities on this page, by depth and then LEI. The root is on the first page only.',
       ),
     edges: z
       .array(
         z
           .object({
-            childLei: z.string().describe('LEI of the company whose accounts are consolidated.'),
-            parentLei: z.string().describe('LEI of the company that consolidates it.'),
+            childLei: z
+              .string()
+              .describe('LEI of the lower end of the link, the entity that has this parent.'),
+            parentLei: z
+              .string()
+              .describe(
+                'LEI of the upper end of the link. relationshipType says what it is to the child.',
+              ),
             relationshipType: z
               .string()
-              .describe('GLEIF relationship type (e.g. IS_DIRECTLY_CONSOLIDATED_BY).'),
+              .describe(
+                "What the parent is to the child, as a GLEIF code. Two codes are about accounting consolidation: IS_DIRECTLY_CONSOLIDATED_BY, the closest company that fully consolidates the child's accounts, and IS_ULTIMATELY_CONSOLIDATED_BY, the most distant one. The others are not: IS_FUND-MANAGED_BY, the fund's manager, which can be the fund itself; IS_SUBFUND_OF, its umbrella fund; IS_FEEDER_TO, its master fund; IS_INTERNATIONAL_BRANCH_OF, the branch's head office, which is the same legal entity.",
+              ),
             relationshipStatus: z
               .string()
               .optional()
-              .describe('Relationship status, when published.'),
+              .describe(
+                'ACTIVE; INACTIVE, the link has ended; or NULL, GLEIF gives no status. A trace follows a link whatever its status.',
+              ),
           })
-          .describe('One link: the child is consolidated by the parent.'),
+          .describe(
+            'One GLEIF link from a child to its parent. No link shows who owns the child, and none gives a percentage.',
+          ),
       )
       .describe('The links on this page. A link can name a node from another page.'),
     boundaries: z
@@ -632,7 +705,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
     complete: z
       .boolean()
       .describe(
-        'True on the last page when no branch was left out and every node has a GLEIF record. Check parentStatus for unknown parents. A complete trace does not establish full beneficial ownership.',
+        'True on the last page when no branch was left out and every node has a GLEIF record. Fund links that includeFundLinks false left out do not count against it. Check parentStatus for unknown parents. A complete trace does not establish full beneficial ownership.',
       ),
     truncated: z.boolean().describe('True while pages remain or this trace left a branch out.'),
     reportingExceptionsLoaded: z
@@ -663,7 +736,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       .string()
       .optional()
       .describe(
-        `Says when limit was clamped. When this page screened at least one node: ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
+        `Says when limit was clamped, and when includeFundLinks false left out every link the root has to other entities on a side it traced. When this page screened at least one node: ${HARVEST_AND_PARSER_NOTICE_TEXT}`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -678,7 +751,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
     {
       reason: 'stale_cursor',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The ownership links changed after the cursor was issued.',
+      when: 'The links changed after the cursor was issued.',
       recovery:
         'Start sanctions_trace_ownership again with the same inputs and no cursor, then read its new pages.',
     },
@@ -722,13 +795,16 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
           );
     }
 
-    const { nodes, edges, parentTypesByLei, boundaries } = await traverse(
+    const { nodes, edges, parentTypesByLei, boundaries, fundOnlySides } = await traverse(
       svc,
       lei,
       input.direction,
       input.depth,
+      input.includeFundLinks,
       ctx.signal,
     );
+    /** The setting as the cursor and the output carry it: only when it is false. */
+    const fundLinks = input.includeFundLinks ? {} : { includeFundLinks: input.includeFundLinks };
     const orderedNodes = [...nodes.values()].sort(
       (a, b) => a.depth - b.depth || lexical(a.lei, b.lei),
     );
@@ -737,12 +813,18 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
     if (input.limit > PAGE_LIMIT) {
       notices.push(`Requested limit ${input.limit} clamped to ${PAGE_LIMIT} records.`);
     }
+    if (fundOnlySides.length > 0) {
+      notices.push(
+        `includeFundLinks false left out every link between ${lei} and another entity on its ${fundOnlySides.join(' and ')} side${fundOnlySides.length > 1 ? 's' : ''}, because all of them are fund links. Set it to true to follow them.`,
+      );
+    }
     const query = {
       lei,
       direction: input.direction,
       depth: input.depth,
       screenNodes: input.screenNodes,
       limit,
+      ...fundLinks,
     };
     const topology = createHash('sha256')
       .update(JSON.stringify({ nodes: orderedNodes, edges, boundaries }))
@@ -756,7 +838,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
         throw ctx.fail('invalid_cursor', 'The ownership cursor is invalid for these inputs.');
       }
       if (decoded.topology !== topology)
-        throw ctx.fail('stale_cursor', 'The ownership links changed between pages.');
+        throw ctx.fail('stale_cursor', 'The links changed between pages.');
       if (decoded.offset > totalAvailable)
         throw ctx.fail('invalid_cursor', 'The ownership cursor points past the end of this trace.');
       offset = decoded.offset;
@@ -819,6 +901,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       const harvestStates = await svc.harvestStates(SOURCE_CODES);
       notices.push(
         ...harvestNotices(harvestStates),
+        ...regulationNotices(harvestStates, offset === 0),
         ...earlierParserNotices(harvestStates, 'identifiers'),
       );
       for (const node of pageNodes) {
@@ -839,6 +922,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
 
     return {
       rootLei: lei,
+      ...fundLinks,
       nodes: pageNodes.map((node) => {
         const screen = screensByLei.get(node.lei);
         const parentStatus = statusByLei.get(node.lei);
@@ -916,7 +1000,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
    * would otherwise complete an entity reference. LEIs stay code spans.
    */
   format: (r) => {
-    const lines = [`# Ownership graph for \`${r.rootLei}\``, ''];
+    const lines = [`# GLEIF graph for \`${r.rootLei}\``, ''];
     lines.push(`**${r.nodes.length} node(s), ${r.edges.length} edge(s).**`);
     lines.push(
       `**Page:** totalAvailable: ${r.totalAvailable} records (nodes + edges + boundaries); totalAvailableBasis: ${r.totalAvailableBasis}; hasMore: ${r.hasMore}; missingEntityCount: ${r.missingEntityCount}; truncationReasons: ${JSON.stringify(r.truncationReasons)}.`,
@@ -924,21 +1008,26 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
     lines.push(
       'Each page reads the data loaded at that moment. Put the nodes and edges of all pages together; a finished trace is not proof of full beneficial ownership.',
     );
+    const fundLinksLeftOut = r.includeFundLinks === false;
     if (r.nextCursor)
       lines.push(
-        `Continue sanctions_trace_ownership with the same lei, direction, depth, screenNodes and limit, and cursor: ${r.nextCursor}`,
+        `Continue sanctions_trace_ownership with the same lei, direction, depth, screenNodes and limit, ${fundLinksLeftOut ? 'includeFundLinks: false, ' : ''}and cursor: ${r.nextCursor}`,
+      );
+    if (fundLinksLeftOut)
+      lines.push(
+        '**Fund links:** left out (includeFundLinks: false), with every entity that only a link between a fund and its manager, umbrella fund, or master fund reaches.',
       );
 
     lines.push(
       r.complete
-        ? "**Graph coverage:** complete within the loaded relationship data: no link was left out, and every node has a GLEIF record. Each followed node's parent status says what GLEIF publishes about its direct and ultimate parents."
+        ? `**Graph coverage:** complete within the loaded relationship data: ${fundLinksLeftOut ? 'fund links aside, no link was left out' : 'no link was left out'}, and every node has a GLEIF record. Each followed node's parent status says what GLEIF publishes about its direct and ultimate parents.`
         : '**Graph coverage:** incomplete — the graph below is a partial view of what is loaded here.',
     );
     if (r.truncationReasons.some((reason) => reason !== 'page_limit')) {
       lines.push(
         r.truncationReasons.includes('ultimate_leaf')
-          ? '- Truncated: more ownership links are loaded than this graph shows, past the requested depth or beyond a node reached only through an ultimate-parent link, which is not followed. Read every page, then start a new trace from each omitted branch.'
-          : '- Truncated at the requested depth: further ownership links are loaded beyond it. Read every page, then start a new trace from each omitted branch, which counts depth from its own root, so this works at depth 5 too.',
+          ? '- Truncated: more links are loaded than this graph shows, past the requested depth or beyond a node reached only through an ultimate-parent link, which is not followed. Read every page, then start a new trace from each omitted branch.'
+          : '- Truncated at the requested depth: further links are loaded beyond it. Read every page, then start a new trace from each omitted branch, which counts depth from its own root, so this works at depth 5 too.',
       );
     }
     if (r.missingEntityLeis.length > 0) {
@@ -957,7 +1046,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       );
       for (const boundary of r.boundaries) {
         lines.push(
-          `- ${boundary.reason}: sanctions_trace_ownership ${JSON.stringify({ lei: boundary.lei, direction: boundary.direction, depth: boundary.depth })}`,
+          `- ${boundary.reason}: sanctions_trace_ownership ${JSON.stringify({ lei: boundary.lei, direction: boundary.direction, depth: boundary.depth, includeFundLinks: boundary.includeFundLinks })}`,
         );
       }
     }
@@ -1061,7 +1150,7 @@ export const traceOwnershipTool = tool('sanctions_trace_ownership', {
       }
     }
     if (r.edges.length > 0) {
-      lines.push('\n## Ownership edges');
+      lines.push('\n## Links');
       for (const e of r.edges) {
         lines.push(
           `- \`${e.childLei}\` ${escapeMarkdownInline(e.relationshipType)} \`${e.parentLei}\`${e.relationshipStatus ? ` (${escapeMarkdownInline(e.relationshipStatus)})` : ''}`,

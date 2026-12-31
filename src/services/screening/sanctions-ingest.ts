@@ -1,7 +1,7 @@
 /**
  * @fileoverview Sanctions ingesters — one per source (OFAC SDN, OFAC
  * Consolidated, EU FSF, UK Sanctions List, UN SC Consolidated, six BIS/State CSL
- * lists, and six lists published as one small document each). XML adapters stream
+ * lists, and seven lists published as one small document each). XML adapters stream
  * record fragments; CSL adapters share one complete-download validation and replay
  * bounded temporary spools; the small documents are read whole (`document-ingest`).
  * All map onto the common {@link NormalizedDesignation} schema. The {@link createSanctionsSync}
@@ -43,9 +43,15 @@ import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/er
 import { requestContextService, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { buildCaIngester } from '@/services/screening/ca-ingest.js';
+import { buildCaTerrorIngester } from '@/services/screening/ca-terror-ingest.js';
 import { createCslPreparation } from '@/services/screening/csl-ingest.js';
 import type { LocalCopyFingerprint, LocalCopyInfo } from '@/services/screening/document-ingest.js';
 import { buildDod1260hIngester } from '@/services/screening/dod-1260h-ingest.js';
+import {
+  checkRegulations,
+  heldCheck,
+  type RegulationCheck,
+} from '@/services/screening/eu-regulations.js';
 import { buildEu833Ingester } from '@/services/screening/eu833-ingest.js';
 import { buildFincenIngester } from '@/services/screening/fincen-ingest.js';
 import {
@@ -110,8 +116,27 @@ export interface SourceHarvestReport {
   source: SourceCode;
 }
 
+/** What the mirror recorded of a list's last successful harvest, for the next one to compare with. */
+export interface PreviousHarvest {
+  /** The copy it read, when that was a `file:` copy. */
+  localCopy?: LocalCopyFingerprint;
+  /** {@link SourceHarvestReport.publishedAt} of the document it read. */
+  publishedAt?: string;
+  /** The EU regulations known to be later than that document, on `eu` alone. */
+  regulationCheck?: RegulationCheck;
+}
+
 /** A source ingester: streams normalized designations for one list. */
 export interface SanctionsIngester {
+  /**
+   * Look for EU sanctions regulations published after the day of the document the last
+   * {@link harvest} read, and add them to those `held`. Present only on `eu`. Resolves
+   * to `held` when the look-up fails, and rejects only when `signal` aborts.
+   */
+  checkRegulations?(
+    held: RegulationCheck | undefined,
+    signal: AbortSignal,
+  ): Promise<RegulationCheck | undefined>;
   /**
    * Columns discovered after the record stream drained — filled only by OFAC
    * advanced, and only meaningful once {@link harvest} has completed.
@@ -123,8 +148,11 @@ export interface SanctionsIngester {
    * fields, so they are not what the source published.
    */
   defersFields(): boolean;
-  /** Stream the full list, one normalized designation at a time. */
-  harvest(signal: AbortSignal): AsyncGenerator<NormalizedDesignation>;
+  /**
+   * Stream the full list, one normalized designation at a time. A list that can be
+   * served in an earlier version than the one stored fails, given `previous`.
+   */
+  harvest(signal: AbortSignal, previous?: PreviousHarvest): AsyncGenerator<NormalizedDesignation>;
   /**
    * Normalized `<ProfileRelationship>` edges collected during the last
    * {@link harvest}. Present only on OFAC ingesters (`ofac_sdn`,
@@ -227,6 +255,36 @@ export function dedupe<T>(items: readonly T[]): T[] {
     seen.add(key);
     return true;
   });
+}
+
+/** An identity document as the UK and UN lists print one, in an element of its own. */
+interface PublishedDocument {
+  country?: string | undefined;
+  /** The free text printed beside the number, or without one; empty when there is none. */
+  note: string;
+  numbers: readonly string[];
+  /** The label its identifier carries. */
+  type: string;
+}
+
+/**
+ * The identifiers of published documents, each number with the note printed beside
+ * it, and a feature for a note printed without a number, under the label the
+ * identifier would have had. A note stays free text: a number or a date in one is
+ * not read out, so it is no identifier and no lookup matches it.
+ */
+function documentDetails(documents: readonly PublishedDocument[]): {
+  features: FeatureRecord[];
+  identifiers: IdentifierRecord[];
+} {
+  return {
+    identifiers: documents.flatMap(({ country, note, numbers, type }) =>
+      numbers.map((value) => ({ type, value, ...opt('country', country), ...opt('note', note) })),
+    ),
+    features: documents.flatMap(({ note, numbers, type }) =>
+      note && numbers.length === 0 ? [{ type, value: note }] : [],
+    ),
+  };
 }
 
 /** Published components joined with `, `, most specific first; undefined when none. */
@@ -832,7 +890,8 @@ function foldOfacLocation(
 /**
  * Fold one `<IDRegDocument>` into the cross-reference index under the
  * `IdentityID` it belongs to: its type label, `IDRegistrationNo`, issuing
- * country name, and {@link ofacValidity} mark. A document whose type ID resolves
+ * country name, {@link ofacValidity} mark, and `Comment`, which can say `Expired`
+ * of a document the file marks `Valid`. A document whose type ID resolves
  * to no label is a dangling reference and is dropped, like a dangling location.
  * Shared by the buffered {@link parseOfac} and the streaming scan.
  */
@@ -852,6 +911,7 @@ function foldOfacIdRegDocument(
     value,
     ...opt('country', country),
     ...opt('validity', ofacValidity(asText(document['@_ValidityID']), refs)),
+    ...opt('note', componentText(document.Comment)),
   });
   index.documents.set(identityId, documents);
 }
@@ -1263,12 +1323,12 @@ interface OfacAliasName {
  * reads the stable `FixedRef` entry id, the entity type (via `PartySubTypeID` →
  * `PartyType`), the primary name and typed aliases (via `AliasTypeID` /
  * `LowQuality`), the detail groups (via `Feature` type labels and the
- * cross-reference index), and the identity documents joined on the party's
- * `<Identity ID>`. The programme, designation date, and legal basis come from the
- * `<SanctionsEntries>` index, keyed by profile id. Resilient to the deep nesting
- * and to sparse records; null when the party carries neither a `FixedRef` nor an
- * `ID`, or no usable name. A dangling cross-reference drops only the entry it
- * would have produced.
+ * cross-reference index), the identity documents joined on the party's
+ * `<Identity ID>`, and the party's own `<Comment>` as its remarks. The programme,
+ * designation date, and legal basis come from the `<SanctionsEntries>` index, keyed
+ * by profile id. Resilient to the deep nesting and to sparse records; null when the
+ * party carries neither a `FixedRef` nor an `ID`, or no usable name. A dangling
+ * cross-reference drops only the entry it would have produced.
  */
 function parseOfacAdvanced(
   p: Record<string, unknown>,
@@ -1352,6 +1412,7 @@ function parseOfacAdvanced(
       datesOfBirth: birthRecords(features.datesOfBirth, features.placesOfBirth),
       nationalities: dedupe(features.nationalities),
       features: dedupe(features.features),
+      ...opt('remarks', componentText(p.Comment)),
     },
   };
 }
@@ -1562,8 +1623,8 @@ function isOfacStandardIdentifier(idType: string): boolean {
  * `VersionLocation` resolved through the cross-reference index — a nationality
  * or citizenship target renders to its one country-name part. An
  * identifier-class feature ({@link isOfacIdentifierFeature}) is an identifier
- * typed by its label verbatim, its `VersionDetail` text the value, with no
- * country. Every other feature (gender, title, vessel flag, registration
+ * typed by its label verbatim, its `VersionDetail` text the value and its
+ * version's `Comment` the note, with no country. Every other feature (gender, title, vessel flag, registration
  * country, …) is a descriptive feature typed by its label verbatim
  * ({@link ofacFeatureValues}), so a label OFAC adds later lands without a code
  * change. A feature whose type resolves to no label publishes nothing.
@@ -1614,7 +1675,8 @@ function extractOfacFeatures(
           if (!label) break;
           if (isOfacIdentifierFeature(label)) {
             const value = componentText(version.VersionDetail);
-            if (value) values.identifiers.push({ type: label, value });
+            const note = componentText(version.Comment);
+            if (value) values.identifiers.push({ type: label, value, ...opt('note', note) });
           } else {
             values.features.push(...ofacFeatureValues(label, version, refs, locations));
           }
@@ -1680,12 +1742,17 @@ export function streamEuFromText(
 }
 
 function buildEuIngester(): SanctionsIngester {
-  return buildStreamingIngester({
+  const ingester = buildStreamingIngester({
     source: 'eu',
     url: () => getServerConfig().euFsfUrl,
     stream: streamEuFromText,
     rootDateAttribute: 'generationDate',
   });
+  return {
+    ...ingester,
+    checkRegulations: (held, signal) =>
+      checkRegulations(ingester.report().publishedAt, held, signal),
+  };
 }
 
 export function parseEu(
@@ -2037,6 +2104,10 @@ function parseUkDesignation(
   // Person-only details (dates, birthplaces, nationalities, passports, national
   // IDs) are published under IndividualDetails, never directly on Designation.
   const individuals = elementsAt(d, 'IndividualDetails', 'Individual');
+  const documents = documentDetails([
+    ...ukDocuments('Passport', individuals, 'Passport'),
+    ...ukDocuments('National Identifier', individuals, 'NationalIdentifier'),
+  ]);
   // `LastUpdated` is when the record last changed, not when it was designated.
   const designated = asText(d.DateDesignated);
   const lastUpdated = componentText(d.LastUpdated);
@@ -2068,14 +2139,7 @@ function parseUkDesignation(
         ...nativeScriptNames(d, 'aka', 'NonLatinNames', 'NonLatinName', 'NameNonLatinScript'),
       ],
       identifiers: dedupe([
-        ...ukIdentifiers('Passport', individuals, 'PassportDetails', 'Passport', 'PassportNumber'),
-        ...ukIdentifiers(
-          'National Identifier',
-          individuals,
-          'NationalIdentifierDetails',
-          'NationalIdentifier',
-          'NationalIdentifierNumber',
-        ),
+        ...documents.identifiers,
         ...ukIdentifiers(
           'Business Registration Number',
           d,
@@ -2117,10 +2181,15 @@ function parseUkDesignation(
         }),
       ),
       nationalities: dedupe(textsAt(individuals, 'Nationalities', 'Nationality')),
-      // Document order: the list publishes both elements ahead of `ShipDetails`.
+      // Document order. A position holds `|` as text, so only the two elements the
+      // list writes as `|`-separated lists are split.
       features: dedupe([
+        ...ukTextFeatures('Title', d, 'Titles'),
         ...ukListFeatures(d, 'DesignationSource'),
         ...ukListFeatures(d, 'SanctionsImposed'),
+        ...documents.features,
+        ...ukTextFeatures('Position', individuals, 'Positions'),
+        ...ukTextFeatures('TypeOfEntity', d, 'EntityDetails', 'Entity', 'TypeOfEntities'),
         ...ukShipFeatures(d),
       ]),
       ...opt('lastUpdated', lastUpdated && ukDate(lastUpdated)),
@@ -2144,6 +2213,11 @@ function ukListFeatures(d: Record<string, unknown>, element: string): FeatureRec
     .flatMap((list) => list.split('|').map(componentText))
     .filter((value): value is string => Boolean(value))
     .map((value) => ({ type: element, value }));
+}
+
+/** One feature per `element` in the wrapper at `path`, typed by the element name, its text whole. */
+function ukTextFeatures(element: string, node: unknown, ...path: string[]): FeatureRecord[] {
+  return textsAt(node, ...path, element).map((value) => ({ type: element, value }));
 }
 
 /**
@@ -2186,9 +2260,25 @@ function ukDate(text: string): string {
 }
 
 /**
+ * The UKSL documents printed as `element` (`Passport`, `NationalIdentifier`), each
+ * read on its own so that a note stays on the number it is printed with. The
+ * issuing country appears only inside that note, `…AdditionalInformation`.
+ */
+function ukDocuments(
+  type: string,
+  individuals: readonly unknown[],
+  element: 'NationalIdentifier' | 'Passport',
+): PublishedDocument[] {
+  return elementsAt(individuals, `${element}Details`, element).map((document) => ({
+    type,
+    numbers: textsAt(document, `${element}Number`),
+    note: textsAt(document, `${element}AdditionalInformation`).join('\n'),
+  }));
+}
+
+/**
  * UKSL identifiers carry no type field and no issuing country — each kind sits in
- * its own element, so the element names the type. The issuing country appears
- * only inside free-text `…AdditionalInformation`, which is not parsed.
+ * its own element, so the element names the type.
  */
 function ukIdentifiers(type: string, node: unknown, ...path: string[]): IdentifierRecord[] {
   return textsAt(node, ...path).map((value) => ({ type, value }));
@@ -2302,6 +2392,17 @@ function parseUnEntry(
   });
 
   const nationalities = dedupe(textsAt(e, 'NATIONALITY', 'VALUE'));
+  const documents = documentDetails(
+    asArray(e.INDIVIDUAL_DOCUMENT).map((d) => {
+      const dd = d as Record<string, unknown>;
+      return {
+        type: asText(dd.TYPE_OF_DOCUMENT) ?? 'Document',
+        numbers: textsAt(dd, 'NUMBER'),
+        country: componentText(dd.ISSUING_COUNTRY) ?? componentText(dd.COUNTRY_OF_ISSUE),
+        note: textsAt(dd, 'NOTE').join('\n'),
+      };
+    }),
+  );
 
   return {
     id: `un:${id}`,
@@ -2314,17 +2415,7 @@ function parseUnEntry(
     ...opt('referenceNumber', asText(e.REFERENCE_NUMBER)),
     payload: {
       aliases,
-      identifiers: dedupe(
-        asArray(e.INDIVIDUAL_DOCUMENT).flatMap((d): IdentifierRecord[] => {
-          const dd = d as Record<string, unknown>;
-          const value = componentText(dd.NUMBER);
-          if (!value) return [];
-          const country = componentText(dd.ISSUING_COUNTRY) ?? componentText(dd.COUNTRY_OF_ISSUE);
-          return [
-            { type: asText(dd.TYPE_OF_DOCUMENT) ?? 'Document', value, ...opt('country', country) },
-          ];
-        }),
-      ),
+      identifiers: dedupe(documents.identifiers),
       addresses: dedupe(
         [...asArray(e.INDIVIDUAL_ADDRESS), ...asArray(e.ENTITY_ADDRESS)].flatMap((a) => {
           const aa = a as Record<string, unknown>;
@@ -2337,11 +2428,12 @@ function parseUnEntry(
       ),
       datesOfBirth: birthRecords(dates, places),
       nationalities,
-      // The roles or offices the person holds, not the act of designating them.
-      features: dedupe(textsAt(e, 'DESIGNATION', 'VALUE')).map((value) => ({
-        type: 'DESIGNATION',
-        value,
-      })),
+      features: dedupe([
+        ...textsAt(e, 'TITLE', 'VALUE').map((value) => ({ type: 'TITLE', value })),
+        // The roles or offices the person holds, not the act of designating them.
+        ...textsAt(e, 'DESIGNATION', 'VALUE').map((value) => ({ type: 'DESIGNATION', value })),
+        ...documents.features,
+      ]),
       // One date per update; ISO dates sort as text.
       ...opt('lastUpdated', textsAt(e, 'LAST_DAY_UPDATED', 'VALUE').map(unDate).sort().at(-1)),
       ...opt('remarks', asText(e.COMMENTS1)),
@@ -2373,6 +2465,7 @@ export function buildSanctionsIngesters() {
     ...csl.ingesters,
     buildEu833Ingester(cfg),
     buildCaIngester(cfg),
+    buildCaTerrorIngester(cfg),
     buildUflpaIngester(cfg),
     buildDod1260hIngester(cfg),
     buildFincenIngester(cfg),
@@ -2408,6 +2501,8 @@ export type HarvestOutcome =
       /** Present when harvested from a local `file:` copy; absent for HTTP harvests. */
       localCopy?: LocalCopyFingerprint;
       publishedAt?: string;
+      /** What {@link SanctionsIngester.checkRegulations} found, or still holds from an earlier run. */
+      regulationCheck?: RegulationCheck;
       source: SourceCode;
       status: 'harvested';
       /** {@link SourceSyncReport.withheld}, when the run kept any. */
@@ -2460,10 +2555,11 @@ export interface SanctionsSyncOptions {
   /** Designations (or removed ids) per yielded page. Defaults to {@link SYNC_PAGE_SIZE}. */
   pageSize?: number;
   /**
-   * The local-copy fingerprint recorded for `source`'s last harvest, when it came
-   * from a `file:` copy. Used to fail unchanged copies before upserting or pruning.
+   * What is recorded of `source`'s last successful harvest, read before the next one
+   * starts and handed to it. The sync itself fails a `file:` copy that has not changed.
+   * Either failure comes before anything is upserted or pruned.
    */
-  previousLocalCopy?(source: SourceCode): Promise<LocalCopyFingerprint | undefined>;
+  previousHarvest?(source: SourceCode): Promise<PreviousHarvest>;
   /**
    * Atomically replace all stored relationships for `source` once its harvest
    * completed normally within {@link MAX_PRUNE_SHARE}. Only invoked for sources
@@ -2579,25 +2675,23 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
             ingester.wholeDocument && options.storedDesignationCount
               ? await options.storedDesignationCount(ingester.source)
               : undefined;
+          const previous = await options.previousHarvest?.(ingester.source);
           const kept = new Set<string>();
           let page: Record<string, string | number | null>[] = [];
           let checkedLocalCopy = false;
-          for await (const designation of ingester.harvest(ctx.signal)) {
+          for await (const designation of ingester.harvest(ctx.signal, previous)) {
             if (!checkedLocalCopy) {
               checkedLocalCopy = true;
               const currentCopy = ingester.report().localCopy;
-              if (currentCopy && options.previousLocalCopy) {
-                const previous = await options.previousLocalCopy(ingester.source);
-                if (
-                  previous &&
-                  previous.mtimeMs === currentCopy.mtimeMs &&
-                  previous.sha256 === currentCopy.sha256
-                ) {
-                  throw serviceUnavailable(
-                    `the local copy has not changed since its last harvest (dated ${currentCopy.harvestedAt}).`,
-                    { source: ingester.source, reason: 'local_copy_unchanged' },
-                  );
-                }
+              if (
+                currentCopy &&
+                previous?.localCopy?.mtimeMs === currentCopy.mtimeMs &&
+                previous.localCopy.sha256 === currentCopy.sha256
+              ) {
+                throw serviceUnavailable(
+                  `the local copy has not changed since its last harvest (dated ${currentCopy.harvestedAt}).`,
+                  { source: ingester.source, reason: 'local_copy_unchanged' },
+                );
               }
             }
             kept.add(designation.id);
@@ -2636,7 +2730,10 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
           }
           const report = ingester.report();
           const withheld = stale.length - pruned.length;
-          outcomes.push({
+          const held = ingester.checkRegulations
+            ? heldCheck(previous?.regulationCheck, report.publishedAt)
+            : undefined;
+          const outcome: Extract<HarvestOutcome, { status: 'harvested' }> = {
             source: ingester.source,
             status: 'harvested',
             harvestedAt: report.localCopy ? report.localCopy.harvestedAt : new Date().toISOString(),
@@ -2649,9 +2746,14 @@ export function createSanctionsSync(options: SanctionsSyncOptions) {
                 }
               : {}),
             ...(report.publishedAt ? { publishedAt: report.publishedAt } : {}),
+            ...(held ? { regulationCheck: held } : {}),
             ...(withheld > 0 ? { withheld } : {}),
-          });
+          };
+          outcomes.push(outcome);
           options.onSourceReport?.({ ...report, pruned: pruned.length, withheld });
+          // After the outcome is kept: a run stopped while this waits has still harvested the list.
+          const check = await ingester.checkRegulations?.(held, ctx.signal);
+          if (check) outcome.regulationCheck = check;
         } catch (err) {
           if (ctx.signal.aborted) throw abortedHarvest(ctx.signal, ingester.source, err);
           const failure: SourceSyncFailure = {

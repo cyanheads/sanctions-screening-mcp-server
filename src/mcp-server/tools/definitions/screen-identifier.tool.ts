@@ -2,8 +2,8 @@
  * @fileoverview `sanctions_screen_identifier` — the identifier-first entry point.
  * Maritime, payment, and crypto screening start from an IMO number, a SWIFT/BIC
  * code, a wallet address, or a document number rather than a name; this looks
- * one up exactly, after normalization, against every loaded list's published
- * identifiers. No score: two identifiers are equal or they are not. Still
+ * one up exactly, or a list of them at once, after normalization, against every
+ * loaded list's published identifiers. No score: two identifiers are equal or they are not. Still
  * decision support, NOT a compliance determination — a hit is a candidate to
  * verify, and an empty result is never a clearance.
  * @module mcp-server/tools/definitions/screen-identifier.tool
@@ -14,18 +14,25 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   type IdentifierCategory,
+  type IdentifierType,
   identifierProbes,
 } from '@/services/screening/identifier-matching.js';
 import { labelledNumber } from '@/services/screening/labelled-number.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
+import {
+  earlierParserNotices,
+  harvestNotices,
+  regulationNotices,
+} from '@/services/screening/source-harvest.js';
 import { isOfacSource, SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
   alsoListedText,
   ENTRY_ID_TEXT,
   HARVEST_AND_PARSER_NOTICE_TEXT,
   HitSourcesSchema,
+  IdentifierSchema,
   identifierValueText,
+  inWords,
   LISTS_NOT_LOADED_RECOVERY,
   LISTS_TEXT,
   PROGRAM_TEXT,
@@ -36,23 +43,23 @@ import {
   removalNotices,
   renderNotice,
   SCREENING_CAVEAT,
-  ValiditySchema,
 } from './_shared.js';
 
 const SOURCE_ENUM = z.enum(SOURCE_CODES);
 
-const MatchedIdentifierSchema = z
-  .object({
-    type: z
-      .string()
-      .describe(
-        'Identifier label as the list publishes it (e.g. Vessel Registration Identification, IMO Number, SWIFT BIC, Digital Currency Address - ETH, Passport).',
-      ),
-    value: z.string().describe('Identifier value exactly as published, letter case included.'),
-    country: z.string().optional().describe('Issuing country/authority, when published.'),
-    validity: ValiditySchema,
-  })
-  .describe('One published identifier that matched the lookup.');
+/** The most identifiers one call looks up. The 500 that most entries share return about 600 KB. */
+const MAX_VALUES = 500;
+
+const MatchedIdentifierSchema = IdentifierSchema.describe(
+  'One published identifier that matched the lookup.',
+);
+
+const MatchedValuesSchema = z
+  .array(z.string())
+  .optional()
+  .describe(
+    'Which of the values sent matched this entry, as you wrote them. Absent when value alone was sent.',
+  );
 
 const HitSchema = z
   .object({
@@ -71,49 +78,99 @@ const HitSchema = z
       .enum(['person', 'organization', 'vessel', 'aircraft', 'unknown'])
       .describe('Entity classification as published by the source.'),
     program: z.string().optional().describe(PROGRAM_TEXT),
+    matchedValues: MatchedValuesSchema,
     matchedIdentifiers: z
       .array(MatchedIdentifierSchema)
       .describe(
-        'Every identifier this designation publishes that matched, as published — several when the list prints one number more than one way. A number the list marks fraudulent, expired, or revoked matches like any other, since the designated party may present it: read validity.',
+        'Every identifier this designation publishes that matched, as published — several when the list prints one number more than one way, or when several values matched. A number the list marks fraudulent, expired, or revoked matches like any other, since the designated party may present it: read validity and note.',
       ),
   })
   .describe('One designation that publishes a matching identifier — a candidate to verify.');
 
 const RemovedIdentifierSchema = RemovedEntrySchema.extend({
+  matchedValues: MatchedValuesSchema,
   matchedIdentifiers: z
     .array(MatchedIdentifierSchema)
     .describe('Every identifier of the removed entry that matched, as OFAC published it.'),
 }).describe('One removed entry that published a matching identifier.');
 
+const or = new Intl.ListFormat('en', { type: 'disjunction' });
+
+const quoted = (values: readonly string[]): string[] => values.map((value) => `"${value}"`);
+
 /**
- * What an empty result owes a caller about the words in the value: a label that
- * names a category the requested type leaves out, or words beside the identifier
- * that were not read as a label, so the lookup compared them with it.
+ * What the words in a value may have to do with its miss: a label that names a
+ * category the requested type leaves out, or words beside the identifier that were
+ * not read as a label, so the lookup compared them with it.
  */
-function labelHint(value: string, type: IdentifierCategory | 'any'): string {
+function unreadWords(
+  value: string,
+  type: IdentifierCategory | 'any',
+): IdentifierType | 'words' | undefined {
   const labelled = labelledNumber(value);
   if (labelled) {
     const { category } = labelled;
-    return category && type !== 'any' && category !== type
-      ? `The label in the value names the ${category} category, which type "${type}" leaves out. `
-      : '';
+    return category && type !== 'any' && category !== type ? category : undefined;
   }
-  return /\p{L}/u.test(value) && /\S[\s:]+\S/u.test(value)
-    ? 'If the value holds a label or other words beside the identifier, pass the identifier without them. '
-    : '';
+  return /\p{L}/u.test(value) && /\S[\s:]+\S/u.test(value) ? 'words' : undefined;
 }
+
+/**
+ * What a miss owes a caller about {@link unreadWords}, a sentence for each kind. Of
+ * `several` values looked up at once, it names those it applies to.
+ */
+function labelHints(
+  unmatched: readonly string[],
+  type: IdentifierCategory | 'any',
+  several: boolean,
+): string[] {
+  return [...Map.groupBy(unmatched, (value) => unreadWords(value, type))].flatMap(
+    ([kind, values]) => {
+      if (kind === undefined) return [];
+      return kind === 'words'
+        ? `If ${several ? or.format(quoted(values)) : 'the value'} holds a label or other words beside the identifier, pass the identifier without them.`
+        : `The label in ${several ? inWords.format(quoted(values)) : 'the value'} names the ${kind} category, which type "${type}" leaves out.`;
+    },
+  );
+}
+
+/** The values of a list that have no hit, or were not looked up, as `format()` shows them under what became of them. */
+function valueLines(
+  values: readonly string[] | undefined,
+  outcome: string,
+  meaning: string,
+): string[] {
+  if (!values) return [];
+  return [
+    `**${values.length} ${values.length === 1 ? 'value' : 'values'} ${outcome}** — ${meaning}:\n`,
+    ...quoted(values).map((value) => `- ${escapeMarkdownInline(value)}`),
+    '',
+  ];
+}
+
+/** The values of a list that one entry matched, as `format()` shows them; nothing for a lookup of one. */
+const matchedValuesLines = (values: readonly string[] | undefined): string[] =>
+  values ? [`**Matched values:** ${escapeMarkdownInline(quoted(values).join(', '))}`] : [];
 
 export const screenIdentifierTool = tool('sanctions_screen_identifier', {
   title: 'sanctions-screening-mcp-server: screen identifier',
-  description: `Look up a number or code (an IMO number, SWIFT/BIC code, wallet address, passport, national ID, tax or registration number, or any other identifier a list publishes) against every loaded list: ${LISTS_TEXT}. The match is exact, with no partial matches and no score. Spaces, dashes, letter case, and . / , : # ( ) + are ignored, except that a wallet address keeps its case where its format is case-sensitive. A label beside the number is set aside, whether you or the list wrote it (INN: 7831000122), an IMO number matches with or without its prefix, and a SWIFT/BIC branch code matches its bank. Returns every designation that publishes the identifier; open one with sanctions_get_designation. Entries that OFAC has removed from its lists and that published it come back in ofacRemovals, apart from the hits; a removal is not a clearance. A number is unique only within its own registry, so compare the label and country before treating a hit as the same party. An identifier that a list prints only in remarks, or in one field with other numbers, is not found, so screen the name too. Check sanctions_list_sources for coverage. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.`,
+  description: `Look up a number or code (an IMO number, SWIFT/BIC code, wallet address, passport, national ID, tax or registration number, or any other identifier a list publishes) against every loaded list: ${LISTS_TEXT}. The match is exact, with no partial matches and no score. Spaces, dashes, letter case, and . / , : # ( ) + are ignored, except that a wallet address keeps its case where its format is case-sensitive. A label beside the number is set aside, whether you or the list wrote it (INN: 7831000122), an IMO number matches with or without its prefix, and a SWIFT/BIC branch code matches its bank. Returns every designation that publishes the identifier; open one with sanctions_get_designation. To look up several (a crew's passports, a fleet's IMO numbers, the wallets of a trace), pass them together in values: each hit names the values it matched, and the values that matched nothing are listed. Entries that OFAC has removed from its lists and that published it come back in ofacRemovals, apart from the hits; a removal is not a clearance. A number is unique only within its own registry, so compare the label and country before treating a hit as the same party. An identifier that a list prints only in remarks or in a note, or in one field with other numbers, is not found, so screen the name too. Check sanctions_list_sources for coverage. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
-  inputAliases: { identifier: 'value', query: 'value', source: 'sources' },
+  inputAliases: { identifier: 'value', query: 'value', identifiers: 'values', source: 'sources' },
   input: z.object({
     value: z
       .string()
       .min(1)
+      .optional()
       .describe(
-        'The identifier to look up, as you hold it (e.g. "IMO 7406784", "DCBKKPPY", a wallet address, a passport number). One identifier per call. A label beside it is recognized in the common forms (a colon, "No.", a known abbreviation such as INN or BIC), and one that names IMO or SWIFT/BIC limits type "any" to that category for the number; leave out any other text. Must contain at least one character other than whitespace, dashes, and . / , : # ( ) +',
+        'One identifier to look up, as you hold it (e.g. "IMO 7406784", "DCBKKPPY", a wallet address, a passport number). Required unless values is sent, which takes several. A label beside it is recognized in the common forms (a colon, "No.", a known abbreviation such as INN or BIC), and one that names IMO or SWIFT/BIC limits type "any" to that category for the number; leave out any other text. Must contain at least one character other than whitespace, dashes, and . / , : # ( ) +',
+      ),
+    values: z
+      .array(z.string().describe('One identifier, written as in value.'))
+      .max(MAX_VALUES)
+      .optional()
+      .describe(
+        `Up to ${MAX_VALUES} identifiers to look up in one call, with or without value. Each is read as value is, and type and sources apply to all of them. The result says which of them each hit matched, which matched no listed designation, and which held nothing to compare. An exact repeat counts once.`,
       ),
     type: z
       .enum(['any', 'imo', 'swift_bic', 'digital_currency_address', 'passport', 'national_id'])
@@ -130,13 +187,25 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Designations that publish a matching identifier, one per designation (an OFAC party on both OFAC lists counts once), ordered by source list then entry ID. All of them come at once: even the most widely shared identifiers belong to about a dozen designations.',
+        'Designations that publish a matching identifier, one per designation (an OFAC party on both OFAC lists counts once), ordered by source list then entry ID. All of them come at once: even the most widely shared identifiers belong to about a dozen designations each, but 500 of those in values can return over 1,000 hits.',
       ),
     ofacRemovals: z
       .array(RemovedIdentifierSchema)
       .optional()
       .describe(
-        `Entries that OFAC has removed from its lists and that published this identifier. ${REMOVAL_GROUP_TEXT} The latest removal first, and all of them at once. Absent when none matched, when no OFAC list was searched, and when these records are not loaded, which notice says.`,
+        `Entries that OFAC has removed from its lists and that published a matching identifier. ${REMOVAL_GROUP_TEXT} The latest removal first, and all of them at once. Absent when none matched, when no OFAC list was searched, and when these records are not loaded, which notice says.`,
+      ),
+    unmatchedValues: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Of the values sent, those no listed designation matched, as you wrote them. This is not a clearance of any of them. One found only in ofacRemovals is here too. Absent when values was not sent or each of them matched.',
+      ),
+    unsearchableValues: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Of the values sent, those that were not looked up, as you wrote them: nothing is left of them to compare once whitespace, dashes, and . / , : # ( ) + are removed (or, for type imo, a bare IMO label). Absent when values was not sent or there were none.',
       ),
     caveat: z
       .string()
@@ -150,15 +219,21 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
       .string()
       .optional()
       .describe(
-        `Guidance when no designation matched — what to try next, and what an empty result does NOT mean. ${HARVEST_AND_PARSER_NOTICE_TEXT} ${REMOVAL_NOTICE_TEXT}`,
+        `Guidance when no designation matched, or when some of the values sent matched none — what to try next, and what a miss does NOT mean. ${HARVEST_AND_PARSER_NOTICE_TEXT} ${REMOVAL_NOTICE_TEXT}`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
   errors: [
     {
+      reason: 'identifier_required',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'Neither value nor values holds an identifier: each is left out or empty.',
+      recovery: `Pass one identifier in value, or a list of up to ${MAX_VALUES} in values, or both.`,
+    },
+    {
       reason: 'identifier_not_searchable',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'The value is left with nothing to compare once whitespace, dashes, and the characters . / , : # ( ) + are removed (or, for type imo, a bare IMO label).',
+      when: 'The value, or every one of values, is left with nothing to compare once whitespace, dashes, and the characters . / , : # ( ) + are removed (or, for type imo, a bare IMO label).',
       recovery:
         'Pass the identifier itself — letters or digits, not only spaces, dashes, and separators such as . / : #',
     },
@@ -172,10 +247,25 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
   ],
 
   async handler(input, ctx) {
-    if (identifierProbes(input.value, input.type).length === 0) {
+    const { type, value, values = [] } = input;
+    // A list, even of one, gets an answer that says what became of each value.
+    const several = values.length > 0;
+    const asked = [...new Set(value === undefined ? values : [value, ...values])];
+    if (asked.length === 0) {
+      throw ctx.fail(
+        'identifier_required',
+        'Neither value nor values holds an identifier to look up.',
+      );
+    }
+    const { searchable = [], unsearchable } = Object.groupBy(asked, (one) =>
+      identifierProbes(one, type).length > 0 ? 'searchable' : 'unsearchable',
+    );
+    const narrowed = type === 'any' ? '' : ` (type: ${type})`;
+    const [first] = searchable;
+    if (first === undefined) {
       throw ctx.fail(
         'identifier_not_searchable',
-        `"${input.value}" has nothing left to compare once whitespace and separators are removed${input.type === 'any' ? '' : ` (type: ${input.type})`}.`,
+        `${asked.length === 1 ? `"${asked[0]}" has nothing` : `None of the ${asked.length} values has anything`} left to compare once whitespace and separators are removed${narrowed}.`,
       );
     }
     const svc = getScreeningService();
@@ -186,28 +276,40 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
     const sources = input.sources && input.sources.length > 0 ? input.sources : [...SOURCE_CODES];
     const harvestStates = await svc.harvestStates(sources);
     const removalCoverage = sources.some(isOfacSource) ? await svc.removalCoverage() : undefined;
-    const lookup = { value: input.value, type: input.type, sources };
+    const lookup = { value: several ? searchable : first, type, sources, signal: ctx.signal };
     const hits = await svc.screenIdentifier(lookup);
     const removals =
       removalCoverage?.status === 'loaded' ? await svc.screenRemovedIdentifier(lookup) : undefined;
     ctx.enrich.total(hits.length);
+
+    /** The values looked up that one of `matches` answers: those it names, or the one value. */
+    const reached = (matches: readonly { matchedValues?: string[] }[]) =>
+      new Set(matches.flatMap((match) => match.matchedValues ?? searchable));
+    const [listed, removed] = [reached(hits), reached(removals ?? [])];
+    const unmatched = searchable.filter((one) => !listed.has(one));
     const notices: string[] = [];
-    if (hits.length === 0) {
+    if (unmatched.length > 0) {
       notices.push(
-        `No stored designation on the selected lists publishes an identifier matching "${input.value}" (type: ${input.type}). ` +
-          'This is NOT a clearance — a list may print the identifier only in free-text remarks, bundle it with other numbers in one field, or file it under another label' +
-          `${input.type === 'any' ? '' : ' (retry with type "any")'}. ` +
-          labelHint(input.value, input.type) +
-          "Screen the holder's name with sanctions_screen_name, or verify directly against the official source.",
+        `No stored designation on the selected lists publishes an identifier matching ${several ? 'any value in unmatchedValues' : `"${first}"`} (type: ${type}).`,
+        `This is NOT a clearance — a list may print the identifier only in free-text remarks or notes, bundle it with other numbers in one field, or file it under another label${type === 'any' ? '' : ' (retry with type "any")'}.`,
+        ...labelHints(unmatched, type, several),
+        "Screen the holder's name with sanctions_screen_name, or verify directly against the official source.",
+      );
+    }
+    if (unsearchable) {
+      notices.push(
+        `The values in unsearchableValues were not looked up: nothing is left of them to compare once whitespace and separators are removed${narrowed}.`,
       );
     }
     notices.push(
       ...harvestNotices(harvestStates),
+      ...regulationNotices(harvestStates),
       ...earlierParserNotices(harvestStates, 'identifiers'),
       ...(removalCoverage
         ? removalNotices(removalCoverage, 'identifier', {
-            matched: hits.length > 0,
+            matched: unmatched.length === 0,
             removals: removals?.length,
+            unfound: unmatched.some((one) => !removed.has(one)),
           })
         : []),
     );
@@ -222,9 +324,12 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
         primaryName: h.primaryName,
         entityType: h.entityType,
         ...(h.program ? { program: h.program } : {}),
+        ...(h.matchedValues ? { matchedValues: h.matchedValues } : {}),
         matchedIdentifiers: h.matchedIdentifiers,
       })),
       ...(removals?.length ? { ofacRemovals: removals } : {}),
+      ...(several && unmatched.length > 0 ? { unmatchedValues: unmatched } : {}),
+      ...(unsearchable ? { unsearchableValues: unsearchable } : {}),
       caveat: SCREENING_CAVEAT,
     };
   },
@@ -247,7 +352,7 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
           `**List:** ${h.sourceLabel} (\`${h.source}\`)${also ? ` | **Also listed on:** ${also}` : ''} | **Entry ID:** ${escapeMarkdownInline(h.sourceEntryId)} | **Type:** ${h.entityType}`,
         );
         if (h.program) lines.push(`**Program:** ${escapeMarkdownInline(h.program)}`);
-        lines.push('**Matched identifiers:**');
+        lines.push(...matchedValuesLines(h.matchedValues), '**Matched identifiers:**');
         for (const i of h.matchedIdentifiers) {
           lines.push(
             `- **${escapeMarkdownInline(i.type)}:** ${escapeMarkdownInline(identifierValueText(i))}`,
@@ -256,16 +361,25 @@ export const screenIdentifierTool = tool('sanctions_screen_identifier', {
         lines.push('');
       }
     }
-    if (result.ofacRemovals) {
-      // The heading of an empty result has no blank line after it, which a paragraph needs.
-      if (result.hits.length === 0) lines.push('');
-      lines.push(
-        ...removalLines(result.ofacRemovals, ({ matchedIdentifiers }) => ({
-          evidence: `**Matched identifiers:** ${escapeMarkdownInline(matchedIdentifiers.map((i) => `${i.type}: ${identifierValueText(i)}`).join('; '))}`,
-        })),
-      );
-    }
-    lines.push(`> ${result.caveat}`);
+    const groups = [
+      ...(result.ofacRemovals
+        ? removalLines(result.ofacRemovals, ({ matchedIdentifiers, matchedValues }) => ({
+            evidence: [
+              ...matchedValuesLines(matchedValues),
+              `**Matched identifiers:** ${escapeMarkdownInline(matchedIdentifiers.map((i) => `${i.type}: ${identifierValueText(i)}`).join('; '))}`,
+            ].join('\n'),
+          }))
+        : []),
+      ...valueLines(result.unmatchedValues, 'with no hit', 'not a clearance'),
+      ...valueLines(
+        result.unsearchableValues,
+        'not looked up',
+        'nothing is left to compare once whitespace and separators are removed',
+      ),
+    ];
+    // The heading of an empty result has no blank line after it, which a paragraph needs.
+    if (result.hits.length === 0 && groups.length > 0) lines.push('');
+    lines.push(...groups, `> ${result.caveat}`);
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

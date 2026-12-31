@@ -289,6 +289,7 @@ describe('sanctions_get_designation format()', () => {
         { type: 'Tax ID', value: 'TIN-88' },
         { type: 'Passport', value: 'X1234567', country: 'RU', validity: 'Fraudulent' },
         { type: 'MMSI', value: '572469210', validity: 'Fraudulent' },
+        { type: 'Passport', value: 'D0009871', note: 'Expired 25 June 2014' },
       ],
       addresses: [{ full: '1 Tverskaya St, Moscow', country: 'RU' }, { full: 'PO Box 9' }],
       datesOfBirth: [
@@ -319,6 +320,7 @@ describe('sanctions_get_designation format()', () => {
         '- **Passport:** X1234567 (RU)',
         '- **Passport:** X1234567 (RU; validity: Fraudulent)',
         '- **MMSI:** 572469210 (validity: Fraudulent)',
+        '- **Passport:** D0009871 (note: Expired 25 June 2014)',
       ]),
     );
     expect(text).toContain('- 1 Tverskaya St, Moscow — RU');
@@ -1054,7 +1056,7 @@ describe('sanctions_trace_ownership format()', () => {
       caveat: SCREENING_CAVEAT,
     });
 
-    expect(text).toContain('# Ownership graph for `5493001KJTIIGC8Y1R12`');
+    expect(text).toContain('# GLEIF graph for `5493001KJTIIGC8Y1R12`');
     expect(text).toContain('**2 node(s), 2 edge(s).**');
     expect(text).toContain('screened 2 node(s); 1 had potential matches; 1 capped.');
     expect(text).toContain('depth 0 (US-DE, ISSUED)');
@@ -1078,7 +1080,7 @@ describe('sanctions_trace_ownership format()', () => {
     expect(nodeLines(text, root.lei).at(-1)).toBe(
       '  - Screened beyond the legal name and LEI: other_name "FTC" (type not recorded); registration_number 4812291',
     );
-    expect(text).toContain('## Ownership edges');
+    expect(text).toContain('## Links');
     expect(text).toContain('IS_DIRECTLY_CONSOLIDATED_BY `5493009BRIT0PARENT12` (ACTIVE)');
     expect(text).toContain('IS_ULTIMATELY_CONSOLIDATED_BY `5493009ULTIMATE00099`');
     expect(text).not.toContain('IS_ULTIMATELY_CONSOLIDATED_BY `5493009ULTIMATE00099` (');
@@ -1259,7 +1261,7 @@ describe('sanctions_trace_ownership format()', () => {
       10,
     );
     expect(cappedBlock.at(-1)).toBe(
-      '  - Screen coverage: showing 10 of 12 potential match(es) (count basis: exact); more available: true — re-screen "Capped Holdings Ltd" with sanctions_screen_name and look up 5493009CAPPEDNODE056 with sanctions_screen_identifier to see the rest; the name re-screen can add approximate matches, which this count leaves out.',
+      '  - Screen coverage: showing 10 of 12 potential match(es) (count basis: exact); more available: true — re-screen "Capped Holdings Ltd" with sanctions_screen_name and look up 5493009CAPPEDNODE056 with sanctions_screen_identifier to see the rest; the name re-screen can add approximate matches, which this count leaves out. A listing without the legal form is approximate there, and beside a strict hit on the same list can need matchMode fuzzy to show.',
     );
     expect(nodeLines(text, '5493009LISTEDNODE078').at(-1)).toBe(
       '  - Screen coverage: showing 2 of 2 potential match(es) (count basis: exact); more available: false',
@@ -1434,7 +1436,7 @@ describe('sanctions_trace_ownership format()', () => {
     expect(text).toContain('**1 node(s), 0 edge(s).**');
     expect(text).toMatch(/screening:\*\* not requested/i);
     expect(text).not.toContain('had potential matches');
-    expect(text).not.toContain('## Ownership edges');
+    expect(text).not.toContain('## Links');
     // A node with no `sanctionsHits` key at all was never screened, so it gets
     // no per-node line either way — unlike a screened node with zero hits.
     expect(text).not.toContain('No potential matches (not a clearance).');
@@ -2210,8 +2212,8 @@ describe('GLEIF tool text in content[] (issue #96)', () => {
     matchType: 'exact',
     matchedIdentifiers: [
       { type: fill(), value: fill() },
-      { type: fill(), value: fill(), country: fill(), validity: fill() },
-      { type: fill(), value: fill(), validity: fill() },
+      { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+      { type: fill(), value: fill(), note: fill() },
     ],
     matchedOn,
   });
@@ -2645,10 +2647,11 @@ describe('sanctions list text in content[] (issue #96)', () => {
         primaryName: fill('heading'),
         entityType: 'vessel',
         program: fill(),
+        matchedValues: [fill(), fill()],
         matchedIdentifiers: [
           { type: fill(), value: fill() },
           { type: fill(), value: fill(), country: fill() },
-          { type: fill(), value: fill(), country: fill(), validity: fill() },
+          { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
           { type: fill(), value: fill(), validity: fill() },
         ],
       },
@@ -2665,12 +2668,15 @@ describe('sanctions list text in content[] (issue #96)', () => {
     ofacRemovals: [
       {
         ...removedEntry(fill),
+        matchedValues: [fill(), fill()],
         matchedIdentifiers: [
           { type: fill(), value: fill() },
-          { type: fill(), value: fill(), country: fill(), validity: fill() },
+          { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
         ],
       },
     ],
+    unmatchedValues: [fill(), fill()],
+    unsearchableValues: [fill(), fill()],
     caveat: SCREENING_CAVEAT,
   });
 
@@ -2694,8 +2700,8 @@ describe('sanctions list text in content[] (issue #96)', () => {
     identifiers: [
       { type: fill(), value: fill(), country: fill() },
       { type: fill(), value: fill() },
-      { type: fill(), value: fill(), country: fill(), validity: fill() },
-      { type: fill(), value: fill(), validity: fill() },
+      { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+      { type: fill(), value: fill(), note: fill() },
     ],
     addresses: [{ full: fill(), country: fill() }, { full: fill() }],
     datesOfBirth: [
@@ -2733,7 +2739,11 @@ describe('sanctions list text in content[] (issue #96)', () => {
         primaryName: fill('heading'),
         program: fill(),
         designationDate: fill(),
-        matchingIdentifierCount: 4,
+        matchingIdentifierCount: 2,
+        matchingIdentifiers: [
+          { type: fill(), value: fill() },
+          { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+        ],
       },
       {
         source: 'bis_el',
@@ -2851,7 +2861,7 @@ describe('sanctions list text in content[] (issue #96)', () => {
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toMatchObject({ kind: 'paragraph', containers: [], marks: [] });
     expect(blocks[0]?.text).toBe(
-      'Coverage — re-screen "7. Brigade", "*Echo* Ltd" with sanctions_screen_name and look up 5493001KJTIIGC8Y1R12, Sierra &amp with sanctions_screen_identifier to see the rest; the name re-screen can add approximate matches, which this count leaves out.',
+      'Coverage — re-screen "7. Brigade", "*Echo* Ltd" with sanctions_screen_name and look up 5493001KJTIIGC8Y1R12, Sierra &amp with sanctions_screen_identifier to see the rest; the name re-screen can add approximate matches, which this count leaves out. A listing without the legal form is approximate there, and beside a strict hit on the same list can need matchMode fuzzy to show.',
     );
   });
 

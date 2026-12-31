@@ -43,6 +43,7 @@ import {
   buildScreeningService,
   type ScreeningService,
 } from '@/services/screening/screening-service.js';
+import type { SourceFreshness } from '@/services/screening/source-harvest.js';
 import { SOURCE_CODES } from '@/services/screening/types.js';
 
 /** Process exit codes: success, an operational failure, a usage error. */
@@ -64,6 +65,17 @@ The mirror is SANCTIONS_MIRROR_PATH, or $XDG_DATA_HOME/sanctions-screening-mcp-s
 const count = (n: number) => n.toLocaleString('en-US');
 
 const print = (line: string) => process.stdout.write(`${line}\n`);
+
+/** What `verify` says of the EU regulations newer than the stored `eu` file. */
+function newerRegulations({ regulationCheck }: SourceFreshness): string {
+  if (!regulationCheck) return ', newer EU regulations not looked up yet';
+  const { checkedAt, regulations } = regulationCheck;
+  const latest = regulations.at(-1)?.publishedOn;
+  const found = latest
+    ? `at least ${count(regulations.length)}, the latest on ${latest}`
+    : 'none found';
+  return `, newer EU regulations: ${found} (looked up ${checkedAt})`;
+}
 
 /** What every action receives. */
 interface MirrorRun {
@@ -278,7 +290,8 @@ const ACTIONS = {
           const localCopy = harvest?.fromLocalCopy ? ' (local copy)' : '';
           const published = harvest?.publishedAt ? `, published ${harvest.publishedAt}` : '';
           const withheld = harvest?.withheld ? `, ${count(harvest.withheld)} withheld` : '';
-          return `  ${`${code}:`.padEnd(21)} ${count(recordCount)} records, harvested ${harvested}${localCopy}${published}${withheld}`;
+          const newer = code === 'eu' && harvest?.lastHarvestedAt ? newerRegulations(harvest) : '';
+          return `  ${`${code}:`.padEnd(21)} ${count(recordCount)} records, harvested ${harvested}${localCopy}${published}${withheld}${newer}`;
         }),
         `  ofacRemovals:         ${
           removals.status === 'loaded'

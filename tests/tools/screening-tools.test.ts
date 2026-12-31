@@ -1837,8 +1837,8 @@ describe('entries OFAC has removed, beside the hits of a name screen (issue #143
     expect(without.map(({ removals }) => removals)).toEqual(calls.map(() => 0));
     expect(stored.map(({ same }) => same)).toEqual(without.map(({ same }) => same));
     // The calls cover what a removal could have moved: pages, and the approximate search.
-    // Seventeen lists, and the party on both of OFAC's is one hit.
-    expect(stored[1]?.same).toMatchObject({ totalAvailable: 16, hasMore: true, nextOffset: 5 });
+    // Eighteen lists, and the party on both of OFAC's is one hit.
+    expect(stored[1]?.same).toMatchObject({ totalAvailable: 17, hasMore: true, nextOffset: 5 });
     expect(stored.some(({ same }) => 'fuzzySources' in same)).toBe(true);
   });
 });

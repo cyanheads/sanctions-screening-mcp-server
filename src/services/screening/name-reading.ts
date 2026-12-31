@@ -14,6 +14,7 @@
 import {
   COMPOUND_FORMS,
   FORM_SPELLINGS,
+  NOT_LEGAL_FORMS,
   PLAIN_FORMS,
   SHORT_FORMS,
 } from '@/services/screening/legal-forms.js';
@@ -246,6 +247,30 @@ export function letterPhrases(words: readonly string[]): string[] {
     .map((word) => [...word])
     .filter((letters) => letters.every((letter) => LONE_LETTER.test(letter)))
     .map((letters) => letters.join(' '));
+}
+
+/** Whether a part is a legal form, as the country code of `DOM.RF` and a ship's prefix are not. */
+const isLegalForm = ({ kind, text }: NamePart): boolean =>
+  kind === 'form' && !NOT_LEGAL_FORMS.has(text);
+
+/** Whether a name has a legal form. */
+export const hasLegalForm = ({ parts }: NameReading): boolean => parts.some(isLegalForm);
+
+/**
+ * What is left of a name without its legal forms, in the spellings the name index may
+ * hold it: as typed, its separate letters joined, and each short word with its letters
+ * apart, so `V.M.R. Plant LLC` and `VMR Plant LLC` both reach `V.M.R. Plant`. Empty for
+ * a name with no legal form, or with nothing else.
+ */
+export function spellingsWithoutLegalForm(name: NameReading): string[] {
+  const rest = name.parts.filter((part) => !isLegalForm(part));
+  if (rest.length === 0 || rest.length === name.parts.length) return [];
+  const typed = rest.map(({ text, tokenCount }) => (tokenCount > 1 ? [...text].join(' ') : text));
+  const joined = rest.map(({ text }) => text);
+  const apart = joined.flatMap((word, at) =>
+    letterPhrases([word]).map((phrase) => joined.with(at, phrase)),
+  );
+  return [...new Set([typed, joined, ...apart].map((words) => words.join(' ')))];
 }
 
 /** Every spelling of each form as an FTS5 phrase, separate letters joined and apart. */

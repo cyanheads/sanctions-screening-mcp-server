@@ -272,6 +272,7 @@ describe('per-list fuzzy completion on both surfaces (#59)', () => {
         'state_acn',
         'eu_833',
         'ca',
+        'ca_terror',
         'dhs_uflpa',
         'dod_1260h',
         'fincen_sm',
@@ -281,7 +282,7 @@ describe('per-list fuzzy completion on both surfaces (#59)', () => {
       totalAvailableBasis: 'lower_bound',
     });
     expect(text).toContain(
-      '**fuzzySources:** ofac_sdn, ofac_consolidated, uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, state_acn, eu_833, ca, dhs_uflpa, dod_1260h, fincen_sm, mdb_debarred',
+      '**fuzzySources:** ofac_sdn, ofac_consolidated, uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, state_acn, eu_833, ca, ca_terror, dhs_uflpa, dod_1260h, fincen_sm, mdb_debarred',
     );
     expect(text).toContain('### Putin Vladimir Vladimirovich — approximate');
   });
@@ -457,6 +458,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
     uk: '2026-11-17',
     un: '2026-11-19T00:00:03.388Z',
     eu_833: '2024-06-25',
+    ca_terror: '2026-11-29',
     dhs_uflpa: '2026-10-28',
     dod_1260h: '2026-06-10',
   };
@@ -574,7 +576,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
       eu: '2026-11-20T09:00:00.000+01:00',
       fail: { url: DEFAULT_SOURCE_URLS.ukSanctions },
     });
-    expect(failed?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17 sources\)/);
+    expect(failed?.message).toMatch(/Sanctions harvest failed for uk \(1 of 18 sources\)/);
 
     const after = await listSources();
     expect(after.payload.lastRefresh).toStrictEqual({
@@ -640,7 +642,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
     expect(during.text).not.toContain('which lists failed is unknown');
 
     release();
-    expect((await run)?.message).toMatch(/Sanctions harvest failed for uk \(1 of 17 sources\)/);
+    expect((await run)?.message).toMatch(/Sanctions harvest failed for uk \(1 of 18 sources\)/);
     const after = await listSources();
     expect(after.payload.lastRefresh).toStrictEqual({
       status: 'error',
@@ -682,7 +684,7 @@ describe('per-list harvest and the last refresh in sanctions_list_sources (#88)'
       status: 'error',
       mode: 'refresh',
       startedAt: T1,
-      error: 'Sanctions harvest failed for uk (1 of 17 sources)',
+      error: 'Sanctions harvest failed for uk (1 of 18 sources)',
     });
     // This release's server starting on that mirror.
     global = await restartGlobalService(global);

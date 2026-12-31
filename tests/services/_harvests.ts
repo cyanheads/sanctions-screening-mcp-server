@@ -7,9 +7,11 @@
  */
 
 import type { SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
+import type { RegulationCheck } from '@/services/screening/eu-regulations.js';
 import type { HarvestOutcome } from '@/services/screening/sanctions-ingest.js';
 import type { ScreeningService } from '@/services/screening/screening-service.js';
 import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
+import { FILE_DATE } from './_eu-regulations.js';
 
 /** One refresh: `start` is its sync state's `startedAt`, `end` when it finished. */
 export interface Run {
@@ -25,11 +27,25 @@ export const DAY_3: Run = { start: '2026-12-03T04:00:00.000Z', end: '2026-12-03T
 export const EU_UNREAD =
   'eu was last harvested by an earlier version of this server, so document validity, contact details, remarks, and functions may be missing from its entries until its next successful refresh.';
 export const OFAC_UNREAD =
-  'ofac_sdn and ofac_consolidated were last harvested by an earlier version of this server, so document validity may be missing from their entries until their next successful refresh.';
+  'ofac_sdn and ofac_consolidated were last harvested by an earlier version of this server, so document validity, notes on identifiers, and remarks may be missing from their entries until their next successful refresh.';
 export const UK_UNREAD =
-  'uk was last harvested by an earlier version of this server, so low-quality alias marks may be missing from its entries until its next successful refresh.';
+  'uk was last harvested by an earlier version of this server, so notes on identifiers, low-quality alias marks, positions, titles, and entity types may be missing from its entries until its next successful refresh.';
 export const UN_UNREAD =
-  'un was last harvested by an earlier version of this server, so former-name marks, roles, and last-updated dates may be missing from its entries until its next successful refresh.';
+  'un was last harvested by an earlier version of this server, so notes on identifiers, former-name marks, roles, last-updated dates, and titles may be missing from its entries until its next successful refresh.';
+
+/** What a result says of the lists 0.8.1 through 0.9.5 harvested; the eu file has nothing newer to read. */
+export const V095_UNREAD = {
+  ofac: 'ofac_sdn and ofac_consolidated were last harvested by an earlier version of this server, so notes on identifiers and remarks may be missing from their entries until their next successful refresh.',
+  uk: 'uk was last harvested by an earlier version of this server, so notes on identifiers, positions, titles, and entity types may be missing from its entries until its next successful refresh.',
+  un: 'un was last harvested by an earlier version of this server, so notes on identifiers and titles may be missing from its entries until its next successful refresh.',
+};
+
+/** Restamp every recorded harvest as read by parser version 1, as 0.8.1 through 0.9.5 record it. */
+export function stampParserV1(handle: SqliteHandle): void {
+  handle.exec(
+    "UPDATE source_harvest SET parser_stamp = '1:' || harvested_at || '|' || attempt_started_at WHERE harvested_at IS NOT NULL",
+  );
+}
 
 /** Each of `codes` harvested in `run`. */
 export const harvested = (
@@ -37,6 +53,18 @@ export const harvested = (
   codes: readonly SourceCode[] = SOURCE_CODES,
 ): HarvestOutcome[] =>
   codes.map((source) => ({ source, status: 'harvested', harvestedAt: run.end }));
+
+/** Every list harvested in `run`, `eu` from a file dated {@link FILE_DATE} with `check` beside it. */
+export const checkedOn = (run: Run, check?: RegulationCheck): HarvestOutcome[] =>
+  harvested(run).map((outcome) =>
+    outcome.source === 'eu'
+      ? { ...outcome, publishedAt: FILE_DATE, ...(check ? { regulationCheck: check } : {}) }
+      : outcome,
+  );
+
+/** What a result says of `eu` once `checkOf()` is recorded beside its file. */
+export const EU_NEWER =
+  'eu was read from a file dated 2026-12-16. At least 8 EU sanctions regulations were published after that, the latest on 2026-12-21, so parties they add, change, or remove are not reflected here.';
 
 /** Each of `codes` failed. */
 export const failed = (...codes: SourceCode[]): HarvestOutcome[] =>

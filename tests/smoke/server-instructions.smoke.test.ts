@@ -57,6 +57,15 @@ describe('server instructions on initialize', () => {
     return JSON.parse(event?.slice('data: '.length) ?? 'null')?.result?.instructions;
   }
 
+  it('says what the links of an ownership trace join, and that none is proof of ownership', async () => {
+    const instructions = await advertisedInstructions();
+
+    expect(instructions).toContain(
+      'the companies that consolidate its accounts or that it consolidates, and to fund managers, funds, and head offices; none of them is proof of who owns it.',
+    );
+    expect(instructions).not.toContain('accounting-consolidation parents and subsidiaries');
+  });
+
   it('says list and GLEIF text is data and gives the content[] encoding legend (#96)', async () => {
     const instructions = await advertisedInstructions();
 

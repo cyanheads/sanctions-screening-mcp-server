@@ -3,27 +3,32 @@
  * lists name an identifier's issuing country in their own spelling (OFAC
  * `Korea, North`, the EU's `IRAN (ISLAMIC REPUBLIC OF)`), while GLEIF publishes a
  * legal jurisdiction as a code (`RU`, `US-DE`); the entity cross-reference
- * compares the two through this table. A static table rather than
+ * compares the two through this table, for a registration number and for a listing
+ * that leaves out the legal form. A static table rather than
  * `Intl.DisplayNames`, whose names change with the runtime's ICU data
  * (`Turkey` → `Türkiye`) and whose deprecated codes outrank current ones when
  * iterated (`Germany` → `DD`, `Russia` → `SU`).
  * @module services/screening/country-codes
  */
 
+import type { DesignationPayload, SourceCode } from '@/services/screening/types.js';
+
 /**
  * Every ISO 3166-1 alpha-2 code (plus `XK`, which GLEIF uses for Kosovo) with
  * the English names a list publishes it under: the ISO short name, its common
- * form, and each list spelling the cross-reference has met on a published
- * identifier.
+ * form, and each spelling a loaded list prints. Left out are the names that stand
+ * for no one code: a state that several succeeded (`SERBIA AND MONTENEGRO`),
+ * `crimea (occupied)`, and the EU's `CONGO, People's Republic of`, which it also
+ * prints for parties listed under its measures on the Democratic Republic.
  */
 const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   AD: ['Andorra'],
-  AE: ['United Arab Emirates', 'UAE'],
+  AE: ['United Arab Emirates', 'UAE', 'United Arab Emirates (UAE)'],
   AF: ['Afghanistan'],
   AG: ['Antigua and Barbuda'],
   AI: ['Anguilla'],
   AL: ['Albania'],
-  AM: ['Armenia'],
+  AM: ['Armenia', 'Republic of Armenia'],
   AO: ['Angola'],
   AQ: ['Antarctica'],
   AR: ['Argentina'],
@@ -61,6 +66,7 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
     'Congo, Democratic Republic of the',
     'Congo, Democratic Republic of (was Zaire)',
     'Congo (Kinshasa)',
+    'Congo (Democratic Republic)',
   ],
   CF: ['Central African Republic'],
   CG: ['Congo', 'Republic of the Congo', 'Congo, Republic of the', 'Congo (Brazzaville)'],
@@ -69,7 +75,7 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   CK: ['Cook Islands'],
   CL: ['Chile'],
   CM: ['Cameroon'],
-  CN: ['China', "People's Republic of China"],
+  CN: ['China', "People's Republic of China", 'PRC'],
   CO: ['Colombia'],
   CR: ['Costa Rica'],
   CU: ['Cuba'],
@@ -98,7 +104,12 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   FO: ['Faroe Islands'],
   FR: ['France'],
   GA: ['Gabon'],
-  GB: ['United Kingdom', 'United Kingdom of Great Britain and Northern Ireland', 'Great Britain'],
+  GB: [
+    'United Kingdom',
+    'United Kingdom of Great Britain and Northern Ireland',
+    'Great Britain',
+    'UK',
+  ],
   GD: ['Grenada'],
   GE: ['Georgia'],
   GF: ['French Guiana'],
@@ -116,7 +127,7 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   GU: ['Guam'],
   GW: ['Guinea-Bissau'],
   GY: ['Guyana'],
-  HK: ['Hong Kong'],
+  HK: ['Hong Kong', 'China, Hong Kong Special Administrative Region'],
   HM: ['Heard Island and McDonald Islands'],
   HN: ['Honduras'],
   HR: ['Croatia'],
@@ -126,10 +137,10 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   IE: ['Ireland'],
   IL: ['Israel'],
   IM: ['Isle of Man', 'Man, Isle of'],
-  IN: ['India'],
+  IN: ['India', 'Republic of India'],
   IO: ['British Indian Ocean Territory'],
   IQ: ['Iraq'],
-  IR: ['Iran', 'Iran (Islamic Republic of)'],
+  IR: ['Iran', 'Iran (Islamic Republic of)', 'Islamic Republic of Iran'],
   IS: ['Iceland'],
   IT: ['Italy'],
   JE: ['Jersey'],
@@ -137,26 +148,27 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   JO: ['Jordan'],
   JP: ['Japan'],
   KE: ['Kenya'],
-  KG: ['Kyrgyzstan'],
+  KG: ['Kyrgyzstan', 'Kyrgyz Republic'],
   KH: ['Cambodia'],
   KI: ['Kiribati'],
   KM: ['Comoros'],
-  KN: ['Saint Kitts and Nevis'],
+  KN: ['Saint Kitts and Nevis', 'St Kitts and Nevis'],
   KP: [
     'North Korea',
     'Korea, North',
     "Korea, Democratic People's Republic of",
     "Democratic People's Republic of Korea",
+    'DPRK',
   ],
   KR: ['South Korea', 'Korea, South', 'Korea, Republic of', 'Republic of Korea'],
   KW: ['Kuwait'],
   KY: ['Cayman Islands'],
-  KZ: ['Kazakhstan'],
+  KZ: ['Kazakhstan', 'Republic of Kazakhstan'],
   LA: ['Laos', "Lao People's Democratic Republic"],
   LB: ['Lebanon'],
-  LC: ['Saint Lucia'],
+  LC: ['Saint Lucia', 'St Lucia'],
   LI: ['Liechtenstein'],
-  LK: ['Sri Lanka'],
+  LK: ['Sri Lanka', 'Democratic Socialist Republic of Sri Lanka'],
   LR: ['Liberia'],
   LS: ['Lesotho'],
   LT: ['Lithuania'],
@@ -176,8 +188,8 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
     'Republic of North Macedonia',
     'Macedonia',
   ],
-  ML: ['Mali'],
-  MM: ['Myanmar', 'Burma'],
+  ML: ['Mali', 'Region: Northern Mali'],
+  MM: ['Myanmar', 'Burma', 'Myanmar (Burma)'],
   MN: ['Mongolia'],
   MO: ['Macao', 'Macau'],
   MP: ['Northern Mariana Islands'],
@@ -220,6 +232,10 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
     'Palestine, State of',
     'State of Palestine',
     'Palestinian Territory, Occupied',
+    'Occupied Palestinian Territories',
+    // The two areas the code covers, which OFAC names one at a time.
+    'West Bank',
+    'Region: Gaza',
   ],
   PT: ['Portugal'],
   PW: ['Palau'],
@@ -227,7 +243,7 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   QA: ['Qatar'],
   RE: ['Reunion'],
   RO: ['Romania'],
-  RS: ['Serbia'],
+  RS: ['Serbia', 'Republic of Serbia'],
   RU: ['Russia', 'Russian Federation'],
   RW: ['Rwanda'],
   SA: ['Saudi Arabia'],
@@ -235,7 +251,7 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   SC: ['Seychelles'],
   SD: ['Sudan'],
   SE: ['Sweden'],
-  SG: ['Singapore'],
+  SG: ['Singapore', 'Republic of Singapore'],
   SH: ['Saint Helena', 'Saint Helena, Ascension and Tristan da Cunha'],
   SI: ['Slovenia'],
   SJ: ['Svalbard and Jan Mayen'],
@@ -255,30 +271,30 @@ const COUNTRY_NAMES: Readonly<Record<string, readonly string[]>> = {
   TD: ['Chad'],
   TF: ['French Southern Territories'],
   TG: ['Togo'],
-  TH: ['Thailand'],
+  TH: ['Thailand', 'Kingdom of Thailand'],
   TJ: ['Tajikistan'],
   TK: ['Tokelau'],
   TL: ['Timor-Leste', 'East Timor'],
   TM: ['Turkmenistan'],
   TN: ['Tunisia'],
   TO: ['Tonga'],
-  TR: ['Turkey', 'Turkiye'],
+  TR: ['Turkey', 'Turkiye', 'Republic of Türkiye'],
   TT: ['Trinidad and Tobago'],
   TV: ['Tuvalu'],
-  TW: ['Taiwan', 'Taiwan, Province of China'],
+  TW: ['Taiwan', 'Taiwan, Province of China', 'Taiwan (Republic of China)'],
   TZ: ['Tanzania', 'Tanzania, United Republic of', 'United Republic of Tanzania'],
   UA: ['Ukraine'],
   UG: ['Uganda'],
   UM: ['United States Minor Outlying Islands'],
   US: ['United States', 'United States of America', 'USA'],
   UY: ['Uruguay'],
-  UZ: ['Uzbekistan'],
+  UZ: ['Uzbekistan', 'Republic of Uzbekistan'],
   VA: ['Holy See', 'Vatican City', 'Holy See (Vatican City State)'],
   VC: ['Saint Vincent and the Grenadines'],
   VE: ['Venezuela', 'Venezuela (Bolivarian Republic of)'],
   VG: ['Virgin Islands, British', 'British Virgin Islands'],
   VI: ['Virgin Islands, U.S.', 'United States Virgin Islands'],
-  VN: ['Vietnam', 'Viet Nam'],
+  VN: ['Vietnam', 'Viet Nam', 'Socialist Republic of Vietnam'],
   VU: ['Vanuatu'],
   WF: ['Wallis and Futuna'],
   WS: ['Samoa'],
@@ -328,13 +344,75 @@ const CODE_BY_NAME: ReadonlyMap<string, string> = (() => {
 /**
  * The ISO 3166-1 alpha-2 code a published country name or code stands for, or
  * undefined when the table does not know it — never a guess. A two-letter value
- * resolves only when it is itself a code in the table.
+ * resolves only when the table holds it, as a code or as a name (`UK`).
  */
 export function countryCodeOf(published: string): string | undefined {
   const trimmed = published.trim();
   if (/^[A-Za-z]{2}$/.test(trimmed)) {
     const code = trimmed.toUpperCase();
-    return Object.hasOwn(COUNTRY_NAMES, code) ? code : undefined;
+    if (Object.hasOwn(COUNTRY_NAMES, code)) return code;
   }
   return CODE_BY_NAME.get(foldCountryName(trimmed));
+}
+
+/** What a listing publishes that can say where the party is. */
+export interface ListingWhereabouts {
+  payload: Pick<DesignationPayload, 'addresses' | 'features' | 'identifiers' | 'nationalities'>;
+  program: string | null;
+  source: SourceCode;
+}
+
+/** The details under which Regulation 833/2014 prints where a party is registered. */
+const REGISTERED_IN: ReadonlySet<string> = new Set([
+  'Country of registration',
+  'Place of registration',
+]);
+
+/**
+ * The annexes of Regulation 833/2014 that print neither an address nor a country, and
+ * whose banks and state companies are all of Russia. Not Annex XV, whose broadcasters are
+ * named by their channels and websites: `Lenta` there is a news site, not the retailer.
+ */
+const RUSSIAN_ANNEXES: ReadonlySet<string> = new Set([
+  'III',
+  'V',
+  'VI',
+  'XII',
+  'XIII',
+  'XIV',
+  'XIX',
+]);
+
+/**
+ * The countries Regulation 833/2014 gives an entry: at the end of each address, where it
+ * is registered (`Skolkovo/Moscow, Russia`), or by its annex ({@link RUSSIAN_ANNEXES}).
+ */
+function countriesInRegulation({ payload, program }: ListingWhereabouts): string[] {
+  const { addresses, features = [] } = payload;
+  const printed = [
+    ...addresses.map(({ full }) => full.slice(full.lastIndexOf(',') + 1)),
+    ...features
+      .filter(({ type }) => REGISTERED_IN.has(type))
+      .flatMap(({ value }) => value.split(/[,/]/u)),
+  ];
+  if (printed.length > 0) return printed;
+  const annex = /^Annex ([A-Z]+)/u.exec(program ?? '')?.[1];
+  return annex && RUSSIAN_ANNEXES.has(annex) ? ['RU'] : [];
+}
+
+/**
+ * Whether a listing is of `country`, an ISO code: by the country of an address, an
+ * identifier, or a nationality. Canada prints it as the program instead, and Regulation
+ * 833/2014 in its own places ({@link countriesInRegulation}). Any other listing without a
+ * country the table knows is of none.
+ */
+export function isListedIn(country: string, listing: ListingWhereabouts): boolean {
+  const { payload, program, source } = listing;
+  const published = [
+    ...[...payload.addresses, ...payload.identifiers].map((held) => held.country),
+    ...payload.nationalities,
+    ...(source === 'ca' ? [program] : []),
+    ...(source === 'eu_833' ? countriesInRegulation(listing) : []),
+  ];
+  return published.some((name) => !!name && countryCodeOf(name) === country);
 }

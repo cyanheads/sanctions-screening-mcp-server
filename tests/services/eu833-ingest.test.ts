@@ -14,13 +14,16 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
 import { buildEu833Ingester } from '@/services/screening/eu833-ingest.js';
+import type { PreviousHarvest } from '@/services/screening/sanctions-ingest.js';
 import type { NormalizedDesignation } from '@/services/screening/types.js';
 import {
   amended,
   amendedRow,
   annex,
   type Cell,
+  COUNTRY_TABLE,
   corrected,
+  countryAnnex,
   entryId,
   euText,
   LEGAL_PERSONS,
@@ -44,13 +47,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** What one harvest yielded, and the error that ended it. */
-async function harvest(config = getServerConfig()) {
+/** What one harvest yielded, and the error that ended it. `previous` is what the last one stored. */
+async function harvest(config = getServerConfig(), previous?: PreviousHarvest) {
   const ingester = buildEu833Ingester(config);
   const entries: NormalizedDesignation[] = [];
   let error: unknown;
   try {
-    for await (const entry of ingester.harvest(new AbortController().signal)) entries.push(entry);
+    const harvested = ingester.harvest(new AbortController().signal, previous);
+    for await (const entry of harvested) entries.push(entry);
   } catch (err) {
     error = err;
   }
@@ -167,6 +171,45 @@ describe('which text is read', () => {
     expect(entries).toEqual([]);
     expect(error).toMatchObject({ data: { source: 'eu_833', reason: 'layout_changed' } });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails without asking for the text when the newest version is older than the stored one', async () => {
+    const fetch = vi.fn(async (url: string) => new Response(responses.get(url)));
+    vi.stubGlobal('fetch', fetch);
+    const { entries, error, report } = await harvest(undefined, { publishedAt: '2024-06-26' });
+    expect(entries).toEqual([]);
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message:
+        'eu_833: the newest text the version lookup names is dated 2024-06-25, older than the stored one, dated 2024-06-26, which is kept.',
+      data: { source: 'eu_833', reason: 'older_document' },
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([VERSIONS_URL]);
+    expect(report).toEqual({
+      source: 'eu_833',
+      accepted: 0,
+      rejected: { missingIdentifier: 0, unusableName: 0 },
+    });
+  });
+
+  it('counts no version of the future as the newest it compares', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-31T00:00:00Z') });
+    const versions = { '02014R0833-20261127': '/november', '02014R0833-20270125': '/january' };
+    vi.stubGlobal('fetch', async () => new Response(versionsAnswer(versions)));
+    const { error } = await harvest(undefined, { publishedAt: '2026-12-18' });
+    expect(error).toMatchObject({ message: expect.stringContaining('dated 2026-11-27, older') });
+  });
+
+  it.each<[string, PreviousHarvest | undefined]>([
+    ['of the same date', { publishedAt: '2024-06-25' }],
+    ['of an earlier date', { publishedAt: '2024-06-24' }],
+    ['whose date is unknown', {}],
+    ['that does not exist', undefined],
+  ])('reads the text over a stored one %s', async (_case, previous) => {
+    vi.stubGlobal('fetch', async (url: string) => new Response(responses.get(url)));
+    const { entries, error } = await harvest(undefined, previous);
+    expect(error).toBeUndefined();
+    expect(entries).toHaveLength(5);
   });
 
   it('retries a transient failure of either request', async () => {
@@ -390,6 +433,27 @@ describe('what an entry becomes', () => {
       'an empty label before the real one',
       ['Registration number:', 'Registration number: 6027014643 (Tax ID/INN)'],
       { identifiers: [{ type: 'Registration number', value: '6027014643 (Tax ID/INN)' }] },
+    ],
+    [
+      'a number whose label says which one it is, that label kept',
+      ['Registration No. (INN): 5408280603', 'Registration number (OGRN): 1026604933475'],
+      {
+        identifiers: [
+          { type: 'Registration No. (INN)', value: '5408280603' },
+          { type: 'Registration number (OGRN)', value: '1026604933475' },
+        ],
+      },
+    ],
+    [
+      'the short form of the label, and what a registration label can say besides a number',
+      ['Registration No.: 7728116275', 'Country of registration: Kyrgyzstan', 'Registration: 2013'],
+      {
+        identifiers: [{ type: 'Registration number', value: '7728116275' }],
+        features: [
+          { type: 'Country of registration', value: 'Kyrgyzstan' },
+          { type: 'Registration', value: '2013' },
+        ],
+      },
     ],
     [
       'web addresses divided by `and`, a comma, or a label without its colon',
@@ -742,6 +806,79 @@ describe('which annexes are read', () => {
     expect(entries.get('annex-lv-a-example-invest-llc')?.primaryName).toBe('Example Invest LLC');
     expect(entries.size).toBe(6);
   });
+
+  it.each<[string, string, string[]]>([
+    ['a table', listedInvest, ['annex-lxi-example-invest-llc']],
+    ['a plain list', line('1. Example Invest LLC'), ['annex-lxi-1']],
+    ['no entry', '<p class="norm"/>', []],
+  ])('reads no footnote as an entry after a last annex with %s', async (_case, body, ids) => {
+    const footnotes =
+      '<hr class="separator-short"/><p class="footnote">(<a href="#src.E0001" id="E0001"><span class="superscript">1</span></a>)\u{a0}Regulation (EU) 2021/821 of the European Parliament and of the Council of 20 May 2021 (OJ L 206, 11.6.2021, p. 1).</p>';
+    const entries = await entriesOf({
+      LXI: annex('LXI', 'List of legal persons referred to in Article 5zz', body) + footnotes,
+    });
+    expect([...entries.keys()].filter((id) => id.startsWith('annex-lxi'))).toEqual(ids);
+  });
+
+  describe('a table of countries printed in an annex of parties', () => {
+    const claims = (...body: readonly string[]) =>
+      annex('LV', 'Legal persons, entities or bodies referred to Article 5aj', ...body);
+    const partA = line('Part A');
+    const partB = line('Part B: legal persons, entities or bodies referred to in Article 5aj(2).');
+    const plainList = line('1. Example Invest LLC');
+
+    it.each<[string, string, string, readonly string[]]>([
+      ['alone', claims(partA, partB, COUNTRY_TABLE), countryAnnex(), []],
+      [
+        'before a table of parties',
+        claims(partA, COUNTRY_TABLE, partB, listedInvest),
+        countryAnnex(),
+        ['annex-lv-b-example-invest-llc'],
+      ],
+      [
+        'after a table of parties',
+        claims(partA, listedInvest, partB, COUNTRY_TABLE),
+        countryAnnex(),
+        ['annex-lv-a-example-invest-llc'],
+      ],
+      [
+        'beside a plain list',
+        claims(partA, plainList, partB, COUNTRY_TABLE),
+        countryAnnex(),
+        ['annex-lv-a-1'],
+      ],
+      [
+        'under its own heading instead',
+        claims(partA, listedInvest, partB),
+        countryAnnex(COUNTRY_TABLE),
+        ['annex-lv-a-example-invest-llc'],
+      ],
+      [
+        'with its title and the heading in another case',
+        claims(partA, listedInvest, partB, COUNTRY_TABLE.replace('List of', 'LIST OF')),
+        countryAnnex(),
+        ['annex-lv-a-example-invest-llc'],
+      ],
+    ])('is no entry %s, and the parties are read', async (_case, LV, LVII, inAnnexLv) => {
+      const entries = await entriesOf({ LV, LVII });
+      const others = [...entries.keys()].filter(
+        (id) => !/^annex-(?:iv|xiv|xlii|xliv|xlv)-/.test(id),
+      );
+      expect(others).toEqual(inAnnexLv);
+      expect(JSON.stringify([...entries.values()])).not.toContain('Kyrgyzstan');
+    });
+
+    it('keeps a table of parties one of whose other titles is such a heading', async () => {
+      const heading = 'List of countries referred to in Article 5bc';
+      const entries = await entriesOf({
+        LV: claims(table(row('Name', heading), row('Example Invest LLC', 'Kyrgyzstan'))),
+        LVII: countryAnnex(),
+      });
+      expect(entries.get('annex-lv-example-invest-llc')?.payload.features).toEqual([
+        { type: heading, value: 'Kyrgyzstan' },
+      ]);
+    });
+  });
 });
 
 describe('entry IDs', () => {
@@ -789,7 +926,9 @@ describe('entry IDs', () => {
 
 describe('a text that is not the one expected', () => {
   const good = euText();
-  const { XLII } = REQUIRED_ANNEXES;
+  const { XIV, XLII } = REQUIRED_ANNEXES;
+  const PARTIES_5AJ = 'Legal persons, entities or bodies referred to in Article 5aj';
+  const PARTIES_5AK = 'Legal persons, entities or bodies referred to in Article 5ak';
   const swapped = (count: number, bad: number) =>
     vessels(
       ...Array.from({ length: count }, (_, at) =>
@@ -849,6 +988,57 @@ describe('a text that is not the one expected', () => {
       'lost the name column of a table',
       withAnnexes({ XLII: XLII.replace(line('Vessel name'), line('Vessel')) }),
       /Annex XLII has a table with no name column/,
+    ],
+    [
+      'lost the name column of a table of parties beside the annex of countries',
+      withAnnexes({
+        XIV: XIV.replace(line('Name of the legal person, entity or body'), line('Party')),
+        LVII: countryAnnex(),
+      }),
+      /Annex XIV has a table with no name column: Party \| Date of application/,
+    ],
+    [
+      'has a table of countries in an annex of parties, and no annex with that heading',
+      withAnnexes({ LV: annex('LV', PARTIES_5AJ, COUNTRY_TABLE), LVII: annex('LVII', '') }),
+      /Annex LV has a table with no name column: List of countries referred to in Article 5bc \|/,
+    ],
+    [
+      'has a table of countries in an annex of parties whose title is no heading word for word',
+      withAnnexes({
+        LV: annex('LV', PARTIES_5AJ, COUNTRY_TABLE.replace('5bc', '5bd')),
+        LVII: countryAnnex(),
+      }),
+      /Annex LV has a table with no name column: List of countries referred to in Article 5bd \|/,
+    ],
+    [
+      'lost the name column of a numbered table, whose first title is empty, beside an empty annex',
+      withAnnexes({
+        LV: annex('LV', PARTIES_5AJ, table(row('', 'Party'), row('1.', 'Example Invest LLC'))),
+        LVII: '<div><p class="title-annex-1">ANNEX LVII</p></div>',
+      }),
+      /Annex LV has a table with no name column: {2}\| Party/,
+    ],
+    ...['Name of the legal person, entity or body', 'Vessel name'].map(
+      (title): [string, string, RegExp] => [
+        `has a table with the column "${title}" in an annex that lists countries`,
+        withAnnexes({
+          LV: annex('LV', PARTIES_5AJ, line('Part A')),
+          LVII: countryAnnex(
+            COUNTRY_TABLE + table(row('', title, 'Date of application'), row('1.', 'Example', '')),
+          ),
+        }),
+        new RegExp(
+          `Annex LVII does not say that it lists parties, but has a table of them: {2}\\| ${title} \\|`,
+        ),
+      ],
+    ),
+    [
+      'has a table with no name column whose title is the heading of an annex of parties',
+      withAnnexes({
+        LV: annex('LV', PARTIES_5AJ, table(row(PARTIES_5AK, 'Date'), row('Example', '7.1.2027'))),
+        LVI: annex('LVI', PARTIES_5AK),
+      }),
+      /Annex LV has a table with no name column: Legal persons, entities or bodies referred to in Article 5ak \|/,
     ],
     [
       'has two columns of one title',
@@ -1005,6 +1195,18 @@ describe('the list once it is stored', () => {
           vessel('7.', ['Apar', '(formerly Feng Shou; Andromeda Star)'], '9402471'),
           vessel('189.', 'Koala', '9234642'),
         ),
+        LIV: annex(
+          'LIV',
+          'Legal persons, entities or bodies referred to in paragraph 1 of Article 5ai',
+          table(
+            row(
+              'Name of the legal person, entity or body',
+              'Date of application',
+              'Identifying information',
+            ),
+            row('LLC SYGMA.NOVOSIBIRSK', '18.12.2026', 'Registration No. (INN): 5408280603'),
+          ),
+        ),
       }),
     );
     await seeded.service.ingestDesignations(entries);
@@ -1030,6 +1232,8 @@ describe('the list once it is stored', () => {
     ['IMO 9234642', 'annex-xlii-189'],
     ['9402471', 'annex-xlii-7'],
     ['68085539', 'annex-iv-895'],
+    ['5408280603', 'annex-liv-llc-sygma-novosibirsk'],
+    ['INN 5408 280 603', 'annex-liv-llc-sygma-novosibirsk'],
   ])('finds %s by number', async (value, sourceEntryId) => {
     const hits = await seeded.service.screenIdentifier({ value, type: 'any', sources: ['eu_833'] });
     expect(hits.map((hit) => hit.sourceEntryId)).toEqual([sourceEntryId]);

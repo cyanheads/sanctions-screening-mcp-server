@@ -13,7 +13,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { clampPageLimit, pageLimitSchema } from '@/mcp-server/normalize-inputs.js';
 import { getScreeningService } from '@/services/screening/screening-service.js';
-import { earlierParserNotices, harvestNotices } from '@/services/screening/source-harvest.js';
+import {
+  earlierParserNotices,
+  harvestNotices,
+  regulationNotices,
+} from '@/services/screening/source-harvest.js';
 import { fold, tokenize } from '@/services/screening/text-matching.js';
 import { isOfacSource, SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import {
@@ -154,7 +158,7 @@ const RemovedNameSchema = RemovedEntrySchema.extend({
 
 export const screenNameTool = tool('sanctions_screen_name', {
   title: 'sanctions-screening-mcp-server: screen name',
-  description: `Screen a name (person, company, vessel, or aircraft) against every loaded list, with every alias they publish: ${LISTS_TEXT}. They restrict different things, so name the list with a hit. Each hit gives the list, the program, the designation date, and the listed name that matched. Strict mode (default) finds the same name (exact) and names holding every word of it (strong), with spellings of one legal form equal (Ltd and Limited). It then searches the lists that did not settle for approximate matches, scored by spelling: each list with no strict hit, or with hits only through the letters of a legal form (S.A. as SA), and the UK and UN lists for any name with a letter outside the Latin script. When an OFAC, EU, UK, UN, BIS, or State Department list did settle, only names accounting for every word of the query except legal forms and articles are kept, by spelling, sound, or initial; a hit on another list alone leaves those lists searched in full. A name in the Russian alphabet is also compared in Latin letters. fuzzySources names the lists searched for approximate matches. Fuzzy mode searches every selected list that way. Entries that OFAC has removed from its lists come back in ofacRemovals, apart from the hits, when they hold the same name or every word of it; a removal is not a clearance. Pass one name per call, without titles or job descriptions, since a strict match needs every word. Results are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.`,
+  description: `Screen a name (person, company, vessel, or aircraft) against every loaded list, with every alias they publish: ${LISTS_TEXT}. They restrict different things, so name the list with a hit. Each hit gives the list, the program, the designation date, and the listed name that matched. Strict mode (default) finds the same name (exact) and names holding every word of it (strong), with spellings of one legal form equal (Ltd and Limited). It then searches the lists that did not settle for approximate matches, scored by spelling: each list with no strict hit, or with hits only through the letters of a legal form (S.A. as SA), and the UK and UN lists for any name with a letter outside the Latin script. When an OFAC, EU, UK, UN, BIS, or State Department list did settle, only names accounting for every word of the query except legal forms and articles are kept, by spelling, sound, or initial, and, when a strict hit reads as a company, organizations whose whole name is inside the query (Sberbank for Sberbank of Russia), which can be other parties; a hit on another list alone leaves those lists searched in full and narrows only the rest. A name in the Russian alphabet is also compared in Latin letters. fuzzySources names the lists searched for approximate matches. Fuzzy mode searches every selected list that way. Entries that OFAC has removed from its lists come back in ofacRemovals, apart from the hits, when they hold the same name or every word of it; a removal is not a clearance. Pass one name per call, without titles or job descriptions, since a strict match needs every word. Results are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: a hit is a candidate to verify against the official source, and an empty result never means cleared.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { mode: 'matchMode', query: 'name', source: 'sources' },
   input: z.object({
@@ -174,7 +178,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
       .enum(['strict', 'fuzzy'])
       .default('strict')
       .describe(
-        'Strict (default) finds exact names, then names holding every word, with spellings of one legal form equal (Ltd and Limited). In this mode, lists without a settled match also get approximate matches, as the tool description explains. Fuzzy mode adds a scored similarity and sound pass over every selected list. A full fuzzy search can find an organization or untyped listing by its entire name or alias within a longer query when every name word matches exactly and at least one is distinctive.',
+        'Strict (default) finds exact names, then names holding every word, with spellings of one legal form equal (Ltd and Limited). In this mode, lists without a settled match also get approximate matches, as the tool description explains. Fuzzy mode adds a scored similarity and sound pass over every selected list. Either mode can find an organization or untyped listing by its entire name or alias within a longer query when every name word matches exactly and at least one is distinctive; the tool description says when strict mode does.',
       ),
     minScore: z
       .number()
@@ -206,7 +210,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
     hits: z
       .array(HitSchema)
       .describe(
-        'Potential matches appear in order of exact, strong, then approximate. When distinctive, broad, place, and common words mix, approximate hits favor a whole listed name matched exactly, more words first. It must include a distinctive word if present, else a broad word if present, otherwise an exact place, a shared legal form, or two or more words together in order. Next come three or more words paired by spelling (at least one exact), more first, then a whole name of two or more common or broad words together in order, excluding places. Then come more distinctive words, more rare words (distinctive or broad), more exact place words, and a whole name in order. For both distinctive and rare words, exact spellings beat near ones, then looser matches. Next come score, name words matched by spelling or sound (exact before loose), queryTokenCoverage, then fewer tokens matched by sound alone. At the same score, a name that shares only a two-letter acronym comes last beside a rare word. List and entry ID break remaining ties without implying relevance.',
+        'Potential matches appear in order of exact, strong, then approximate. In strict mode, once an OFAC, EU, UK, UN, BIS, or State Department list settled, approximate names accounting for the whole query come before organizations named by a part of it. Then, when distinctive, broad, place, and common words mix, approximate hits favor a whole listed name matched exactly, more words first. It must include a distinctive word if present, else a broad word if present, otherwise an exact place, a shared legal form, or two or more words together in order. Next come three or more words paired by spelling (at least one exact), more first; an organization whose whole name covers under half the query and misses a distinctive word of it stands here, just below the names that spell every word. Then comes a whole name of two or more common or broad words together in order, excluding places. Then come more distinctive words, more rare words (distinctive or broad), more exact place words, and a whole name in order. For both distinctive and rare words, exact spellings beat near ones, then looser matches. Next come score, name words matched by spelling or sound (exact before loose), queryTokenCoverage, then fewer tokens matched by sound alone. At the same score, a name that shares only a two-letter acronym comes last beside a rare word. List and entry ID break remaining ties without implying relevance.',
       ),
     ofacRemovals: z
       .array(RemovedNameSchema)
@@ -230,7 +234,9 @@ export const screenNameTool = tool('sanctions_screen_name', {
     fuzzySources: z
       .array(SOURCE_ENUM)
       .optional()
-      .describe('The lists searched for approximate matches, in list order; absent when none was.'),
+      .describe(
+        'The lists searched for approximate matches, in list order; absent when none was. A list with no records can appear here, and notice then says that nothing was searched on it.',
+      ),
     totalCount: z.number().describe('Number of potential matches returned in this page.'),
     totalAvailable: z
       .number()
@@ -374,6 +380,7 @@ export const screenNameTool = tool('sanctions_screen_name', {
     const shown = new Set(result.hits.map((hit) => hit.source));
     notices.push(
       ...harvestNotices(harvestStates),
+      ...regulationNotices(harvestStates, input.offset === 0),
       ...earlierParserNotices(
         harvestStates.filter((state) => shown.has(state.code)),
         'names',

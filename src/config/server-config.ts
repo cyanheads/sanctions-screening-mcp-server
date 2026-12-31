@@ -35,6 +35,8 @@ export const DEFAULT_SOURCE_URLS = {
   euPublicationsBase: 'https://publications.europa.eu',
   caSanctions:
     'https://www.international.gc.ca/world-monde/assets/office_docs/international_relations-relations_internationales/sanctions/sema-lmes.xml',
+  caTerror:
+    'https://raw.githubusercontent.com/justicecanada/laws-lois-xml/main/eng/regulations/SOR-2002-284.xml',
   dhsUflpa: 'https://www.dhs.gov/uflpa-entity-list',
   dod1260h:
     'https://www.federalregister.gov/api/v1/documents.json?conditions%5Bterm%5D=%22Chinese%20military%20companies%22&conditions%5Btype%5D%5B%5D=NOTICE&order=newest&per_page=100&fields%5B%5D=document_number&fields%5B%5D=title&fields%5B%5D=action&fields%5B%5D=publication_date&fields%5B%5D=full_text_xml_url',
@@ -115,12 +117,18 @@ const ServerConfigSchema = z.object({
     .string()
     .default(DEFAULT_SOURCE_URLS.euPublicationsBase)
     .describe(
-      'Base URL of the EU Publications Office, which serves the consolidated text of Regulation 833/2014.',
+      'Base URL of the EU Publications Office, which serves the consolidated text of Regulation 833/2014 and names the EU sanctions regulations newer than the eu list.',
     ),
   caSanctionsUrl: z
     .string()
     .default(DEFAULT_SOURCE_URLS.caSanctions)
     .describe('Consolidated Canadian Autonomous Sanctions List XML URL.'),
+  caTerrorUrl: z
+    .string()
+    .default(DEFAULT_SOURCE_URLS.caTerror)
+    .describe(
+      'XML URL of the Canadian regulations that list terrorist entities under the Criminal Code (SOR/2002-284).',
+    ),
   dhsUflpaUrl: z
     .string()
     .default(DEFAULT_SOURCE_URLS.dhsUflpa)
@@ -163,6 +171,7 @@ export function getServerConfig(): ServerConfig {
     cslUrl: 'CSL_URL',
     euPublicationsBaseUrl: 'EU_PUBLICATIONS_BASE_URL',
     caSanctionsUrl: 'CA_SANCTIONS_URL',
+    caTerrorUrl: 'CA_TERROR_URL',
     dhsUflpaUrl: 'DHS_UFLPA_URL',
     dod1260hUrl: 'DOD_1260H_URL',
     fincenSmUrl: 'FINCEN_SM_URL',

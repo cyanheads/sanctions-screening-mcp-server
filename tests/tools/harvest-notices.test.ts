@@ -19,20 +19,26 @@ import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.too
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { screenNameTool } from '@/mcp-server/tools/definitions/screen-name.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
+import type { RegulationCheck } from '@/services/screening/eu-regulations.js';
 import { FIXTURE_DESIGNATIONS } from '@/services/screening/fixtures.js';
 import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
+import { COUNTED, checkOf } from '../services/_eu-regulations.js';
 import {
+  checkedOn,
   DAY_1,
   DAY_2,
+  EU_NEWER,
   EU_UNREAD,
   failed,
   harvested,
   OFAC_UNREAD,
   recordAsV080,
   recordRun,
+  stampParserV1,
   storeOnEach,
   UK_UNREAD,
   UN_UNREAD,
+  V095_UNREAD,
 } from '../services/_harvests.js';
 import {
   emptyGlobalService,
@@ -189,24 +195,27 @@ describe('a first load that did not finish every list', () => {
     ]);
   }
 
-  it.each(['eu_833', 'ca', 'dhs_uflpa', 'dod_1260h', 'fincen_sm', 'mdb_debarred'] as const)(
-    'answers without %s, and says that it was not searched',
-    async (missed) => {
-      await firstLoadWithout(missed);
-      const result = await runToolContract(screenNameTool, { name: 'Fictional uk Party' });
-      expect(result.structuredContent).toMatchObject({
-        hits: expect.arrayContaining([expect.objectContaining({ source: 'uk' })]),
-      });
-      expect(noticeOf(result)).toContain(
-        `${missed} has no stored entries, so it was not searched.`,
-      );
-      const { sanctionsReady, sanctionsAsOf, coverageNotice } = (
-        await runToolContract(listSourcesTool, {})
-      ).structuredContent as Record<string, unknown>;
-      expect({ sanctionsReady, sanctionsAsOf }).toEqual({ sanctionsReady: true });
-      expect(coverageNotice).toContain(`No records are loaded for ${missed}`);
-    },
-  );
+  it.each([
+    'eu_833',
+    'ca',
+    'ca_terror',
+    'dhs_uflpa',
+    'dod_1260h',
+    'fincen_sm',
+    'mdb_debarred',
+  ] as const)('answers without %s, and says that it was not searched', async (missed) => {
+    await firstLoadWithout(missed);
+    const result = await runToolContract(screenNameTool, { name: 'Fictional uk Party' });
+    expect(result.structuredContent).toMatchObject({
+      hits: expect.arrayContaining([expect.objectContaining({ source: 'uk' })]),
+    });
+    expect(noticeOf(result)).toContain(`${missed} has no stored entries, so it was not searched.`);
+    const { sanctionsReady, sanctionsAsOf, coverageNotice } = (
+      await runToolContract(listSourcesTool, {})
+    ).structuredContent as Record<string, unknown>;
+    expect({ sanctionsReady, sanctionsAsOf }).toEqual({ sanctionsReady: true });
+    expect(coverageNotice).toContain(`No records are loaded for ${missed}`);
+  });
 
   it.each(['ofac_sdn', 'un', 'bis_el'] as const)('stays not ready without %s', async (missed) => {
     await firstLoadWithout(missed);
@@ -285,6 +294,127 @@ describe('the harvest notice beside the others', () => {
   });
 });
 
+describe('EU regulations newer than the eu file', () => {
+  /** {@link currentMirror}, its `eu` file dated 16 December, with what a look-up recorded beside it. */
+  async function mirrorWithCheck(check?: RegulationCheck): Promise<SeededService['service']> {
+    const service = await currentMirror();
+    await recordRun(service, DAY_2, 'complete', checkedOn(DAY_2, check));
+    return service;
+  }
+
+  it.each(CALLS)('are counted once in the notice of %s', async (_name, call) => {
+    await mirrorWithCheck(checkOf());
+    expect(noticeOf(await call())?.split(EU_NEWER)).toHaveLength(2);
+  });
+
+  it('are left out of a later page, and where eu was not covered', async () => {
+    await mirrorWithCheck(checkOf());
+    const later = [
+      await runToolContract(screenNameTool, { name: 'Katarina Beispiel', offset: 1 }),
+      await runToolContract(listDesignationsTool, { offset: 1, limit: 1 }),
+    ];
+    const first = await runToolContract(traceOwnershipTool, {
+      lei: LEI,
+      screenNodes: true,
+      limit: 1,
+    });
+    expect(noticeOf(first)).toContain(EU_NEWER);
+    const { nextCursor } = first.structuredContent as { nextCursor?: string };
+    expect(nextCursor).toBeDefined();
+    later.push(
+      await runToolContract(traceOwnershipTool, {
+        lei: LEI,
+        screenNodes: true,
+        limit: 1,
+        cursor: nextCursor ?? '',
+      }),
+    );
+    const uncovered = [
+      await runToolContract(screenNameTool, { name: 'Katarina Beispiel', sources: ['uk'] }),
+      await runToolContract(screenIdentifierTool, { value: 'X1234567', sources: ['ofac_sdn'] }),
+      await runToolContract(listDesignationsTool, { sources: ['eu_833'] }),
+      await runToolContract(getDesignationTool, { source: 'uk', entryId: 'FX-4004' }),
+      await runToolContract(traceOwnershipTool, { lei: LEI }),
+    ];
+    for (const result of [...later, ...uncovered]) {
+      expect(result.isError, textOf(result)).toBeFalsy();
+      expect(noticeOf(result) ?? '').not.toContain('sanctions regulation');
+    }
+  });
+
+  it('are in the resource’s notice and in the message of a missed eu lookup, on eu alone', async () => {
+    await mirrorWithCheck(checkOf());
+    expect(await readDesignation('eu', 'FX-3003')).toMatchObject({ notice: EU_NEWER });
+    const missed = 'designation with entry ID, reference number, or UN reference number "NOPE".';
+    await expect(readDesignation('eu', 'NOPE')).rejects.toMatchObject({
+      message: `No eu ${missed} ${EU_NEWER}`,
+    });
+    const wire = await runToolContract(getDesignationTool, { source: 'eu', entryId: 'NOPE' });
+    expect((wire.structuredContent as { error: { message: string } }).error.message).toBe(
+      `No eu ${missed} ${EU_NEWER}`,
+    );
+    await expect(readDesignation('uk', 'NOPE')).rejects.toMatchObject({
+      message: `No uk ${missed}`,
+    });
+  });
+
+  describe('on sanctions_list_sources', () => {
+    const LABEL = 'EU sanctions regulations published after this document:';
+    async function euRow() {
+      const result = await runToolContract(listSourcesTool, {});
+      const { sources } = result.structuredContent as {
+        sources: { code: string; newerRegulations?: unknown }[];
+      };
+      expect(sources.filter((row) => row.newerRegulations).map((row) => row.code)).toEqual(
+        sources.find((row) => row.code === 'eu')?.newerRegulations ? ['eu'] : [],
+      );
+      const lines = textOf(result).split('\n');
+      return {
+        newer: sources.find((row) => row.code === 'eu')?.newerRegulations,
+        said: lines.filter((line) => line.includes(LABEL)),
+      };
+    }
+
+    it('names each one with its day and link, and when they were looked up', async () => {
+      await mirrorWithCheck(checkOf(COUNTED.slice(1, 3)));
+      expect(await euRow()).toEqual({
+        newer: {
+          checkedAt: '2026-12-31T04:02:00.000Z',
+          regulations: [
+            {
+              number: '2026/2829',
+              publishedOn: '2026-12-17',
+              url: 'https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32026R2829',
+            },
+            {
+              number: '2026/2836',
+              publishedOn: '2026-12-21',
+              url: 'https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32026R2836',
+            },
+          ],
+        },
+        said: [
+          `**${LABEL}** at least 2, last looked up 2026-12-31T04:02:00.000Z: [2026/2829](<https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32026R2829>) (2026-12-17), [2026/2836](<https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32026R2836>) (2026-12-21)`,
+        ],
+      });
+    });
+
+    it('tells none found from a look-up that never finished', async () => {
+      await mirrorWithCheck(checkOf([]));
+      expect(await euRow()).toEqual({
+        newer: { checkedAt: '2026-12-31T04:02:00.000Z', regulations: [] },
+        said: [`**${LABEL}** none found, last looked up 2026-12-31T04:02:00.000Z`],
+      });
+      await seeded?.cleanup();
+      await mirrorWithCheck();
+      expect(await euRow()).toEqual({
+        newer: undefined,
+        said: [`**${LABEL}** unknown, no look-up for them has finished`],
+      });
+    });
+  });
+});
+
 describe('an empty identifier screen', () => {
   it('says no stored designation matched, in the notice and in the content heading', async () => {
     await currentMirror();
@@ -359,7 +489,7 @@ describe('what a result over an OFAC list says of the removal records (#143)', (
   const EMPTY_NAME =
     'No potential match for "Zzqxwv Qqpzm" across the selected lists (mode: fuzzy). This is NOT a clearance — the entity may be listed under a name variant the mirror does not index, or under a transliteration. Try a broader name, or verify directly against the official source.';
   const EMPTY_IDENTIFIER =
-    'No stored designation on the selected lists publishes an identifier matching "ZZ99887766" (type: any). This is NOT a clearance — a list may print the identifier only in free-text remarks, bundle it with other numbers in one field, or file it under another label. Screen the holder\'s name with sanctions_screen_name, or verify directly against the official source.';
+    'No stored designation on the selected lists publishes an identifier matching "ZZ99887766" (type: any). This is NOT a clearance — a list may print the identifier only in free-text remarks or notes, bundle it with other numbers in one field, or file it under another label. Screen the holder\'s name with sanctions_screen_name, or verify directly against the official source.';
 
   type State = 'behind' | 'current' | 'not loaded' | 'unread' | 'unread and behind';
 
@@ -543,7 +673,7 @@ describe('a list an earlier release harvested', () => {
       uk: UK_UNREAD,
       un: UN_UNREAD,
       ofac_sdn:
-        'ofac_sdn was last harvested by an earlier version of this server, so document validity may be missing from its entries until its next successful refresh.',
+        'ofac_sdn was last harvested by an earlier version of this server, so document validity, notes on identifiers, and remarks may be missing from its entries until its next successful refresh.',
       bis_el: undefined,
     };
     for (const [source, entryId] of [
@@ -561,7 +691,7 @@ describe('a list an earlier release harvested', () => {
       );
     }
 
-    const identifiers = `${OFAC_UNREAD} ${EU_UNREAD}`;
+    const identifiers = `${OFAC_UNREAD} ${EU_UNREAD} ${UK_UNREAD} ${UN_UNREAD}`;
     expect(
       noticeOf(await runToolContract(screenIdentifierTool, { value: 'X1234567' })),
       'identifier hit',
@@ -604,10 +734,66 @@ describe('a list an earlier release harvested', () => {
     const others = [
       await runToolContract(screenNameTool, { name: 'Katarina Beispiel' }),
       await runToolContract(listDesignationsTool, {}),
-      await runToolContract(screenIdentifierTool, { value: '1234567', sources: ['uk', 'un'] }),
       await runToolContract(traceOwnershipTool, { lei: LEI }),
     ];
     expect(others.map(noticeOf)).toEqual(others.map(() => undefined));
+    // A list whose identifiers gained nothing is not named to a lookup over it alone.
+    const lookup = await runToolContract(screenIdentifierTool, {
+      value: '1234567',
+      sources: ['bis_el'],
+    });
+    expect(noticeOf(lookup)).not.toContain('earlier version');
+  });
+
+  it('is named by 0.9.5 harvests on identifiers and whole records, and never on a name screen', async () => {
+    const service = await currentMirror();
+    stampParserV1((await service.designations.raw()) as SqliteHandle);
+    const { ofac, uk, un } = V095_UNREAD;
+    const everyList = `${ofac} ${uk} ${un}`;
+    const shown = async (call: Promise<Result>) => noticeOf(await call);
+
+    expect(await shown(runToolContract(screenIdentifierTool, { value: 'X1234567' }))).toBe(
+      everyList,
+    );
+    expect(await shown(runToolContract(getEntityTool, { lei: LEI }))).toBe(everyList);
+    expect(await shown(runToolContract(traceOwnershipTool, { lei: LEI, screenNodes: true }))).toBe(
+      everyList,
+    );
+    for (const [source, entryId, unread] of [
+      ['uk', 'FX-4004', uk],
+      ['un', 'FX-6006', un],
+      ['eu', 'FX-3003', undefined],
+    ] as const) {
+      expect(await shown(runToolContract(getDesignationTool, { source, entryId })), source).toBe(
+        unread,
+      );
+      expect(((await readDesignation(source, entryId)) as { notice?: string }).notice, source).toBe(
+        unread,
+      );
+      const name = (await service.getDesignation(source, entryId))?.primaryName ?? '';
+      expect(
+        await shown(runToolContract(screenNameTool, { name, sources: [source] })),
+        `${source} name screen`,
+      ).toBeUndefined();
+    }
+  });
+
+  it('is named on a listing only where the page shows identifiers', async () => {
+    const service = await currentMirror();
+    stampParserV1((await service.designations.raw()) as SqliteHandle);
+    const listing = async (input: object) =>
+      noticeOf(await runToolContract(listDesignationsTool, input));
+    const uk = { sources: ['uk'], identifierType: 'imo' };
+
+    expect(await listing({ ...uk, includeIdentifiers: true })).toBe(V095_UNREAD.uk);
+    expect(await listing(uk)).toBeUndefined();
+    expect(await listing({ ...uk, includeIdentifiers: false })).toBeUndefined();
+    expect(await listing({ ...uk, sources: ['eu'], includeIdentifiers: true })).not.toContain(
+      'earlier version',
+    );
+    expect(await listing({ ...uk, includeIdentifiers: true, offset: 9 })).not.toContain(
+      'earlier version',
+    );
   });
 
   it('follows the harvest notice for the same list', async () => {

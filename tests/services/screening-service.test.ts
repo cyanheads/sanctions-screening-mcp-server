@@ -311,6 +311,32 @@ describe('screenName — legal-form spellings (issue #90)', () => {
     ]);
   });
 
+  it.each([
+    'eu_833',
+    'ca',
+    'ca_terror',
+    'dhs_uflpa',
+    'dod_1260h',
+    'fincen_sm',
+    'mdb_debarred',
+  ] as const)('narrows no search of the other lists for a strict hit on %s alone', async (code) => {
+    // The OFAC and UK names have another last word, which only a full search allows.
+    await svc.ingestDesignations([
+      withAliases(code, 'HSM-1', 'Harakat Shabaab Quorvane', []),
+      withAliases('ofac_sdn', 'HSM-2', 'Harakat Shabaab Zimbrel', []),
+      withAliases('uk', 'HSM-3', 'Harakat Shabaab Zimbrel', []),
+    ]);
+    const res = await svc.screenName(
+      { ...screenDefaults, query: 'Harakat Shabaab Quorvane', sources: [] },
+      ctx,
+    );
+    expect(rows(res.hits)).toEqual([
+      `${code}:HSM-1 exact Harakat Shabaab Quorvane`,
+      'ofac_sdn:HSM-2 approximate Harakat Shabaab Zimbrel',
+      'uk:HSM-3 approximate Harakat Shabaab Zimbrel',
+    ]);
+  });
+
   it('groups an OFAC party whose two records spell the form differently into one hit naming both lists', async () => {
     await svc.ingestDesignations([
       withAliases('ofac_sdn', 'MER-1', 'MERIDIAN TRADE HOLDINGS LIMITED', []),
@@ -726,6 +752,8 @@ describe('screenName — legal forms spelled letter by letter (issue #111)', () 
       'eu:SYN-112 exact Seymeh Marine S.A.L.',
       'uk:SYN-113 approximate Seymeh Marine',
       'un:SYN-114 approximate Seymeh Marine',
+      // Another company's whole name inside the query, below the names that hold all of it.
+      'ofac_sdn:24678 approximate SEYMEH S.R.L.',
     ]);
   });
 
@@ -1252,7 +1280,13 @@ describe('screenName — a legal form in words in the completion beside a strict
       'uk:SYN-OHG',
     ]);
     expect(await ids('OHG Orlanda B.V.')).toEqual(['eu:SYN-SCO', 'uk:SYN-OHG', 'uk:SYN-SC']);
-    expect(await ids('M & S Orlanda S.A.')).toEqual(['eu:SYN-SCO', 'uk:SYN-MS']);
+    expect(await ids('M & S Orlanda S.A.')).toEqual([
+      'eu:SYN-SCO',
+      'uk:SYN-MS',
+      // Neither has a word for `M & S`, but each is a company's whole name inside the query.
+      'uk:SYN-OHG',
+      'uk:SYN-SC',
+    ]);
   });
 
   it('completes no name on an article when every other word is the form (characterization)', async () => {
@@ -2060,6 +2094,8 @@ describe('screenIdentifier — IMO company numbers', () => {
     ['', 'in_progress'],
     ['v1:', 'complete'],
     ['v1:', 'in_progress'],
+    ['v2:', 'complete'],
+    ['v2:', 'in_progress'],
   ] as const)(
     'rebuilds an identifier index stamped %j on reopen while sync is %s',
     async (version, status) => {
@@ -2089,7 +2125,7 @@ describe('screenIdentifier — IMO company numbers', () => {
           reopenedHandle
             .prepare('SELECT stamp FROM designation_identifier_stamp WHERE id = 1')
             .get(),
-        ).toEqual({ stamp: `v2:${state.startedAt ?? ''}|${state.completedAt ?? ''}` });
+        ).toEqual({ stamp: `v3:${state.startedAt ?? ''}|${state.completedAt ?? ''}` });
       } finally {
         await reopened.close();
       }
@@ -3740,6 +3776,7 @@ describe('per-list strict→fuzzy completion (issue #59)', () => {
         'state_acn',
         'eu_833',
         'ca',
+        'ca_terror',
         'dhs_uflpa',
         'dod_1260h',
         'fincen_sm',
@@ -3823,12 +3860,196 @@ describe('per-list strict→fuzzy completion (issue #59)', () => {
       'state_acn',
       'eu_833',
       'ca',
+      'ca_terror',
       'dhs_uflpa',
       'dod_1260h',
       'fincen_sm',
       'mdb_debarred',
     ]);
     expect(ids(res.hits)).toEqual(['ofac_sdn:GRP-59', 'eu:POU-1', 'uk:PUT-UK']);
+  });
+});
+
+describe('a completion keeps a company whose whole name is in the query', () => {
+  const FULL = 'Malek Ashtar University of Defense Technology';
+  const SHORT = 'Malek Ashtar University';
+  const screen = (
+    query: string,
+    extra: Partial<Parameters<ScreeningService['screenName']>[0]> = {},
+  ) => svc.screenName({ ...screenDefaults, query, limit: 100, ...extra }, ctx);
+  /** `source:id matchType covered/total matchedName`, the coverage of approximate hits alone. */
+  const rows = (hits: readonly ScreeningHit[]) =>
+    hits.map(
+      ({ designationId, matchType, matchedName, queryTokenCoverage: seen }) =>
+        `${designationId} ${matchType}${seen ? ` ${seen.covered}/${seen.total}` : ''} ${matchedName}`,
+    );
+
+  beforeEach(async () => {
+    await svc.ingestDesignations([
+      listed('ofac_sdn', '13152', FULL, 'organization'),
+      // On a list with a strict hit of its own.
+      listed('ofac_sdn', 'OWN-1', SHORT, 'organization'),
+      listed('uk', 'INU0244', 'Malek ashtar University of Defence Technology', 'organization'),
+      listed('eu', '5286', SHORT, 'organization'),
+      listed('un', '110364', 'MALEK ASHTAR UNIVERSITY', 'organization'),
+      listed('ca', 'iran-1', SHORT, 'unknown'),
+      // A word of its own the query lacks, a misspelled one, and other kinds of party.
+      listed('eu', 'OUT-1', 'Malek Ashtar Shipping', 'organization'),
+      listed('eu', 'OUT-2', 'Malekk Ashtar', 'organization'),
+      listed('eu', 'OUT-3', SHORT, 'person'),
+      listed('eu', 'OUT-4', SHORT, 'vessel'),
+      listed('eu', 'OUT-5', SHORT, 'aircraft'),
+    ]);
+  });
+
+  it('after the names that account for the whole query', async () => {
+    const res = await screen(FULL);
+    expect(rows(res.hits)).toEqual([
+      `ofac_sdn:13152 exact ${FULL}`,
+      'uk:INU0244 approximate 6/6 Malek ashtar University of Defence Technology',
+      `eu:5286 approximate 3/6 ${SHORT}`,
+      'un:110364 approximate 3/6 MALEK ASHTAR UNIVERSITY',
+      `ca:iran-1 approximate 3/6 ${SHORT}`,
+    ]);
+    expect(res).toMatchObject({
+      modeUsed: 'strict',
+      fuzzyFallbackTriggered: false,
+      totalAvailable: 5,
+      totalAvailableBasis: 'lower_bound',
+      fuzzySources: SOURCE_CODES.filter((code) => code !== 'ofac_sdn'),
+    });
+    // Paged one by one, the same five in the same order, and nothing past them.
+    const paged: string[] = [];
+    for (let offset = 0; offset < 6; offset++) {
+      paged.push(...rows((await screen(FULL, { limit: 1, offset })).hits));
+    }
+    expect(paged).toEqual(rows(res.hits));
+  });
+
+  it('shows, of a listing with both, the name that accounts for the whole query', async () => {
+    const both = 'Malek Ashtar University of Defence Technologie';
+    await svc.ingestDesignations([withAliases('bis_el', 'BOTH-1', SHORT, [both])]);
+    const res = await screen(FULL, { sources: ['ofac_sdn', 'bis_el'] });
+    expect(rows(res.hits)).toEqual([
+      `ofac_sdn:13152 exact ${FULL}`,
+      `bis_el:BOTH-1 approximate 6/6 ${both}`,
+    ]);
+  });
+
+  it('of an untyped listing, whatever its reading as a person’s name holds', async () => {
+    await svc.ingestDesignations([
+      listed('ofac_sdn', 'AST-1', 'Zelvan, a. s.', 'organization'),
+      // As a person's name it holds one of the two initials, which ranks above its reading
+      // as a company's and leaves the query unaccounted for.
+      listed('bis_el', 'AST-2', 'Zelvam Aviation', 'unknown'),
+      // As a person's it lacks the word `Rostok`, as a company's it is a whole name.
+      listed('bis_el', 'AST-3', 'Zelvan', 'unknown'),
+    ]);
+    expect(rows((await screen('Zelvan, a. s.')).hits)).toEqual([
+      'ofac_sdn:AST-1 exact Zelvan, a. s.',
+      'bis_el:AST-3 approximate 1/3 Zelvan',
+    ]);
+  });
+
+  it('beside a strict hit on an untyped listing too', async () => {
+    await svc.ingestDesignations([listed('bis_dpl', 'UNT-1', FULL, 'unknown')]);
+    const res = await screen(FULL, { sources: ['bis_dpl', 'eu'] });
+    expect(rows(res.hits)).toEqual([
+      `bis_dpl:UNT-1 exact ${FULL}`,
+      `eu:5286 approximate 3/6 ${SHORT}`,
+    ]);
+  });
+
+  it('beside an untyped hit only when its name or the query reads as a company’s', async () => {
+    await svc.ingestDesignations([
+      // Lists that type no party print people and companies alike.
+      listed('bis_dpl', 'WHO-1', 'Orlan B. Pridmore-Zelvan', 'unknown'),
+      listed('state_dtc', 'WHO-2', 'Orlan Tavish Zelvan', 'unknown'),
+      listed('uk', 'ZEL-1', 'LLC Zelvan', 'organization'),
+    ]);
+    const untyped = { sources: ['bis_dpl', 'state_dtc', 'uk'] as SourceCode[] };
+    expect(rows((await screen('Orlan Zelvan', untyped)).hits)).toEqual([
+      'bis_dpl:WHO-1 strong Orlan B. Pridmore-Zelvan',
+      'state_dtc:WHO-2 strong Orlan Tavish Zelvan',
+    ]);
+    // A legal form in the listed name shows a company, whether or not the query has it.
+    await svc.ingestDesignations([
+      listed('bis_dpl', 'WHO-3', 'Orlan Zelvan Rostok Ltd', 'unknown'),
+    ]);
+    expect(rows((await screen('Zelvan Rostok', untyped)).hits)).toEqual([
+      'bis_dpl:WHO-3 strong Orlan Zelvan Rostok Ltd',
+      'uk:ZEL-1 approximate 1/2 LLC Zelvan',
+    ]);
+    // So does a word that three companies and fewer people have.
+    await svc.ingestDesignations([
+      listed('state_dtc', 'WHO-4', 'Zelvan Marine', 'unknown'),
+      listed('eu', 'MAR-1', 'Osprey Marine', 'organization'),
+      listed('eu', 'MAR-2', 'Heron Marine', 'organization'),
+    ]);
+    const marine = { sources: ['state_dtc', 'uk'] as SourceCode[] };
+    expect(rows((await screen('Zelvan Marine', marine)).hits)).toEqual([
+      'state_dtc:WHO-4 exact Zelvan Marine',
+    ]);
+    await svc.ingestDesignations([listed('eu', 'MAR-3', 'Petrel Marine', 'organization')]);
+    expect(rows((await screen('Zelvan Marine', marine)).hits)).toEqual([
+      'state_dtc:WHO-4 exact Zelvan Marine',
+      'uk:ZEL-1 approximate 1/2 LLC Zelvan',
+    ]);
+  });
+
+  it.each(['person', 'vessel', 'aircraft'] as const)(
+    'and none beside a strict hit on a %s alone, or under that filter',
+    async (entityType) => {
+      await svc.ingestDesignations([
+        listed('uk', 'PARTY-1', 'Yafi Zelvan Rostok', entityType),
+        listed('eu', 'YAFI-1', 'YAFI JSC', 'organization'),
+      ]);
+      const name = 'Yafi Zelvan Rostok';
+      expect(rows((await screen(name)).hits)).toEqual([`uk:PARTY-1 exact ${name}`]);
+      // A company of that name starts it, but not in a search for another kind of party.
+      await svc.ingestDesignations([listed('un', 'PARTY-2', name, 'organization')]);
+      expect(rows((await screen(name)).hits)).toEqual([
+        `uk:PARTY-1 exact ${name}`,
+        `un:PARTY-2 exact ${name}`,
+        'eu:YAFI-1 approximate 1/3 YAFI JSC',
+      ]);
+      expect(rows((await screen(name, { entityType })).hits)).toEqual([`uk:PARTY-1 exact ${name}`]);
+    },
+  );
+
+  it('in the order of a fuzzy search when no list a screen needs settled', async () => {
+    await svc.ingestDesignations([
+      listed('ca', 'MGE-1', 'Zelvan Gems Rostok (ZGR)', 'organization'),
+      listed('ofac_sdn', 'MGE-2', 'Zelvan Gems Rostok', 'organization'),
+      listed('eu_833', 'MGE-3', 'Zelvan Gems', 'unknown'),
+      listed('uk', 'MGE-4', 'Zelvann Gems Rostok (ZGR)', 'organization'),
+    ]);
+    const res = await screen('Zelvan Gems Rostok (ZGR)');
+    // `uk` holds every word and `ofac_sdn` three, and both score 1: identity decides
+    // nothing here, the count of matched words does.
+    const fuzzy = await screen('Zelvan Gems Rostok (ZGR)', { matchMode: 'fuzzy' });
+    expect(rows(res.hits)).toEqual(rows(fuzzy.hits));
+    expect(rows(res.hits)).toEqual([
+      'ca:MGE-1 exact Zelvan Gems Rostok (ZGR)',
+      'uk:MGE-4 approximate 4/4 Zelvann Gems Rostok (ZGR)',
+      'ofac_sdn:MGE-2 approximate 3/4 Zelvan Gems Rostok',
+      'eu_833:MGE-3 approximate 2/4 Zelvan Gems',
+    ]);
+  });
+
+  it('never on a list with a strict hit, though the completion searches it', async () => {
+    // A letter of another script leaves `uk` searched whatever strict found there.
+    await svc.ingestDesignations([
+      listed('uk', 'NAT-1', 'Зелван Росток Маринск', 'organization'),
+      listed('uk', 'NAT-2', 'ООО Зелван', 'organization'),
+      listed('un', 'NAT-3', 'ООО Зелван', 'organization'),
+    ]);
+    const res = await screen('Зелван Росток Маринск');
+    expect(res.fuzzySources).toContain('uk');
+    expect(rows(res.hits)).toEqual([
+      'uk:NAT-1 exact Зелван Росток Маринск',
+      'un:NAT-3 approximate 1/3 ООО Зелван',
+    ]);
   });
 });
 

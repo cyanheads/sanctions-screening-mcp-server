@@ -64,6 +64,62 @@ async function lookUp(value: string, type: IdentifierCategory | 'any' = 'any') {
   );
 }
 
+describe('a note a list prints on an identifier', () => {
+  const PASSPORT: IdentifierRecord = { type: 'Passport', value: 'D0009871' };
+  const EXPIRED = 'Expires on 27 January 2024.';
+  const BOOKLET = 'Booklet A2310071.';
+
+  /** Each designation the lookup reaches, with its matched identifiers whole. */
+  async function matchedOf(value: string) {
+    const hits = await svc.screenIdentifier({ value, type: 'any', sources: [...SOURCE_CODES] });
+    return Object.fromEntries(
+      hits.map((hit) => [`${hit.source}:${hit.sourceEntryId}`, hit.matchedIdentifiers]),
+    );
+  }
+
+  it('comes back with the identifier that matched, and only with that one', async () => {
+    await svc.ingestDesignations([
+      publishing('uk:N-1', 'person', 'Alder Finch', [
+        { ...PASSPORT, note: EXPIRED },
+        { type: 'Passport', value: 'D0009872' },
+      ]),
+    ]);
+    expect(await matchedOf('D0009871')).toEqual({ 'uk:N-1': [{ ...PASSPORT, note: EXPIRED }] });
+    expect(await matchedOf('D0009872')).toEqual({
+      'uk:N-1': [{ type: 'Passport', value: 'D0009872' }],
+    });
+  });
+
+  it('never decides which designation matches, or under which category', async () => {
+    await svc.ingestDesignations([
+      publishing('uk:N-2', 'person', 'Birch Heron', [
+        { ...PASSPORT, note: 'Previous passport A2310071.' },
+      ]),
+    ]);
+    expect(await matchedOf('A2310071')).toEqual({});
+    expect(await lookUp('D0009871', 'passport')).toEqual({ 'uk:N-2': ['D0009871'] });
+    expect(await lookUp('D0009871', 'national_id')).toEqual({});
+  });
+
+  it('makes one number with two notes two identifiers', async () => {
+    const noted: IdentifierRecord[] = [
+      { ...PASSPORT, note: EXPIRED },
+      { ...PASSPORT, note: BOOKLET },
+    ];
+    await svc.ingestDesignations([publishing('uk:N-3', 'person', 'Cedar Wren', noted)]);
+    expect(await matchedOf('D0009871')).toEqual({ 'uk:N-3': noted });
+  });
+
+  it("survives the merge of an OFAC party's two records, an equal one listed once", async () => {
+    const noted: IdentifierRecord = { ...PASSPORT, note: 'Expired' };
+    await svc.ingestDesignations([
+      publishing('ofac_sdn:N-4', 'person', 'Dogwood Lark', [noted]),
+      publishing('ofac_consolidated:N-4', 'person', 'Dogwood Lark', [noted, PASSPORT]),
+    ]);
+    expect(await matchedOf('D0009871')).toEqual({ 'ofac_sdn:N-4': [noted, PASSPORT] });
+  });
+});
+
 describe('personal identity numbers under local labels', () => {
   /** Two Turkish companies and a Romanian one hold their company number under a personal-ID label. */
   const ROMANIAN = publishing('ofac_sdn:54874', 'organization', 'NEST WISE TRADING S.R.L.', [

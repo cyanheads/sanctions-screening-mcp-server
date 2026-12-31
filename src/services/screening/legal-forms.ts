@@ -238,11 +238,20 @@ export const COMPOUND_FORMS: Readonly<Record<string, readonly [string, ...string
   'public ltd': ['plc', 'ltd'],
 };
 
+const COUNTRY_CODES = 'uk usa uae rf';
+const SHORT_COUNTRY_CODES = 'hk';
+const SHIPS_PREFIXES = 'fv mf ms mt mv my rv ss sy ts пх тк тх';
+
+/** The entries below that say where a party is or what craft it is, not its legal form. */
+export const NOT_LEGAL_FORMS: ReadonlySet<string> = new Set(
+  [COUNTRY_CODES, SHORT_COUNTRY_CODES, SHIPS_PREFIXES].join(' ').split(' '),
+);
+
 /** Forms and country codes with one spelling, and words of a longer form that also stand alone. */
 export const PLAIN_FORMS: readonly string[] = [
   'cia pty fzc fz dmcc eirl sasu srls',
   'ysc pjs osoo',
-  'uk usa uae rf',
+  COUNTRY_CODES,
   'joint stock liability aktsionernoe aktsionernoye otkrytoe zakrytoe obshchestvo общество',
   'ogranichennoi ogranichennoy otvetstvennostyu ограниченнои ответственностью акционерное',
   'sociedad anonima societatea actiuni anonim spolka',
@@ -257,12 +266,12 @@ export const PLAIN_FORMS: readonly string[] = [
  * is which.
  */
 export const SHORT_FORMS: readonly string[] = [
-  // Legal forms and a country code
-  'ab ac ad ano as bi ca ci cv ead ek eu ev gup hk jv kk lda nko ohg ood oy ou pr pt ri rl rt rup sac',
+  // `eu` and `ua` are the Austrian e.U. and the Dutch U.A.
+  'ab ac ad ano as bi ca ci cv ead ek eu ev gup jv kk lda nko ohg ood oy ou pr pt ri rl rt rup sac',
   'saca sal sc sca scs sia spc spr too tov ua uab zat',
   'ад уп',
-  // Ships
-  'fv mf ms mt mv my rv ss sy ts пх тк тх',
+  SHORT_COUNTRY_CODES,
+  SHIPS_PREFIXES,
 ]
   .join(' ')
   .split(' ');

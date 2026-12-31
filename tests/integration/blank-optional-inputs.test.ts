@@ -47,6 +47,15 @@ const OPTIONAL_INPUTS: [
   ['sanctions_screen_name', 'sources', [...SOURCE_CODES], ['uk']],
   ['sanctions_screen_name', 'limit', 25, 1000],
   ['sanctions_screen_name', 'offset', 0, 1],
+  // One of the two is needed, so each is left out beside the other.
+  [
+    'sanctions_screen_identifier',
+    'value',
+    undefined,
+    'IMO 1234567',
+    { value: undefined, values: ['X1234567'] },
+  ],
+  ['sanctions_screen_identifier', 'values', [], ['IMO 1234567']],
   ['sanctions_screen_identifier', 'type', 'any', 'imo'],
   ['sanctions_screen_identifier', 'sources', [...SOURCE_CODES], ['uk']],
   ['sanctions_get_designation', 'relationshipsLimit', 50, 1000],
@@ -55,6 +64,13 @@ const OPTIONAL_INPUTS: [
   ['sanctions_list_designations', 'sources', [...SOURCE_CODES], ['uk']],
   ['sanctions_list_designations', 'program', undefined, 'TEST-CONS'],
   ['sanctions_list_designations', 'identifierType', undefined, 'imo'],
+  [
+    'sanctions_list_designations',
+    'includeIdentifiers',
+    false,
+    true,
+    { identifierType: 'passport' },
+  ],
   ['sanctions_list_designations', 'designatedFrom', undefined, '2022-01-01'],
   ['sanctions_list_designations', 'designatedTo', undefined, '2022-01-01'],
   ['sanctions_list_designations', 'limit', 50, 1],
@@ -68,6 +84,7 @@ const OPTIONAL_INPUTS: [
   ['sanctions_resolve_entity', 'offset', 0, 1],
   ['sanctions_trace_ownership', 'direction', 'both', 'children'],
   ['sanctions_trace_ownership', 'depth', 3, 1],
+  ['sanctions_trace_ownership', 'includeFundLinks', true, false],
   ['sanctions_trace_ownership', 'screenNodes', false, true],
   ['sanctions_trace_ownership', 'limit', 50, 1],
   ['sanctions_trace_ownership', 'cursor', undefined],
@@ -135,11 +152,35 @@ describe.each(['true', 'false'])('with SANCTIONS_NORMALIZE_INPUTS=%s', (setting)
   );
 
   it.each(Object.keys(CALLS))('%s reads a form left empty as its call alone', async (name) => {
-    const blanks = OPTIONAL_INPUTS.filter(([tool]) => tool === name).map(([, field]) => [
-      field,
-      '',
-    ]);
+    const blanks = OPTIONAL_INPUTS.filter(
+      ([tool, field]) => tool === name && !(field in (CALLS[name] ?? {})),
+    ).map(([, field]) => [field, '']);
     expect(await call(name, Object.fromEntries(blanks))).toEqual(await call(name));
+  });
+
+  it('sanctions_screen_identifier says which inputs it needs when a form leaves both blank', async () => {
+    for (const changes of [{ value: '' }, { value: '', values: '' }, { value: '', values: [] }]) {
+      const result = await call('sanctions_screen_identifier', changes);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'identifier_required' } },
+      });
+    }
+  });
+
+  it('sanctions_screen_identifier takes 500 values, and refuses 501 naming the bound', async () => {
+    const values = Array.from({ length: 501 }, (_, at) => `ZQ-${at}`);
+    const most = await call('sanctions_screen_identifier', { values: values.slice(1) });
+    expect(most.structuredContent).toMatchObject({ totalCount: 1 });
+
+    const over = await call('sanctions_screen_identifier', { values });
+    expect(over.isError).toBe(true);
+    expect(over.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'invalid_arguments' },
+        message: expect.stringContaining('values: Too big: expected array to have <=500 items'),
+      },
+    });
   });
 
   it.each([
@@ -155,7 +196,6 @@ describe.each(['true', 'false'])('with SANCTIONS_NORMALIZE_INPUTS=%s', (setting)
     ['sanctions_resolve_entity', { jurisdiction: ' ' }],
     // Nor does a blank stand for a required input, or drop out of a list.
     ['sanctions_screen_name', { name: '' }],
-    ['sanctions_screen_identifier', { value: '' }],
     ['sanctions_get_entity', { lei: '' }],
     ['sanctions_screen_name', { sources: ['', 'uk'] }],
   ])('%s still rejects %j', async (name, changes) => {

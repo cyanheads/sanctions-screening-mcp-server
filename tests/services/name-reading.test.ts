@@ -8,17 +8,20 @@ import { describe, expect, it } from 'vitest';
 import {
   COMPOUND_FORMS,
   FORM_SPELLINGS,
+  NOT_LEGAL_FORMS,
   PLAIN_FORMS,
   SHORT_FORMS,
 } from '@/services/screening/legal-forms.js';
 import {
   buildPartsFtsMatch,
+  hasLegalForm,
   holdsEveryPart,
   letterPhrases,
   type NameOwner,
   partTexts,
   readName,
   romanizedFtsMatch,
+  spellingsWithoutLegalForm,
 } from '@/services/screening/name-reading.js';
 import { fold } from '@/services/screening/text-matching.js';
 import { expectLinearTime } from './_linear-time.js';
@@ -223,6 +226,47 @@ describe('a legal form is one part in every spelling', () => {
     for (const form of [...Object.keys(FORM_SPELLINGS), ...PLAIN_FORMS, ...SHORT_FORMS]) {
       expect(fold(form)).toBe(form);
     }
+  });
+});
+
+describe('a name without its legal form', () => {
+  it.each([
+    ['PJSC Unipro', ['unipro']],
+    ['Public Joint Stock Company "Sovcomflot"', ['sovcomflot']],
+    ['Общество с ограниченной ответственностью «Ромашка»', ['ромашка']],
+    ['The Acme & Co Trading House Private Limited', ['the acme trading house']],
+    // A country code and a ship's prefix say nothing of its form.
+    ['PJSC DOM.RF', ['dom rf']],
+    ['Sberbank UAE LLC', ['sberbank uae']],
+    ['Acme HK Ltd', ['acme hk']],
+    ['M/V Acme Ltd', ['m v acme', 'mv acme']],
+    ['Acme e.U.', ['acme']],
+    // Letters as typed, then joined.
+    ['V.A. Degtyarev Plant JSC', ['v a degtyarev plant', 'va degtyarev plant']],
+    // No legal form, or nothing beside it.
+    ['Unipro', []],
+    ['Acme RF', []],
+    ['Limited Liability Company', []],
+  ])('of %j is %j', (raw, expected) => {
+    const name = readName(raw, 'entity');
+    const spellings = spellingsWithoutLegalForm(name);
+    // After them come the spellings with one short word's letters apart.
+    expect(spellings.slice(0, expected.length || undefined)).toEqual(expected);
+    expect(hasLegalForm(name)).toBe(spellings.length > 0 || raw === 'Limited Liability Company');
+  });
+
+  it('is also spelled with the letters of one short word apart', () => {
+    expect(spellingsWithoutLegalForm(readName('MSD Oil Rosneft LLC', 'entity'))).toEqual([
+      'msd oil rosneft',
+      'm s d oil rosneft',
+      'msd o i l rosneft',
+    ]);
+  });
+
+  it('sets apart no legal form that is not one of the forms', () => {
+    const forms = new Set([...PLAIN_FORMS, ...SHORT_FORMS]);
+    expect([...NOT_LEGAL_FORMS].filter((code) => !forms.has(code))).toEqual([]);
+    expect([...NOT_LEGAL_FORMS].filter((code) => Object.hasOwn(FORM_SPELLINGS, code))).toEqual([]);
   });
 });
 

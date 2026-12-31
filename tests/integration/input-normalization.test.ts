@@ -401,6 +401,7 @@ describe('other names for an input with one meaning (issue #127)', () => {
     [screenNameTool, 'source', 'sources', { name: VOLKOV, sources: ['ofac_sdn'] }],
     [screenIdentifierTool, 'identifier', 'value', { value: 'X1234567' }],
     [screenIdentifierTool, 'query', 'value', { value: 'X1234567' }],
+    [screenIdentifierTool, 'identifiers', 'values', { values: ['X1234567', 'ZZ1'] }],
     [screenIdentifierTool, 'source', 'sources', { value: 'X1234567', sources: ['ofac_sdn'] }],
     [listDesignationsTool, 'source', 'sources', { sources: ['un'] }],
     [getDesignationTool, 'list', 'source', entry],

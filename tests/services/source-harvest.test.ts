@@ -22,13 +22,17 @@ import {
   harvestNotices,
   LIST_PARSER_VERSION,
   readLocalCopyStamp,
+  regulationNotices,
   type SourceHarvestState,
 } from '@/services/screening/source-harvest.js';
 import { SOURCE_CODES, type SourceCode } from '@/services/screening/types.js';
+import { COUNTED, checkOf, FILE_DATE } from './_eu-regulations.js';
 import {
+  checkedOn,
   DAY_1,
   DAY_2,
   DAY_3,
+  EU_NEWER,
   EU_UNREAD,
   failed,
   harvested,
@@ -39,6 +43,7 @@ import {
   storeOnEach,
   UK_UNREAD,
   UN_UNREAD,
+  V095_UNREAD,
 } from './_harvests.js';
 import { freshService, holdRebuild, type SeededService } from './_helpers.js';
 import { serveLookupCorpus } from './_lookup-corpus.js';
@@ -53,6 +58,7 @@ const AFTER_UN = [
   'state_acn',
   'eu_833',
   'ca',
+  'ca_terror',
   'dhs_uflpa',
   'dod_1260h',
   'fincen_sm',
@@ -195,6 +201,115 @@ describe('harvestStates — entries a list kept although its document dropped th
   });
 });
 
+describe('regulationNotices — EU regulations newer than the eu file', () => {
+  const said = async (service: ScreeningService, codes: readonly SourceCode[] = SOURCE_CODES) =>
+    regulationNotices(await service.harvestStates(codes));
+  const heldOf = async (service: ScreeningService) =>
+    (await service.sanctionsFreshness()).sources.find(({ code }) => code === 'eu')?.regulationCheck;
+
+  it('counts them, on a result that covers eu alone', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf()));
+    expect(await said(service)).toEqual([EU_NEWER]);
+    expect(await said(service, ['eu'])).toEqual([EU_NEWER]);
+    expect(await said(service, ['uk', 'eu_833'])).toEqual([]);
+    expect(await heldOf(service)).toEqual(checkOf());
+    // It says nothing of the refresh, which is current.
+    expect(await notices(service)).toEqual([]);
+  });
+
+  it('is said on a first page alone', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf()));
+    const states = await service.harvestStates(['eu']);
+    expect(regulationNotices(states, true)).toEqual([EU_NEWER]);
+    expect(regulationNotices(states, false)).toEqual([]);
+  });
+
+  it('speaks of one regulation in the singular', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf(COUNTED.slice(2, 3))));
+    expect(await said(service)).toEqual([
+      'eu was read from a file dated 2026-12-16. At least 1 EU sanctions regulation was published after that, on 2026-12-21, so parties it adds, changes, or removes are not reflected here.',
+    ]);
+  });
+
+  it('says nothing when a finished look-up found none, or none has finished', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf([])));
+    expect(await said(service)).toEqual([]);
+    expect(await heldOf(service)).toEqual(checkOf([]));
+
+    await record(service, DAY_2, 'complete', checkedOn(DAY_2));
+    expect(await said(service)).toEqual([]);
+    expect(await heldOf(service)).toBeUndefined();
+  });
+
+  it('keeps them through a refresh that fails on eu, beside the notice that it did', async () => {
+    const service = await storedService();
+    await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf()));
+    const rest = SOURCE_CODES.filter((code) => code !== 'eu');
+    await record(service, DAY_2, 'error', [...harvested(DAY_2, rest), ...failed('eu')]);
+    expect(await said(service)).toEqual([EU_NEWER]);
+    expect(await heldOf(service)).toEqual(checkOf());
+    expect(await notices(service, ['eu'])).toHaveLength(1);
+  });
+
+  it('is not said of a list with no stored entry', async () => {
+    const service = await storedService(SOURCE_CODES.filter((code) => code !== 'eu'));
+    await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf()));
+    expect(await said(service)).toEqual([]);
+  });
+
+  it.each([
+    ['cut short', (stamp: string) => stamp.slice(0, 60)],
+    ['no object', () => 'null'],
+    [
+      'without its regulations',
+      (stamp: string) => JSON.stringify({ ...JSON.parse(stamp), regulations: undefined }),
+    ],
+  ])(
+    'reads a stored check that is %s as none, and the next harvest writes it again',
+    async (_, damage) => {
+      const service = await storedService();
+      await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf()));
+      const handle = (await service.designations.raw()) as SqliteHandle;
+      const { stamp } = handle
+        .prepare<{ stamp: string }>(
+          `SELECT regulations_stamp AS stamp FROM ${SOURCE_HARVEST_TABLE} WHERE source = 'eu'`,
+        )
+        .get() as { stamp: string };
+      handle
+        .prepare(`UPDATE ${SOURCE_HARVEST_TABLE} SET regulations_stamp = ? WHERE source = 'eu'`)
+        .run(damage(stamp));
+
+      expect(await said(service)).toEqual([]);
+      expect(await heldOf(service)).toBeUndefined();
+      expect(await service.previousHarvest('uk')).toEqual({});
+      expect(await service.previousHarvest('eu')).toEqual({ publishedAt: FILE_DATE });
+
+      await record(service, DAY_2, 'error', failed('eu'));
+      await record(service, DAY_3, 'complete', checkedOn(DAY_3, checkOf()));
+      expect(await said(service)).toEqual([EU_NEWER]);
+    },
+  );
+
+  it.each([
+    ['harvested', harvested(DAY_2)],
+    ['failed on', failed('eu')],
+  ] as const)(
+    'ignores the numbers a rolled-back release that %s eu left behind',
+    async (_case, outcomes) => {
+      const service = await storedService();
+      await record(service, DAY_1, 'complete', checkedOn(DAY_1, checkOf()));
+      recordAsV080((await service.designations.raw()) as SqliteHandle, DAY_2, outcomes);
+      await record(service, DAY_2, 'complete', []);
+      expect(await said(service)).toEqual([]);
+      expect(await heldOf(service)).toBeUndefined();
+    },
+  );
+});
+
 describe('harvestStates — which lists the last refresh left behind', () => {
   it('says nothing when every list was harvested in the last run', async () => {
     const service = await storedService();
@@ -228,7 +343,7 @@ describe('harvestStates — which lists the last refresh left behind', () => {
       current: [...reached],
     });
     expect(await notices(service)).toEqual([
-      'uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, state_acn, eu_833, ca, dhs_uflpa, dod_1260h, fincen_sm, and mdb_debarred were last harvested 2026-12-01 and their latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.',
+      'uk, un, bis_el, bis_dpl, bis_uvl, bis_meu, state_dtc, state_acn, eu_833, ca, ca_terror, dhs_uflpa, dod_1260h, fincen_sm, and mdb_debarred were last harvested 2026-12-01 and their latest refresh did not complete, so entries added, changed, or removed since then may not be reflected here.',
     ]);
   });
 
@@ -482,14 +597,24 @@ describe('the notices over given states', () => {
     expect(earlierParserNotices(stale, 'identifiers')).toEqual([
       expect.stringMatching(/^ofac_sdn and ofac_consolidated were last harvested by an earlier /),
       expect.stringMatching(/^eu was last harvested by an earlier /),
+      expect.stringMatching(/^uk was last harvested by an earlier /),
+      expect.stringMatching(/^un was last harvested by an earlier /),
     ]);
+  });
+
+  it('names what version 1 did not read, to a result that shows identifiers or whole records alone', () => {
+    const stale = SOURCE_CODES.map((code) => state(code, { status: 'current' }, 1));
+    const unread = [V095_UNREAD.ofac, V095_UNREAD.uk, V095_UNREAD.un];
+    expect(earlierParserNotices(stale, 'identifiers')).toEqual(unread);
+    expect(earlierParserNotices(stale, 'record')).toEqual(unread);
+    expect(earlierParserNotices(stale, 'names')).toEqual([]);
   });
 
   it('names only lists whose name marks are affected to a result that shows name types', () => {
     const stale = SOURCE_CODES.map((code) => state(code, { status: 'current' }, 0));
     expect(earlierParserNotices(stale, 'names')).toEqual([
-      expect.stringMatching(/^uk was .* so low-quality alias marks may be missing /),
-      expect.stringMatching(/^un was .* so former-name marks, roles, and last-updated dates may /),
+      expect.stringMatching(/^uk was .* low-quality alias marks, .* may be missing /),
+      expect.stringMatching(/^un was .* former-name marks, .* may be missing /),
     ]);
   });
 });
