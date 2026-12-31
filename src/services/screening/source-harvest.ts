@@ -504,7 +504,7 @@ export function harvestNotices(states: readonly SourceHarvestState[]): string[] 
 
 /**
  * That `eu` was read from a file older than EU sanctions regulations since published,
- * how many of those are known, and the day of the latest. Empty when none is known, and
+ * how many of those are known, and the day of the latest known. Empty when none is, and
  * for a result that does not cover the list. It holds of the list, not of a page, so a
  * paged tool passes whether this is its `firstPage`, and later pages leave it out.
  *
@@ -523,7 +523,7 @@ export function regulationNotices(
     const file = `${code} was read from a file dated ${dayOf(fileDate)}.`;
     return regulations.length === 1
       ? `${file} At least 1 EU sanctions regulation was published after that, on ${latest}, so parties it adds, changes, or removes are not reflected here.`
-      : `${file} At least ${regulations.length} EU sanctions regulations were published after that, the latest on ${latest}, so parties they add, change, or remove are not reflected here.`;
+      : `${file} At least ${regulations.length} EU sanctions regulations were published after that, the latest known one on ${latest}, so parties they add, change, or remove are not reflected here.`;
   });
 }
 

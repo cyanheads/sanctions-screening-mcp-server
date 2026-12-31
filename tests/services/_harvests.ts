@@ -64,7 +64,7 @@ export const checkedOn = (run: Run, check?: RegulationCheck): HarvestOutcome[] =
 
 /** What a result says of `eu` once `checkOf()` is recorded beside its file. */
 export const EU_NEWER =
-  'eu was read from a file dated 2026-12-16. At least 8 EU sanctions regulations were published after that, the latest on 2026-12-21, so parties they add, change, or remove are not reflected here.';
+  'eu was read from a file dated 2026-12-16. At least 8 EU sanctions regulations were published after that, the latest known one on 2026-12-21, so parties they add, change, or remove are not reflected here.';
 
 /** Each of `codes` failed. */
 export const failed = (...codes: SourceCode[]): HarvestOutcome[] =>

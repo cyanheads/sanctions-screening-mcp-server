@@ -72,7 +72,7 @@ function newerRegulations({ regulationCheck }: SourceFreshness): string {
   const { checkedAt, regulations } = regulationCheck;
   const latest = regulations.at(-1)?.publishedOn;
   const found = latest
-    ? `at least ${count(regulations.length)}, the latest on ${latest}`
+    ? `at least ${count(regulations.length)}, the latest known one on ${latest}`
     : 'none found';
   return `, newer EU regulations: ${found} (looked up ${checkedAt})`;
 }

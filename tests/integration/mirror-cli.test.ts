@@ -182,7 +182,7 @@ describe('mirror verify', () => {
   it.each([
     [
       [{ celex: '32026R2829', publishedOn: '2026-12-17' }],
-      ', newer EU regulations: at least 1, the latest on 2026-12-17 (looked up 2026-12-31T04:02:00.000Z)',
+      ', newer EU regulations: at least 1, the latest known one on 2026-12-17 (looked up 2026-12-31T04:02:00.000Z)',
     ],
     [[], ', newer EU regulations: none found (looked up 2026-12-31T04:02:00.000Z)'],
     [undefined, ', newer EU regulations not looked up yet'],
