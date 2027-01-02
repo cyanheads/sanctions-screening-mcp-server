@@ -27,8 +27,10 @@ import {
   type SourceCode,
 } from '@/services/screening/types.js';
 import {
+  AddressSchema,
   designationNotFound,
   ENTRY_ID_TEXT,
+  formatAddress,
   HARVEST_AND_PARSER_NOTICE_TEXT,
   IdentifierSchema,
   identifierValueText,
@@ -43,7 +45,7 @@ const RELATIONSHIPS_PAGE_LIMIT = 100;
 export const getDesignationTool = tool('sanctions_get_designation', {
   title: 'sanctions-screening-mcp-server: get designation',
   description:
-    "Fetch the full record of one designation. Pass the source and sourceEntryId of a hit from sanctions_screen_name or sanctions_screen_identifier, or look up a reference that a notice cites: the list's own number (UN QDe.004, EU EU.27.28, a UK OFSI Group ID) or, on the UK and EU lists, the UN number that the entry implements (TAe.010). Returns every alias, identifier, address, birth date and place, and nationality, plus the program, legal basis, designation date, remarks, and descriptive features such as a vessel's flag, a person's role, or the UK measures imposed. UK records can add a statement of reasons, UK and Section 1260H records parent companies and subsidiaries; OFAC records list their links to other designations, in pages. An entry OFAC has removed is not found; when its removal is on record here, the error gives the date and OFAC's change file. Values are as the source published them, but not every published field is read (document expiry dates, for example), so a missing field does not show that the source omitted it. This is a screening aid: the record supports a compliance review and is not itself a determination.",
+    "Fetch the full record of one designation. Pass the source and sourceEntryId of a hit from sanctions_screen_name or sanctions_screen_identifier, or look up a reference that a notice cites: the list's own number (UN QDe.004, EU EU.27.28, a UK OFSI Group ID) or, on the UK and EU lists, the UN number that the entry implements (TAe.010). Returns every alias, identifier, address, birth date and place, and nationality, plus the program, legal basis, designation date, remarks, and descriptive features such as a vessel's flag, a person's role, or the UK measures imposed. UK records can add a statement of reasons, UK and Section 1260H records parent companies and subsidiaries; OFAC records list their links to other designations, in pages. An entry OFAC has removed is not found; when its removal is on record here, the error gives the date and OFAC's change file. Values are as the source published them, but not every published field is read (issuing authorities or EU document remarks, for example), so a missing field does not show that the source omitted it. This is a screening aid: the record supports a compliance review and is not itself a determination.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   // Result rows name the entry `sourceEntryId`; each two-word alias needs both case styles.
   inputAliases: {
@@ -133,16 +135,7 @@ export const getDesignationTool = tool('sanctions_get_designation', {
       .describe(
         'Published identifiers: identity documents (passport, national ID, tax, registration) and, where the source publishes them, SWIFT/BIC codes, digital-currency addresses, vessel call signs, aircraft tail and serial numbers, phone and fax numbers, email addresses, and websites.',
       ),
-    addresses: z
-      .array(
-        z
-          .object({
-            full: z.string().describe('Single-line rendering of the address.'),
-            country: z.string().optional().describe('Country, when published.'),
-          })
-          .describe('One published address.'),
-      )
-      .describe('Published addresses.'),
+    addresses: z.array(AddressSchema).describe('Published addresses.'),
     datesOfBirth: z
       .array(
         z
@@ -413,11 +406,8 @@ export const getDesignationTool = tool('sanctions_get_designation', {
     }
     if (r.addresses.length > 0) {
       lines.push('\n## Addresses');
-      // A normalized address renders its country as its last component; name the
-      // country separately only when it is not that component.
       for (const a of r.addresses) {
-        const inFull = a.full === a.country || a.full.endsWith(`, ${a.country}`);
-        lines.push(`- ${esc(a.full)}${a.country && !inFull ? ` — ${esc(a.country)}` : ''}`);
+        lines.push(`- ${formatAddress(a)}`);
       }
     }
     if (r.datesOfBirth.length > 0) {

@@ -10,9 +10,11 @@ import { describe, expect, it } from 'vitest';
 import {
   identifierKey,
   identifierProbes,
+  mergeIdentifiers,
   publishedKeys,
 } from '@/services/screening/identifier-matching.js';
 import { labelledNumber } from '@/services/screening/labelled-number.js';
+import type { IdentifierRecord } from '@/services/screening/types.js';
 import { expectLinearTime } from './_linear-time.js';
 
 /** The category of a published label, over a value that names none unless one is given. */
@@ -233,26 +235,30 @@ describe('identifier normalization CPU', () => {
     { make: (n: number) => `${'§1 x'.repeat(n / 4)}\ny`, largest: 80_000 },
     { make: (n: number) => '  \r\n'.repeat(n / 4), largest: 80_000 },
     { make: (n: number) => 'IMO '.repeat(n / 4), largest: 80_000 },
-  ])('bounds CPU across increasing input sizes (maximum $largest)', ({ make, largest }) => {
-    const baseline = make(5_000);
-    const measure = (input: string, repeats: number): number => {
-      const start = process.threadCpuUsage();
-      for (let i = 0; i < repeats; i++) identifierCategory('Registration Number', input);
-      const elapsed = process.threadCpuUsage(start);
-      return (elapsed.user + elapsed.system) / repeats;
-    };
-    measure(baseline, 64);
-    for (let size = 10_000; size <= largest; size *= 2) {
-      const input = make(size);
-      const samples = Array.from({ length: 5 }, () => {
-        const small = measure(baseline, 32);
-        const large = measure(input, 4);
-        return { large, growth: large / small };
-      });
-      expect(Math.min(...samples.map(({ large }) => large))).toBeLessThan(100_000);
-      expect(Math.min(...samples.map(({ growth }) => growth))).toBeLessThan(256);
-    }
-  });
+  ])(
+    'bounds CPU across increasing input sizes (maximum $largest)',
+    ({ make, largest }) => {
+      const baseline = make(5_000);
+      const measure = (input: string, repeats: number): number => {
+        const start = process.threadCpuUsage();
+        for (let i = 0; i < repeats; i++) identifierCategory('Registration Number', input);
+        const elapsed = process.threadCpuUsage(start);
+        return (elapsed.user + elapsed.system) / repeats;
+      };
+      measure(baseline, 64);
+      for (let size = 10_000; size <= largest; size *= 2) {
+        const input = make(size);
+        const samples = Array.from({ length: 5 }, () => {
+          const small = measure(baseline, 32);
+          const large = measure(input, 4);
+          return { large, growth: large / small };
+        });
+        expect(Math.min(...samples.map(({ large }) => large))).toBeLessThan(100_000);
+        expect(Math.min(...samples.map(({ growth }) => growth))).toBeLessThan(256);
+      }
+    },
+    0,
+  );
 });
 
 describe('keys of text as long as a caller makes it', () => {
@@ -321,5 +327,30 @@ describe('identifierProbes', () => {
     expect(identifierProbes('---', 'any')).toEqual([]);
     expect(identifierProbes(' ./- ', 'swift_bic')).toEqual([]);
     expect(identifierProbes('　', 'any')).toEqual([]);
+  });
+});
+
+describe('mergeIdentifiers', () => {
+  const base: IdentifierRecord = {
+    type: 'Registration Number',
+    value: '1027802718437',
+    country: 'RUSSIAN FEDERATION',
+  };
+
+  it('collapses exact duplicates including dates, and keeps records differing in any date field distinct (#194)', () => {
+    const datedA: IdentifierRecord = { ...base, issueDate: '2002-09-20' };
+    const datedB: IdentifierRecord = { ...base, issueDate: '2001-11-01' };
+    const circaIssue: IdentifierRecord = { ...datedA, issueDateCirca: true };
+    const validFrom: IdentifierRecord = { ...datedA, validFrom: '2002-10-01' };
+    const expiry: IdentifierRecord = { ...datedA, expirationDate: '2012-09-20' };
+    const circaExpiry: IdentifierRecord = { ...expiry, expirationDateCirca: true };
+
+    expect(mergeIdentifiers([datedA], [datedA])).toEqual([datedA]);
+    expect(
+      mergeIdentifiers(
+        [base, datedA],
+        [datedA, datedB, circaIssue, validFrom, expiry, circaExpiry],
+      ),
+    ).toEqual([base, datedA, datedB, circaIssue, validFrom, expiry, circaExpiry]);
   });
 });

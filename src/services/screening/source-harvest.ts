@@ -54,6 +54,12 @@ const PARSER_ADDITIONS: readonly Partial<Record<SourceCode, ParserAddition>>[] =
     },
     un: { identifiers: ['notes on identifiers'], record: ['titles'] },
   },
+  {
+    ofac_sdn: { identifiers: ['document dates'] },
+    ofac_consolidated: { identifiers: ['document dates'] },
+    eu: { identifiers: ['document dates'] },
+    un: { identifiers: ['document dates'] },
+  },
 ];
 
 /** The parser version this release records on each list it harvests. */

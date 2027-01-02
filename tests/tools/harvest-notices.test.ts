@@ -35,10 +35,13 @@ import {
   recordAsV080,
   recordRun,
   stampParserV1,
+  stampParserV2,
   storeOnEach,
   UK_UNREAD,
   UN_UNREAD,
   V095_UNREAD,
+  V096_ALL_UNREAD,
+  v096Single,
 } from '../services/_harvests.js';
 import {
   emptyGlobalService,
@@ -674,7 +677,7 @@ describe('a list an earlier release harvested', () => {
       uk: UK_UNREAD,
       un: UN_UNREAD,
       ofac_sdn:
-        'ofac_sdn was last harvested by an earlier version of this server, so document validity, notes on identifiers, and remarks may be missing from its entries until its next successful refresh.',
+        'ofac_sdn was last harvested by an earlier version of this server, so document validity, notes on identifiers, document dates, and remarks may be missing from its entries until its next successful refresh.',
       bis_el: undefined,
     };
     for (const [source, entryId] of [
@@ -749,8 +752,8 @@ describe('a list an earlier release harvested', () => {
   it('is named by 0.9.5 harvests on identifiers and whole records, and never on a name screen', async () => {
     const service = await currentMirror();
     stampParserV1((await service.designations.raw()) as SqliteHandle);
-    const { ofac, uk, un } = V095_UNREAD;
-    const everyList = `${ofac} ${uk} ${un}`;
+    const { ofac, eu, uk, un } = V095_UNREAD;
+    const everyList = `${ofac} ${eu} ${uk} ${un}`;
     const shown = async (call: Promise<Result>) => noticeOf(await call);
 
     expect(await shown(runToolContract(screenIdentifierTool, { value: 'X1234567' }))).toBe(
@@ -763,7 +766,57 @@ describe('a list an earlier release harvested', () => {
     for (const [source, entryId, unread] of [
       ['uk', 'FX-4004', uk],
       ['un', 'FX-6006', un],
-      ['eu', 'FX-3003', undefined],
+      ['eu', 'FX-3003', eu],
+    ] as const) {
+      expect(await shown(runToolContract(getDesignationTool, { source, entryId })), source).toBe(
+        unread,
+      );
+      expect(((await readDesignation(source, entryId)) as { notice?: string }).notice, source).toBe(
+        unread,
+      );
+      const name = (await service.getDesignation(source, entryId))?.primaryName ?? '';
+      expect(
+        await shown(runToolContract(screenNameTool, { name, sources: [source] })),
+        `${source} name screen`,
+      ).toBeUndefined();
+    }
+  });
+
+  it('is named by 0.9.6 harvests for ofac_sdn, ofac_consolidated, eu, and un on identifier and record surfaces, and never on a name screen (#194)', async () => {
+    const service = await currentMirror();
+    stampParserV2((await service.designations.raw()) as SqliteHandle);
+    const shown = async (call: Promise<Result>) => noticeOf(await call);
+
+    expect(await shown(runToolContract(screenIdentifierTool, { value: 'X1234567' }))).toBe(
+      V096_ALL_UNREAD,
+    );
+    expect(await shown(runToolContract(getEntityTool, { lei: LEI }))).toBe(V096_ALL_UNREAD);
+    expect(await shown(runToolContract(traceOwnershipTool, { lei: LEI, screenNodes: true }))).toBe(
+      V096_ALL_UNREAD,
+    );
+    expect(
+      await shown(
+        runToolContract(listDesignationsTool, {
+          sources: ['ofac_sdn'],
+          identifierType: 'passport',
+          includeIdentifiers: true,
+        }),
+      ),
+    ).toBe(v096Single('ofac_sdn'));
+    expect(
+      await shown(
+        runToolContract(listDesignationsTool, {
+          sources: ['ofac_sdn'],
+          identifierType: 'passport',
+          includeIdentifiers: false,
+        }),
+      ),
+    ).toBeUndefined();
+    for (const [source, entryId, unread] of [
+      ['ofac_sdn', 'FX-1001', v096Single('ofac_sdn')],
+      ['eu', 'FX-3003', v096Single('eu')],
+      ['un', 'FX-6006', v096Single('un')],
+      ['uk', 'FX-4004', undefined],
     ] as const) {
       expect(await shown(runToolContract(getDesignationTool, { source, entryId })), source).toBe(
         unread,
@@ -789,7 +842,7 @@ describe('a list an earlier release harvested', () => {
     expect(await listing({ ...uk, includeIdentifiers: true })).toBe(V095_UNREAD.uk);
     expect(await listing(uk)).toBeUndefined();
     expect(await listing({ ...uk, includeIdentifiers: false })).toBeUndefined();
-    expect(await listing({ ...uk, sources: ['eu'], includeIdentifiers: true })).not.toContain(
+    expect(await listing({ ...uk, sources: ['bis_el'], includeIdentifiers: true })).not.toContain(
       'earlier version',
     );
     expect(await listing({ ...uk, includeIdentifiers: true, offset: 9 })).not.toContain(

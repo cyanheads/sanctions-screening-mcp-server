@@ -131,12 +131,31 @@ export interface IdentifierRecord {
   /** Issuing country/authority, when published. */
   country?: string;
   /**
+   * Document expiration date in ISO 8601 at the precision the source published
+   * (`YYYY-MM-DD`, `YYYY-MM`, `YYYY`, or an interval such as
+   * `2023-08-15/2024-08-15`); a value with no ISO form stays as published.
+   * Absent when unpublished.
+   */
+  expirationDate?: string;
+  /** Set when the source flags {@link IdentifierRecord.expirationDate} approximate; never without it. */
+  expirationDateCirca?: true;
+  /**
+   * Document issue date in ISO 8601 at the precision the source published
+   * (`YYYY-MM-DD`, `YYYY-MM`, `YYYY`, or an interval); a value with no ISO form
+   * stays as published. Absent when unpublished.
+   */
+  issueDate?: string;
+  /** Set when the source flags {@link IdentifierRecord.issueDate} approximate; never without it. */
+  issueDateCirca?: true;
+  /**
    * The list's own note on this identifier, as published (e.g. "Expired 25 June
    * 2014."): free text, never read for a date, a country, or another number.
    */
   note?: string;
   /** Identifier category as the source labels it (e.g. "Passport", "SWIFT/BIC", "Website"). */
   type: string;
+  /** Date from which the document is valid (EU `validFrom`, distinct from `issueDate`), when published. */
+  validFrom?: string;
   /** The list's own mark on this identifier (e.g. "Fraudulent"), absent when it publishes none. */
   validity?: string;
   /** The identifier value, verbatim. */
@@ -595,6 +614,12 @@ export interface ListedDesignation {
   /** The source's own designation date, `YYYY-MM-DD`, when published. */
   designationDate?: string;
   entityType: EntityType;
+  /**
+   * Published addresses of the entry (across every list in `sources`, `ofac_sdn`
+   * first, deduplicated) that matched the `address` filter. Present only when
+   * `address` was supplied.
+   */
+  matchingAddresses?: AddressRecord[];
   /**
    * How many identifiers the lists in `sources` publish for the entry in the
    * requested `identifierType` category, each once. Present only when

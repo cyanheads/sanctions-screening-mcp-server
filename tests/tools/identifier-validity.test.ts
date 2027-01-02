@@ -16,6 +16,7 @@ import { designationResource } from '@/mcp-server/resources/definitions/designat
 import { identifierValueText } from '@/mcp-server/tools/definitions/_shared.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
+import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
 import { traceOwnershipTool } from '@/mcp-server/tools/definitions/trace-ownership.tool.js';
 import type { IdentifierType } from '@/services/screening/identifier-matching.js';
@@ -85,6 +86,33 @@ describe('identifierValueText', () => {
     [
       `BP4199631 (Pakistan; validity: Fraudulent; note: ${NOTE})`,
       { value: 'BP4199631', country: 'Pakistan', validity: 'Fraudulent', note: NOTE },
+    ],
+    [
+      'NO33301/862 (issued 1997-10-17; expires 2005-10-01)',
+      { value: 'NO33301/862', issueDate: '1997-10-17', expirationDate: '2005-10-01' },
+    ],
+    [
+      '12CP63882.3FRA (FRANCE; issued 2012-07-31; valid from 2022-07-30)',
+      {
+        value: '12CP63882.3FRA',
+        country: 'FRANCE',
+        issueDate: '2012-07-31',
+        validFrom: '2022-07-30',
+      },
+    ],
+    [
+      `CIRCA-1 (France; issued circa 1999; valid from 2000-01-01; expires circa 2009-05; validity: Fraudulent; note: ${NOTE})`,
+      {
+        value: 'CIRCA-1',
+        country: 'France',
+        issueDate: '1999',
+        issueDateCirca: true,
+        validFrom: '2000-01-01',
+        expirationDate: '2009-05',
+        expirationDateCirca: true,
+        validity: 'Fraudulent',
+        note: NOTE,
+      },
     ],
   ])('reads %j', (expected, identifier) => {
     expect(identifierValueText(identifier)).toBe(expected);
@@ -320,6 +348,166 @@ describe('identifier validity, from the published file to every surface', () => 
         node.sanctionsHits.map((hit) => hit.matchedIdentifiers),
       ),
     ).toEqual([[clean, marked]]);
+    expect(trace.text).toContain(line);
+  });
+});
+
+describe('document dates, from the published file to every surface (#194)', () => {
+  const DATED_LEI = '253400DATEDSURFACE00';
+  const DATED_OFAC_XML = `<Sanctions>
+    <ReferenceValueSets>
+      <AliasTypeValues><AliasType ID="1403">Name</AliasType></AliasTypeValues>
+      <CountryValues><Country ID="11196" ISO2="RU">Russia</Country></CountryValues>
+      <IDRegDocDateTypeValues>
+        <IDRegDocDateType ID="1480">Issue Date</IDRegDocDateType>
+        <IDRegDocDateType ID="1481">Expiration Date</IDRegDocDateType>
+      </IDRegDocDateTypeValues>
+      <IDRegDocTypeValues>
+        <IDRegDocType ID="1571">Passport</IDRegDocType>
+        <IDRegDocType ID="1573">Registration Number</IDRegDocType>
+      </IDRegDocTypeValues>
+      <PartySubTypeValues><PartySubType ID="3" PartyTypeID="2">Unknown</PartySubType></PartySubTypeValues>
+      <ValidityValues><Validity ID="1">Valid</Validity></ValidityValues>
+    </ReferenceValueSets>
+    <IDRegDocuments>
+      <IDRegDocument ID="1" IDRegDocTypeID="1571" IdentityID="80" ValidityID="1">
+        <IDRegistrationNo>NO33301/862</IDRegistrationNo>
+        <DocumentDate IDRegDocDateTypeID="1480"><DatePeriod CalendarTypeID="1"><Start Approximate="false"><From><Year>1997</Year><Month>10</Month><Day>17</Day></From><To><Year>1997</Year><Month>10</Month><Day>17</Day></To></Start><End Approximate="false"><From><Year>2005</Year><Month>10</Month><Day>1</Day></From><To><Year>2005</Year><Month>10</Month><Day>1</Day></To></End></DatePeriod></DocumentDate>
+        <DocumentDate IDRegDocDateTypeID="1481"><DatePeriod CalendarTypeID="1"><Start Approximate="true"><From><Year>2005</Year><Month>10</Month><Day>1</Day></From><To><Year>2005</Year><Month>10</Month><Day>1</Day></To></Start><End Approximate="true"><From><Year>2005</Year><Month>10</Month><Day>1</Day></From><To><Year>2005</Year><Month>10</Month><Day>1</Day></To></End></DatePeriod></DocumentDate>
+      </IDRegDocument>
+      <IDRegDocument ID="2" IDRegDocTypeID="1571" IdentityID="80" ValidityID="1">
+        <IDRegistrationNo>M0003264580</IDRegistrationNo>
+      </IDRegDocument>
+      <IDRegDocument ID="3" IDRegDocTypeID="1573" IdentityID="80" IssuedBy-CountryID="11196" ValidityID="1">
+        <IDRegistrationNo>1027700099999</IDRegistrationNo>
+        <DocumentDate IDRegDocDateTypeID="1480"><DatePeriod CalendarTypeID="1"><Start Approximate="false"><From><Year>2002</Year><Month>9</Month><Day>20</Day></From><To><Year>2002</Year><Month>9</Month><Day>20</Day></To></Start><End Approximate="false"><From><Year>2002</Year><Month>9</Month><Day>20</Day></From><To><Year>2002</Year><Month>9</Month><Day>20</Day></To></End></DatePeriod></DocumentDate>
+      </IDRegDocument>
+    </IDRegDocuments>
+    <DistinctParties><DistinctParty FixedRef="78740"><Profile ID="78740" PartySubTypeID="3"><Identity ID="80" Primary="true">
+      <Alias AliasTypeID="1403" Primary="true"><DocumentedName><DocumentedNamePart><NamePartValue>DATED SURFACE TRADING</NamePartValue></DocumentedNamePart></DocumentedName></Alias>
+    </Identity></Profile></DistinctParty></DistinctParties>
+  </Sanctions>`;
+
+  const DATED_EU_XML = `<export><sanctionEntity designationDetails="" unitedNationId="" logicalId="74860">
+    <subjectType code="person" classificationCode="P"/>
+    <nameAlias firstName="" lastName="" wholeName="Dated Eu Person" function="" nameLanguage="" strong="true"/>
+    <identification knownExpired="false" knownFalse="false" reportedLost="false" revokedByIssuer="false" issueDate="2012-07-31" validFrom="2022-07-30" validTo="2020-01-01" number="12CP63882.3FRA" identificationTypeDescription="National passport" countryDescription="FRANCE"/>
+  </sanctionEntity></export>`;
+
+  const DATED_UN_XML = `<CONSOLIDATED_LIST><INDIVIDUALS><INDIVIDUAL>
+    <DATAID>1105780</DATAID><FIRST_NAME>DATED</FIRST_NAME><SECOND_NAME>UN</SECOND_NAME>
+    <INDIVIDUAL_DOCUMENT><TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT><NUMBER>D0009925</NUMBER><DATE_OF_ISSUE>2022-05-22</DATE_OF_ISSUE><DATE_OF_EXPIRY>2027-05-22</DATE_OF_EXPIRY></INDIVIDUAL_DOCUMENT>
+  </INDIVIDUAL></INDIVIDUALS></CONSOLIDATED_LIST>`;
+
+  const datedPassport: IdentifierRecord = {
+    type: 'Passport',
+    value: 'NO33301/862',
+    issueDate: '1997-10-17/2005-10-01',
+    expirationDate: '2005-10-01',
+    expirationDateCirca: true,
+  };
+  const plainPassport: IdentifierRecord = { type: 'Passport', value: 'M0003264580' };
+  const datedReg: IdentifierRecord = {
+    type: 'Registration Number',
+    value: '1027700099999',
+    country: 'Russia',
+    issueDate: '2002-09-20',
+  };
+  const euDoc: IdentifierRecord = {
+    type: 'National passport',
+    value: '12CP63882.3FRA',
+    country: 'FRANCE',
+    issueDate: '2012-07-31',
+    validFrom: '2022-07-30',
+    expirationDate: '2020-01-01',
+  };
+  const unDoc: IdentifierRecord = {
+    type: 'Passport',
+    value: 'D0009925',
+    issueDate: '2022-05-22',
+    expirationDate: '2027-05-22',
+  };
+
+  let seeded: SeededService;
+  beforeAll(async () => {
+    seeded = await seededGlobalService();
+    await seeded.service.ingestDesignations([
+      ...parseOfac(parseXml(DATED_OFAC_XML), 'ofac_sdn'),
+      ...parseEu(parseXml(DATED_EU_XML)),
+      ...parseUn(parseXml(DATED_UN_XML)),
+    ]);
+    await seeded.service.ingestLeiEntities([
+      {
+        lei: DATED_LEI,
+        legalName: 'Unlisted Dated Entity',
+        otherNames: [],
+        jurisdiction: 'RU',
+        registrationAuthorityEntityId: '1027700099999',
+      },
+    ]);
+  });
+  afterAll(async () => {
+    await seeded.cleanup();
+  });
+
+  it('reaches get_designation, designation resource, screen_identifier, list_designations, get_entity, and trace_ownership on both surfaces', async () => {
+    const desig = read<{ identifiers: IdentifierRecord[] }>(
+      await runToolContract(getDesignationTool, { source: 'ofac_sdn', entryId: '78740' }),
+    );
+    expect(desig.structured.identifiers).toEqual([datedPassport, plainPassport, datedReg]);
+    expect(desig.text.split('\n')).toEqual(
+      expect.arrayContaining([
+        'Passport: NO33301/862 (issued 1997-10-17/2005-10-01; expires circa 2005-10-01)',
+        'Passport: M0003264580',
+        'Registration Number: 1027700099999 (Russia; issued 2002-09-20)',
+      ]),
+    );
+
+    const resource = (await designationResource.handler(
+      designationResource.params?.parse({ source: 'eu', entryId: '74860' }) as never,
+      ctxFor(designationResource.errors),
+    )) as { identifiers: IdentifierRecord[] };
+    expect(resource.identifiers).toEqual([euDoc]);
+
+    const screenUn = read<{ hits: { matchedIdentifiers: IdentifierRecord[] }[] }>(
+      await runToolContract(screenIdentifierTool, { value: 'D0009925', type: 'passport' }),
+    );
+    expect(screenUn.structured.hits.map((h) => h.matchedIdentifiers)).toEqual([[unDoc]]);
+    expect(screenUn.text).toContain('Passport: D0009925 (issued 2022-05-22; expires 2027-05-22)');
+
+    const screenEu = read<{ hits: { matchedIdentifiers: IdentifierRecord[] }[] }>(
+      await runToolContract(screenIdentifierTool, { value: '12CP63882.3FRA', type: 'passport' }),
+    );
+    expect(screenEu.structured.hits.map((h) => h.matchedIdentifiers)).toEqual([[euDoc]]);
+    expect(screenEu.text).toContain(
+      'National passport: 12CP63882.3FRA (FRANCE; issued 2012-07-31; valid from 2022-07-30; expires 2020-01-01)',
+    );
+
+    const listed = read<{
+      designations: { matchingIdentifiers?: IdentifierRecord[]; sourceEntryId: string }[];
+    }>(
+      await runToolContract(listDesignationsTool, {
+        sources: ['un'],
+        identifierType: 'passport',
+        includeIdentifiers: true,
+      }),
+    );
+    const unRow = listed.structured.designations.find((d) => d.sourceEntryId === '1105780');
+    expect(unRow?.matchingIdentifiers).toEqual([unDoc]);
+    expect(listed.text).toContain('Passport: D0009925 (issued 2022-05-22; expires 2027-05-22)');
+
+    type Hits = { sanctionsHits: { matchedIdentifiers?: IdentifierRecord[] }[] };
+    const line = 'identifier Registration Number: 1027700099999 (Russia; issued 2002-09-20)';
+    const entity = read<Hits>(await runToolContract(getEntityTool, { lei: DATED_LEI }));
+    expect(entity.structured.sanctionsHits.map((h) => h.matchedIdentifiers)).toEqual([[datedReg]]);
+    expect(entity.text).toContain(line);
+
+    const trace = read<{ nodes: Hits[] }>(
+      await runToolContract(traceOwnershipTool, { lei: DATED_LEI, screenNodes: true }),
+    );
+    expect(
+      trace.structured.nodes.flatMap((n) => n.sanctionsHits.map((h) => h.matchedIdentifiers)),
+    ).toEqual([[datedReg]]);
     expect(trace.text).toContain(line);
   });
 });

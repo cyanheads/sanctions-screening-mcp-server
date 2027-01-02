@@ -30,6 +30,13 @@ import { defineMirror, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
+import {
+  addressIndexStale,
+  prepareAddressInsert,
+  rebuildAddressIndex,
+  writeAddresses,
+  writeAddressStamp,
+} from '@/services/screening/address-index.js';
 import { poolCandidates } from '@/services/screening/candidate-pool.js';
 import { isListedIn } from '@/services/screening/country-codes.js';
 import {
@@ -70,6 +77,7 @@ import {
 } from '@/services/screening/index-build.js';
 import {
   buildPartsFtsMatch,
+  hasSeparateInitials,
   holdsEveryPart,
   letterPhrases,
   type NameOwner,
@@ -114,7 +122,9 @@ import {
   type PreviousHarvest,
 } from '@/services/screening/sanctions-ingest.js';
 import {
+  ADDRESS_FTS_TABLE,
   ADDRESS_PLACE_TABLE,
+  ADDRESS_TABLE,
   createLeiNameNormalizedIndex,
   DESIGNATION_RELATIONSHIP_TABLE,
   DESIGNATION_TABLE,
@@ -867,6 +877,7 @@ export class ScreeningService {
     if (dataVersion !== this.designationIndexesCheckedAt) {
       const state = await this.designationMirror.store.readState();
       const stale = () => ({
+        addresses: addressIndexStale(raw, state),
         identifiers: identifierIndexStale(raw, state),
         names: nameIndexStale(raw, state),
       });
@@ -878,13 +889,18 @@ export class ScreeningService {
        * the moment it wrote. A check with nothing to write takes no lock.
        */
       const mode =
-        due.identifiers || due.names || designationAuxSchemaIncomplete(raw)
+        due.addresses || due.identifiers || due.names || designationAuxSchemaIncomplete(raw)
           ? 'immediate'
           : 'deferred';
-      const { identifiers: identifiersRebuilt, names: namesRebuilt } = raw.transaction(() => {
+      const {
+        addresses: addressesRebuilt,
+        identifiers: identifiersRebuilt,
+        names: namesRebuilt,
+      } = raw.transaction(() => {
         const now = stale();
         if (now.identifiers) rebuildIdentifierIndex(raw, state);
-        else ensureDesignationAuxSchema(raw);
+        if (now.addresses) rebuildAddressIndex(raw, state);
+        if (!now.identifiers && !now.addresses) ensureDesignationAuxSchema(raw);
         if (now.names) rebuildNameIndex(raw, syncStamp(state));
         return now;
       }, mode);
@@ -898,6 +914,12 @@ export class ScreeningService {
         logger.info(
           'Sanctions mirror — identifier index rebuilt from the stored designations',
           requestContextService.createRequestContext({ operation: 'mirror.identifierBackfill' }),
+        );
+      }
+      if (addressesRebuilt) {
+        logger.info(
+          'Sanctions mirror — address index rebuilt from the stored designations',
+          requestContextService.createRequestContext({ operation: 'mirror.addressBackfill' }),
         );
       }
       this.designationIndexesCheckedAt = dataVersion ?? null;
@@ -1011,6 +1033,10 @@ export class ScreeningService {
         `DELETE FROM ${IDENTIFIER_TABLE} WHERE designation_id = ?`,
       );
       const insertIdentifier = prepareIdentifierInsert(handle);
+      const deleteAddresses = handle.prepare(
+        `DELETE FROM ${ADDRESS_TABLE} WHERE designation_id = ?`,
+      );
+      const insertAddress = prepareAddressInsert(handle);
       const placeDelta = prepareAddressPlaceDelta(handle, ADDRESS_PLACE_TABLE);
 
       for (const d of designations) {
@@ -1040,6 +1066,8 @@ export class ScreeningService {
         writeNames(insertName, d.id, d.primaryName, d.payload.aliases);
         deleteIdentifiers.run(d.id);
         writeIdentifiers(insertIdentifier, d.id, d.payload.identifiers);
+        deleteAddresses.run(d.id);
+        writeAddresses(insertAddress, d.id, d.payload.addresses);
         applyAddressPlaceDelta(
           placeDelta,
           oldPlaces,
@@ -1196,25 +1224,28 @@ export class ScreeningService {
        * concurrent readers keep the old index until this transaction commits.
        */
       handle.exec(
-        `DROP TRIGGER ${NAME_TABLE}_supplement_ai; DROP TRIGGER ${NAME_TABLE}_supplement_ad;`,
+        `DROP TRIGGER ${NAME_TABLE}_supplement_ai; DROP TRIGGER ${NAME_TABLE}_supplement_ad; DROP TRIGGER ${ADDRESS_TABLE}_ai; DROP TRIGGER ${ADDRESS_TABLE}_ad;`,
       );
       handle.exec(
-        `DELETE FROM ${NAME_TABLE}; DELETE FROM ${IDENTIFIER_TABLE}; DELETE FROM ${ADDRESS_PLACE_TABLE};`,
+        `DELETE FROM ${NAME_TABLE}; DELETE FROM ${IDENTIFIER_TABLE}; DELETE FROM ${ADDRESS_TABLE}; DELETE FROM ${ADDRESS_PLACE_TABLE};`,
       );
       const insertName = prepareNameInsert(handle);
       const insertIdentifier = prepareIdentifierInsert(handle);
+      const insertAddress = prepareAddressInsert(handle);
       const placeCounts = new Map<string, number>();
       walkDesignations(handle, (row, payload) => {
         writeNames(insertName, row.id, row.primary_name, payload.aliases);
         writeIdentifiers(insertIdentifier, row.id, payload.identifiers);
+        writeAddresses(insertAddress, row.id, payload.addresses);
         addAddressPlaceCounts(placeCounts, designationAddressPlaces(payload.addresses));
       });
       writeAddressPlaces(handle, ADDRESS_PLACE_TABLE, placeCounts);
       handle.exec(
-        `INSERT INTO ${NAME_SUPPLEMENT_FTS_TABLE}(${NAME_SUPPLEMENT_FTS_TABLE}) VALUES ('rebuild');`,
+        `INSERT INTO ${NAME_SUPPLEMENT_FTS_TABLE}(${NAME_SUPPLEMENT_FTS_TABLE}) VALUES ('rebuild'); INSERT INTO ${ADDRESS_FTS_TABLE}(${ADDRESS_FTS_TABLE}) VALUES ('rebuild');`,
       );
       ensureDesignationAuxSchema(handle);
       writeIdentifierStamp(handle, stamp);
+      writeAddressStamp(handle, stamp);
       writeNameIndexStamp(handle, stamp);
       writeHarvestOutcomes(handle, outcomes, state.startedAt);
     });
@@ -1903,11 +1934,13 @@ export class ScreeningService {
 
   /**
    * Strict pass over `corpus`: every name holding every query token, exact (normalized
-   * equality) or strong, and every name one of whose legal-form readings
-   * ({@link readName}) holds every token of one of the query's, strong —
-   * a legal form present in any spelling of the same form. Unbounded — the most
-   * common token on the lists reaches 6,940 of 102,467 alias rows — so the set it
-   * returns is the whole strict set.
+   * equality) or strong; every name one of whose legal-form readings ({@link readName})
+   * holds every token of one of the query's, strong — a legal form present in any
+   * spelling of the same form; and every name matching the space-collapsed folded query
+   * (`REPLACE(normalized, ' ', '')`), strong, so a spacing-only variant (`Ansar Allah`
+   * ↔ `Ansarallah`, `Gazpromneft` ↔ `GAZPROM NEFT`, `陈 志` ↔ `陈志`) is never hidden
+   * when another hit settles the list. Unbounded — the most common token on the lists
+   * reaches 6,940 of 102,467 alias rows — so the set it returns is the whole strict set.
    *
    * `settledSources` are the lists whose strict hits need no completion: those with
    * a hit that holds without reading letters as a form. `SA` meets `S.A.` as the
@@ -2007,6 +2040,38 @@ export class ScreeningService {
         byDesignation.set(row.designation_id, this.rowToHit(row, 'strong'));
       }
     }
+
+    // Finally, names whose folded letters match the query once spaces are removed
+    // (`Ansar Allah` ↔ `Ansarallah`, `Sber Bank` ↔ `SBERBANK`, `陈 志` ↔ `陈志`).
+    // Runs after literal FTS and legal-form widening so an earlier `exact` or
+    // `strong` hit stays intact, never collapses separate single-letter initials on
+    // a `person` record (`V. V. Kozlov` vs `VV Kozlov`, `A.S. Rustom`), and settles
+    // a list only when both sides satisfy `inWords` under the entity reading so
+    // dotted forms (`Tupolev, a. s.`, `VOICE OF EUROPE S.R.O.`) stay unsettled.
+    const compact = args.normalizedQuery.replaceAll(' ', '');
+    const compactMatching = handle.prepare<NameJoinRow>(
+      `SELECT ${corpus.nameColumns}
+       FROM ${corpus.names} n
+       JOIN ${corpus.entries} d ON d.id = n.designation_id
+       WHERE REPLACE(n.normalized, ' ', '') = ?${args.sourceFilter}${args.typeFilter}
+       ORDER BY n.rowid`,
+    );
+    let queryHasInitials: boolean | undefined;
+    for (const row of compactMatching.all(compact)) {
+      const held = byDesignation.has(row.designation_id);
+      const source = row.source as SourceCode;
+      if (held && settledSources.has(source)) continue;
+      if (row.entity_type === 'person') {
+        queryHasInitials ??= hasSeparateInitials(args.query, args.normalizedQuery);
+        if (queryHasInitials || hasSeparateInitials(row.name, row.normalized)) continue;
+      }
+      const withoutLetters =
+        queryInWords.entity && inWords(readName(row.name, 'entity', row.normalized));
+      if (withoutLetters) settledSources.add(source);
+      if (held) continue;
+      byDesignation.set(row.designation_id, this.rowToHit(row, 'strong'));
+    }
+
     // Exact hits first, then strong; designation identity breaks same-band ties.
     // Identity is the total order pagination needs — without it, tied hits fall back
     // to incidental row-arrival/Map-insertion order and pages could overlap or drop rows.
@@ -2644,6 +2709,7 @@ export class ScreeningService {
     const rows = handle
       .prepare<IdentifierJoinRow>(
         `SELECT i.designation_id, i.type, i.value, i.country, i.validity, i.note,
+                i.issue_date, i.issue_date_circa, i.valid_from, i.expiration_date, i.expiration_date_circa,
                 d.source, d.source_entry_id, d.entity_type, d.primary_name, d.program
          FROM ${corpus.identifiers} i
          JOIN ${corpus.entries} d ON d.id = i.designation_id

@@ -63,6 +63,7 @@ const OPTIONAL_INPUTS: [
   ['sanctions_get_designation', 'relationshipsOffset', 0],
   ['sanctions_list_designations', 'sources', [...SOURCE_CODES], ['uk']],
   ['sanctions_list_designations', 'program', undefined, 'TEST-CONS'],
+  ['sanctions_list_designations', 'address', undefined, 'Test Street'],
   ['sanctions_list_designations', 'identifierType', undefined, 'imo'],
   [
     'sanctions_list_designations',

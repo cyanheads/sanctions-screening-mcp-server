@@ -113,7 +113,8 @@ describe('screenRemovedName', () => {
     ['Cash, Tornado', ['strong: TORNADO CASH']],
     ['Tornado', ['strong: TORNADO CASH']],
     ['Tornado Csh', []],
-    ['Tornadocash', []],
+    ['Tornadocash', ['strong: TORNADO CASH']],
+    ['Tornadocsh', []],
     ['Tornado Cash Classic', []],
     ['!!!', []],
     // One legal form in another spelling, as for a listed party.

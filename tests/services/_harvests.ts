@@ -25,26 +25,44 @@ export const DAY_3: Run = { start: '2026-12-03T04:00:00.000Z', end: '2026-12-03T
 
 /** What a result says of the lists a release through 0.8.0 harvested. */
 export const EU_UNREAD =
-  'eu was last harvested by an earlier version of this server, so document validity, contact details, remarks, and functions may be missing from its entries until its next successful refresh.';
+  'eu was last harvested by an earlier version of this server, so document validity, contact details, document dates, remarks, and functions may be missing from its entries until its next successful refresh.';
 export const OFAC_UNREAD =
-  'ofac_sdn and ofac_consolidated were last harvested by an earlier version of this server, so document validity, notes on identifiers, and remarks may be missing from their entries until their next successful refresh.';
+  'ofac_sdn and ofac_consolidated were last harvested by an earlier version of this server, so document validity, notes on identifiers, document dates, and remarks may be missing from their entries until their next successful refresh.';
 export const UK_UNREAD =
   'uk was last harvested by an earlier version of this server, so notes on identifiers, low-quality alias marks, positions, titles, and entity types may be missing from its entries until its next successful refresh.';
 export const UN_UNREAD =
-  'un was last harvested by an earlier version of this server, so notes on identifiers, former-name marks, roles, last-updated dates, and titles may be missing from its entries until its next successful refresh.';
+  'un was last harvested by an earlier version of this server, so notes on identifiers, document dates, former-name marks, roles, last-updated dates, and titles may be missing from its entries until its next successful refresh.';
 
-/** What a result says of the lists 0.8.1 through 0.9.5 harvested; the eu file has nothing newer to read. */
+/** What a result says of the lists 0.8.1 through 0.9.5 harvested. */
 export const V095_UNREAD = {
-  ofac: 'ofac_sdn and ofac_consolidated were last harvested by an earlier version of this server, so notes on identifiers and remarks may be missing from their entries until their next successful refresh.',
+  ofac: 'ofac_sdn and ofac_consolidated were last harvested by an earlier version of this server, so notes on identifiers, document dates, and remarks may be missing from their entries until their next successful refresh.',
+  eu: 'eu was last harvested by an earlier version of this server, so document dates may be missing from its entries until its next successful refresh.',
   uk: 'uk was last harvested by an earlier version of this server, so notes on identifiers, positions, titles, and entity types may be missing from its entries until its next successful refresh.',
-  un: 'un was last harvested by an earlier version of this server, so notes on identifiers and titles may be missing from its entries until its next successful refresh.',
+  un: 'un was last harvested by an earlier version of this server, so notes on identifiers, document dates, and titles may be missing from its entries until its next successful refresh.',
 };
+
+/** What a result says of the lists 0.9.6 harvested that gained document dates. */
+export const V096_ALL_UNREAD =
+  'ofac_sdn, ofac_consolidated, eu, and un were last harvested by an earlier version of this server, so document dates may be missing from their entries until their next successful refresh.';
+
+/** What a result says of one list 0.9.6 harvested that gained document dates. */
+export const v096Single = (code: SourceCode): string =>
+  `${code} was last harvested by an earlier version of this server, so document dates may be missing from its entries until its next successful refresh.`;
+
+function stampParserVersion(handle: SqliteHandle, version: 1 | 2): void {
+  handle.exec(
+    `UPDATE source_harvest SET parser_stamp = '${version}:' || harvested_at || '|' || attempt_started_at WHERE harvested_at IS NOT NULL`,
+  );
+}
 
 /** Restamp every recorded harvest as read by parser version 1, as 0.8.1 through 0.9.5 record it. */
 export function stampParserV1(handle: SqliteHandle): void {
-  handle.exec(
-    "UPDATE source_harvest SET parser_stamp = '1:' || harvested_at || '|' || attempt_started_at WHERE harvested_at IS NOT NULL",
-  );
+  stampParserVersion(handle, 1);
+}
+
+/** Restamp every recorded harvest as read by parser version 2, as 0.9.6 records it. */
+export function stampParserV2(handle: SqliteHandle): void {
+  stampParserVersion(handle, 2);
 }
 
 /** Each of `codes` harvested in `run`. */

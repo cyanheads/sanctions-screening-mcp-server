@@ -1,12 +1,19 @@
 /**
  * @fileoverview The read behind `sanctions_list_designations`: stored
- * designations by list, program, identifier category, and designation date, one
- * row per party, in a total order that offsets page through.
+ * designations by list, program, address, identifier category, and designation
+ * date, one row per party, in a total order that offsets page through.
  * @module services/screening/designation-listing
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
 import type { SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
+import {
+  addressQuery,
+  hasAllAddressTokens,
+  type IndexedAddressRow,
+  indexedAddress,
+  mergeAddresses,
+} from '@/services/screening/address-index.js';
 import {
   compareDesignationIdentity,
   completeOfacSources,
@@ -24,7 +31,12 @@ import {
   programFilter,
   readListPrograms,
 } from '@/services/screening/program-values.js';
-import { DESIGNATION_TABLE, IDENTIFIER_TABLE } from '@/services/screening/schema.js';
+import {
+  ADDRESS_FTS_TABLE,
+  ADDRESS_TABLE,
+  DESIGNATION_TABLE,
+  IDENTIFIER_TABLE,
+} from '@/services/screening/schema.js';
 import {
   type EntityType,
   type ListedDesignation,
@@ -47,6 +59,8 @@ export interface DateWindow {
 
 /** What to list; the filters combine. */
 export interface ListDesignationsOptions {
+  /** Require at least one published address holding every folded word of this text. */
+  address?: string;
   /** List only entries designated in this window, newest first. */
   designated?: DateWindow;
   /** Require at least one published identifier in this category. */
@@ -72,6 +86,24 @@ export interface UnplacedEntries {
   unreadable: number;
 }
 
+/** The entries of one list that every filter except `address` matches, left out for having no published address. */
+export interface WithoutAddressEntries {
+  /** All the entries of the list those other filters match, ones with addresses included. */
+  matching: number;
+  source: SourceCode;
+  /** Entries with no published address. */
+  withoutAddress: number;
+}
+
+/** The entries of one list passing `sources`, `program`, and `identifierType`, left out for having neither a published address nor a calendar designation date. */
+export interface WithoutAddressAndDateEntries {
+  /** All the entries of the list passing `sources`, `program`, and `identifierType`. */
+  matching: number;
+  source: SourceCode;
+  /** Entries with no published address and no calendar designation date. */
+  withoutAddressAndDate: number;
+}
+
 /** Result of a paged designation listing. */
 export interface ListDesignationsResult {
   designations: ListedDesignation[];
@@ -81,6 +113,10 @@ export interface ListDesignationsResult {
   totalAvailable: number;
   /** Each list with entries the date window left out for want of a date; empty without a window. */
   unplaced: UnplacedEntries[];
+  /** Each list with entries the address filter left out for having no published address; empty without `address`. */
+  withoutAddress: WithoutAddressEntries[];
+  /** Each list with entries left out for having neither a published address nor a calendar date; empty unless both `address` and `designated` are set. */
+  withoutAddressAndDate: WithoutAddressAndDateEntries[];
 }
 
 /** A matching entry before its page is read: what filters, groups, and orders it. */
@@ -110,15 +146,80 @@ export function listDesignations(
   opts: ListDesignationsOptions,
   sourceFilter: string,
 ): ListDesignationsResult {
-  const { designated, identifierType } = opts;
+  const { address, designated, identifierType } = opts;
   const asked = opts.program === undefined ? undefined : askedPrograms(opts.program);
+  const underProgram = asked && programFilter(asked);
+  const parsedAddress = address === undefined ? undefined : addressQuery(address);
+
+  const matching =
+    parsedAddress === undefined
+      ? readMatchingWithoutAddress(handle, sourceFilter, identifierType, designated, underProgram)
+      : readMatchingByAddress(
+          handle,
+          sourceFilter,
+          parsedAddress.ftsMatch,
+          parsedAddress.tokens,
+          identifierType,
+          designated,
+          underProgram,
+        );
+
+  const { placed, unplaced } = designated
+    ? placeInWindow(matching, designated)
+    : { placed: matching, unplaced: [] };
+  const { withoutAddress, withoutAddressAndDate } =
+    parsedAddress === undefined || parsedAddress.ftsMatch === null
+      ? { withoutAddress: [], withoutAddressAndDate: [] }
+      : countWithoutAddress(handle, sourceFilter, identifierType, designated, underProgram);
+
+  const parties = groupOfacCopies(placed.sort(compareDesignationIdentity));
+  // A party is dated by the record it is shown by, so its two records fold before
+  // this sort: after it, the newer one would be kept. The sort is stable, so
+  // entries of one day stay in identity order and offsets page through them.
+  if (designated) parties.sort(compareNewestFirst);
+  const offset = opts.offset ?? 0;
+  const page = completeOfacSources(
+    handle,
+    parties.slice(offset, offset + opts.limit),
+    opts.sources,
+  );
+  let designations = readPage(handle, page);
+  if (identifierType !== undefined) {
+    designations = withIdentifiers(
+      handle,
+      designations,
+      identifierType,
+      opts.includeIdentifiers ?? false,
+    );
+  }
+  if (parsedAddress !== undefined && designations.length > 0) {
+    designations = withAddresses(handle, designations, parsedAddress.tokens);
+  }
+  return {
+    designations,
+    totalAvailable: parties.length,
+    unplaced,
+    withoutAddress,
+    withoutAddressAndDate,
+    ...(asked ? { program: compareProgram(asked, readListPrograms(handle, sourceFilter)) } : {}),
+  };
+}
+
+/** Thin rows matching `sources`, `identifierType`, and `program` when no `address` filter is set. */
+function readMatchingWithoutAddress(
+  handle: SqliteHandle,
+  sourceFilter: string,
+  identifierType: IdentifierType | undefined,
+  designated: DateWindow | undefined,
+  underProgram: ((source: SourceCode, cell: string) => boolean) | undefined,
+): ThinRow[] {
   const columns = [
     'd.source',
     'd.source_entry_id',
     ...(designated === undefined ? [] : ['d.designation_date']),
-    ...(asked === undefined ? [] : ['d.program']),
+    ...(underProgram === undefined ? [] : ['d.program']),
   ].join(', ');
-  const hasProgram = asked === undefined ? '' : ' AND d.program IS NOT NULL';
+  const hasProgram = underProgram === undefined ? '' : ' AND d.program IS NOT NULL';
   const rows = handle
     .prepare<{
       designation_date?: string | null;
@@ -135,8 +236,7 @@ export function listDesignations(
     )
     .all(...(identifierType === undefined ? [] : [identifierType]));
 
-  const underProgram = asked && programFilter(asked);
-  const matching: ThinRow[] = rows
+  return rows
     .filter((row) => !underProgram || underProgram(row.source, row.program ?? ''))
     .map((row) => ({
       source: row.source,
@@ -144,30 +244,213 @@ export function listDesignations(
       sources: [row.source],
       ...(row.designation_date ? { designationDate: row.designation_date } : {}),
     }));
-  const { placed, unplaced } = designated
-    ? placeInWindow(matching, designated)
-    : { placed: matching, unplaced: [] };
+}
 
-  const parties = groupOfacCopies(placed.sort(compareDesignationIdentity));
-  // A party is dated by the record it is shown by, so its two records fold before
-  // this sort: after it, the newer one would be kept. The sort is stable, so
-  // entries of one day stay in identity order and offsets page through them.
-  if (designated) parties.sort(compareNewestFirst);
-  const offset = opts.offset ?? 0;
-  const page = completeOfacSources(
-    handle,
-    parties.slice(offset, offset + opts.limit),
-    opts.sources,
-  );
-  const designations = readPage(handle, page);
+/** Thin rows matching `address` (via FTS5 + full canonical token check), `sources`, `identifierType`, and `program`. */
+function readMatchingByAddress(
+  handle: SqliteHandle,
+  sourceFilter: string,
+  ftsMatch: string | null,
+  tokens: readonly string[],
+  identifierType: IdentifierType | undefined,
+  designated: DateWindow | undefined,
+  underProgram: ((source: SourceCode, cell: string) => boolean) | undefined,
+): ThinRow[] {
+  if (ftsMatch === null) return [];
+  const columns = [
+    'a.designation_id',
+    'a.normalized',
+    'd.source',
+    'd.source_entry_id',
+    ...(designated === undefined ? [] : ['d.designation_date']),
+    ...(underProgram === undefined ? [] : ['d.program']),
+  ].join(', ');
+  const hasProgram = underProgram === undefined ? '' : ' AND d.program IS NOT NULL';
+  const hasIdentifier =
+    identifierType === undefined
+      ? ''
+      : ` AND EXISTS (SELECT 1 FROM ${IDENTIFIER_TABLE} i WHERE i.category = ? AND i.designation_id = d.id)`;
+  const rows = handle
+    .prepare<{
+      designation_date?: string | null;
+      designation_id: string;
+      normalized: string;
+      program?: string;
+      source: SourceCode;
+      source_entry_id: string;
+    }>(
+      `SELECT ${columns}
+       FROM ${ADDRESS_FTS_TABLE} f
+       JOIN ${ADDRESS_TABLE} a ON a.rowid = f.rowid
+       JOIN ${DESIGNATION_TABLE} d ON d.id = a.designation_id
+       WHERE ${ADDRESS_FTS_TABLE} MATCH ?${sourceFilter}${hasProgram}${hasIdentifier}`,
+    )
+    .all(ftsMatch, ...(identifierType === undefined ? [] : [identifierType]));
+
+  const seen = new Set<string>();
+  const matching: ThinRow[] = [];
+  for (const row of rows) {
+    if (seen.has(row.designation_id)) continue;
+    if (underProgram && !underProgram(row.source, row.program ?? '')) continue;
+    if (!hasAllAddressTokens(row.normalized, tokens)) continue;
+    seen.add(row.designation_id);
+    matching.push({
+      source: row.source,
+      sourceEntryId: row.source_entry_id,
+      sources: [row.source],
+      ...(row.designation_date ? { designationDate: row.designation_date } : {}),
+    });
+  }
+  return matching;
+}
+
+/** True when calendar date `date` falls within the inclusive `window` bounds. */
+function withinDateBounds(date: string, { from, to }: DateWindow): boolean {
+  return (from === undefined || date >= from) && (to === undefined || date <= to);
+}
+
+/**
+ * Per-list counts of entries left out for lacking a published address:
+ * - `withoutAddress`: entries passing every other filter (`sources`, `program`,
+ *   `identifierType`, and `designated`) yet publishing no address.
+ * - `withoutAddressAndDate`: when `designated` is set, entries passing `sources`,
+ *   `program`, and `identifierType` that have neither a published address nor a
+ *   calendar designation date (empty when `designated` is unset). Entries with a
+ *   calendar date outside `designated` belong in neither bucket.
+ */
+function countWithoutAddress(
+  handle: SqliteHandle,
+  sourceFilter: string,
+  identifierType: IdentifierType | undefined,
+  designated: DateWindow | undefined,
+  underProgram: ((source: SourceCode, cell: string) => boolean) | undefined,
+): {
+  withoutAddress: WithoutAddressEntries[];
+  withoutAddressAndDate: WithoutAddressAndDateEntries[];
+} {
+  const noAddressExpr = `NOT EXISTS (SELECT 1 FROM ${ADDRESS_TABLE} a WHERE a.designation_id = d.id)`;
+  let bySource: Map<SourceCode, WithoutAddressEntries>;
+  const neitherBySource = new Map<SourceCode, WithoutAddressAndDateEntries>();
+
+  if (underProgram === undefined && designated === undefined && identifierType === undefined) {
+    // Fast covering-index aggregation when no other row filter needs table/JS reads.
+    const totals = handle
+      .prepare<{ matching: number; source: SourceCode }>(
+        `SELECT d.source, COUNT(*) AS matching FROM ${DESIGNATION_TABLE} d WHERE TRUE${sourceFilter} GROUP BY d.source`,
+      )
+      .all();
+    const withAddr = new Map(
+      handle
+        .prepare<{ source: SourceCode; with_address: number }>(
+          `SELECT d.source, COUNT(DISTINCT d.designation_id) AS with_address
+           FROM ${ADDRESS_TABLE} d
+           WHERE TRUE${sourceFilter}
+           GROUP BY d.source`,
+        )
+        .all()
+        .map((row) => [row.source, row.with_address]),
+    );
+    bySource = new Map(
+      totals.map((row) => [
+        row.source,
+        {
+          source: row.source,
+          matching: row.matching,
+          withoutAddress: row.matching - (withAddr.get(row.source) ?? 0),
+        },
+      ]),
+    );
+  } else if (
+    underProgram === undefined &&
+    designated === undefined &&
+    identifierType !== undefined
+  ) {
+    // Fast SQL aggregation when identifierType is set and neither program nor date needs JS checks.
+    const rows = handle
+      .prepare<{ matching: number; source: SourceCode; without_address: number }>(
+        `SELECT source, COUNT(*) AS matching, SUM(no_addr) AS without_address
+         FROM (
+           SELECT d.source,
+                  CASE WHEN ${noAddressExpr} THEN 1 ELSE 0 END AS no_addr
+           FROM ${IDENTIFIER_TABLE} i
+           JOIN ${DESIGNATION_TABLE} d ON d.id = i.designation_id
+           WHERE i.category = ?${sourceFilter}
+           GROUP BY i.designation_id
+         )
+         GROUP BY source`,
+      )
+      .all(identifierType);
+    bySource = new Map(
+      rows.map((row) => [
+        row.source,
+        {
+          source: row.source,
+          matching: row.matching,
+          withoutAddress: row.without_address,
+        },
+      ]),
+    );
+  } else {
+    const columns = [
+      'd.source',
+      `CASE WHEN ${noAddressExpr} THEN 1 ELSE 0 END AS no_addr`,
+      ...(designated === undefined ? [] : ['d.designation_date']),
+      ...(underProgram === undefined ? [] : ['d.program']),
+    ].join(', ');
+    const hasProgram = underProgram === undefined ? '' : ' AND d.program IS NOT NULL';
+    const rows = handle
+      .prepare<{
+        designation_date?: string | null;
+        no_addr: number;
+        program?: string;
+        source: SourceCode;
+      }>(
+        identifierType === undefined
+          ? `SELECT ${columns} FROM ${DESIGNATION_TABLE} d WHERE TRUE${sourceFilter}${hasProgram}`
+          : `SELECT ${columns} FROM ${IDENTIFIER_TABLE} i
+             JOIN ${DESIGNATION_TABLE} d ON d.id = i.designation_id
+             WHERE i.category = ?${sourceFilter}${hasProgram}
+             GROUP BY i.designation_id`,
+      )
+      .all(...(identifierType === undefined ? [] : [identifierType]));
+
+    bySource = new Map();
+    for (const row of rows) {
+      if (underProgram && !underProgram(row.source, row.program ?? '')) continue;
+      if (designated) {
+        let neither = neitherBySource.get(row.source);
+        if (!neither) {
+          neither = { source: row.source, matching: 0, withoutAddressAndDate: 0 };
+          neitherBySource.set(row.source, neither);
+        }
+        neither.matching += 1;
+
+        const date = row.designation_date ?? undefined;
+        if (!date || !isCalendarDate(date)) {
+          if (row.no_addr) neither.withoutAddressAndDate += 1;
+          continue;
+        }
+        if (!withinDateBounds(date, designated)) continue;
+      }
+      let list = bySource.get(row.source);
+      if (!list) {
+        list = { source: row.source, matching: 0, withoutAddress: 0 };
+        bySource.set(row.source, list);
+      }
+      list.matching += 1;
+      if (row.no_addr) list.withoutAddress += 1;
+    }
+  }
+
   return {
-    designations:
-      identifierType === undefined
-        ? designations
-        : withIdentifiers(handle, designations, identifierType, opts.includeIdentifiers ?? false),
-    totalAvailable: parties.length,
-    unplaced,
-    ...(asked ? { program: compareProgram(asked, readListPrograms(handle, sourceFilter)) } : {}),
+    withoutAddress: SOURCE_CODES.flatMap((code) => {
+      const entry = bySource.get(code);
+      return entry && entry.withoutAddress > 0 ? entry : [];
+    }),
+    withoutAddressAndDate: SOURCE_CODES.flatMap((code) => {
+      const entry = neitherBySource.get(code);
+      return entry && entry.withoutAddressAndDate > 0 ? entry : [];
+    }),
   };
 }
 
@@ -258,7 +541,9 @@ function withIdentifiers(
     [...new Set([source, ...sources])].map((code) => `${code}:${sourceEntryId}`);
   const rows = handle
     .prepare<IndexedIdentifierRow & { designation_id: string }>(
-      `SELECT designation_id, type, value, country, validity, note FROM ${IDENTIFIER_TABLE}
+      `SELECT designation_id, type, value, country, validity, note,
+              issue_date, issue_date_circa, valid_from, expiration_date, expiration_date_circa
+       FROM ${IDENTIFIER_TABLE}
        WHERE category = ? AND designation_id IN (SELECT value FROM json_each(?))
        ORDER BY rowid`,
     )
@@ -273,5 +558,38 @@ function withIdentifiers(
       matchingIdentifierCount: identifiers.length,
       ...(include ? { matchingIdentifiers: identifiers } : {}),
     };
+  });
+}
+
+/**
+ * Attach each entry's matching published addresses from every list `entry.sources`
+ * names (in `SOURCE_CODES` order, so `ofac_sdn` always precedes `ofac_consolidated`),
+ * deduplicated by `{ full, country }`.
+ */
+function withAddresses(
+  handle: SqliteHandle,
+  page: readonly ListedDesignation[],
+  tokens: readonly string[],
+): ListedDesignation[] {
+  const recordIds = ({ sourceEntryId, sources }: ListedDesignation) =>
+    sources.map((code) => `${code}:${sourceEntryId}`);
+  const rows = handle
+    .prepare<IndexedAddressRow & { designation_id: string }>(
+      `SELECT designation_id, normalized, full, country
+       FROM ${ADDRESS_TABLE}
+       WHERE designation_id IN (SELECT value FROM json_each(?))
+       ORDER BY rowid`,
+    )
+    .all(JSON.stringify(page.flatMap(recordIds)));
+  const byRecord = Map.groupBy(rows, (row) => row.designation_id);
+  return page.map((entry) => {
+    const matchingAddresses = recordIds(entry)
+      .map((id) =>
+        (byRecord.get(id) ?? [])
+          .filter((row) => hasAllAddressTokens(row.normalized, tokens))
+          .map(indexedAddress),
+      )
+      .reduce(mergeAddresses);
+    return { ...entry, matchingAddresses };
   });
 }

@@ -44,6 +44,7 @@ import {
   UK_UNREAD,
   UN_UNREAD,
   V095_UNREAD,
+  V096_ALL_UNREAD,
 } from './_harvests.js';
 import { freshService, holdRebuild, type SeededService } from './_helpers.js';
 import { serveLookupCorpus } from './_lookup-corpus.js';
@@ -604,10 +605,20 @@ describe('the notices over given states', () => {
 
   it('names what version 1 did not read, to a result that shows identifiers or whole records alone', () => {
     const stale = SOURCE_CODES.map((code) => state(code, { status: 'current' }, 1));
-    const unread = [V095_UNREAD.ofac, V095_UNREAD.uk, V095_UNREAD.un];
+    const unread = [V095_UNREAD.ofac, V095_UNREAD.eu, V095_UNREAD.uk, V095_UNREAD.un];
     expect(earlierParserNotices(stale, 'identifiers')).toEqual(unread);
     expect(earlierParserNotices(stale, 'record')).toEqual(unread);
     expect(earlierParserNotices(stale, 'names')).toEqual([]);
+  });
+
+  it('names document dates for version 2 harvests on ofac_sdn, ofac_consolidated, eu, and un alone (#194)', () => {
+    const stale = SOURCE_CODES.map((code) => state(code, { status: 'current' }, 2));
+    expect(earlierParserNotices(stale, 'identifiers')).toEqual([V096_ALL_UNREAD]);
+    expect(earlierParserNotices(stale, 'record')).toEqual([V096_ALL_UNREAD]);
+    expect(earlierParserNotices(stale, 'names')).toEqual([]);
+    expect(earlierParserNotices([state('uk', { status: 'current' }, 2)], 'identifiers')).toEqual(
+      [],
+    );
   });
 
   it('names only lists whose name marks are affected to a result that shows name types', () => {

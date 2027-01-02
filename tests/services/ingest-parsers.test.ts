@@ -5258,6 +5258,7 @@ describe('document validity', () => {
       type: 'National passport',
       value,
       country: 'KUWAIT',
+      expirationDate: '2006-12-29',
       ...(validity ? { validity } : {}),
     });
     const [entity] = parseEu(parseXml(VALIDITY_EU_XML));
@@ -5437,7 +5438,7 @@ describe('notes on identifiers, UK positions, titles, and entity types, and OFAC
   it('UN: a title is a feature, and a note goes on its document, or in a feature without a number', () => {
     expect(un().identifiers).toEqual([
       { type: 'Passport', value: '954242', country: 'Yemen', note: 'expired' },
-      { type: 'Passport', value: 'A717288' },
+      { type: 'Passport', value: 'A717288', issueDate: '2001' },
       { type: 'Document', value: '55130' },
     ]);
     expect(un().features).toEqual([
@@ -5635,6 +5636,310 @@ describe('EU contacts, remarks, and functions; UN roles and last-updated dates',
   ] as const)(
     '%s: streams the same records at every chunk size',
     async (_l, xml, parse, stream) => {
+      const oracle = parse(parseXml(xml));
+      for (const size of CHUNK_SIZES) {
+        const { records } = await streamAll(stream, xml, size);
+        expect(records, `chunk size ${size}`).toEqual(oracle);
+      }
+    },
+  );
+});
+
+// ─── Document issue and expiration dates (#194) ────────────────────────────────
+
+const ofacBound = (
+  tag: 'Start' | 'End',
+  from: [number, number, number],
+  to: [number, number, number] = from,
+  approximate = false,
+) =>
+  `<${tag} Approximate="${approximate}" YearFixed="false" MonthFixed="false" DayFixed="false"><From><Year>${from[0]}</Year><Month>${from[1]}</Month><Day>${from[2]}</Day></From><To><Year>${to[0]}</Year><Month>${to[1]}</Month><Day>${to[2]}</Day></To></${tag}>`;
+
+const ofacDocDate = (typeId: string, start: string, end: string) =>
+  `<DocumentDate IDRegDocDateTypeID="${typeId}"><DatePeriod CalendarTypeID="1" YearFixed="false" MonthFixed="false" DayFixed="false">${start}${end}</DatePeriod></DocumentDate>`;
+
+const DATES_OFAC_ADVANCED_XML = `<Sanctions>
+  <ReferenceValueSets>
+    <AliasTypeValues><AliasType ID="1403">Name</AliasType></AliasTypeValues>
+    <CountryValues><Country ID="11109" ISO2="IR">Iran</Country></CountryValues>
+    <IDRegDocDateTypeValues>
+      <IDRegDocDateType ID="1480">Issue Date</IDRegDocDateType>
+      <IDRegDocDateType ID="1481">Expiration Date</IDRegDocDateType>
+      <IDRegDocDateType ID="1482">Other Date</IDRegDocDateType>
+    </IDRegDocDateTypeValues>
+    <IDRegDocTypeValues>
+      <IDRegDocType ID="1571">Passport</IDRegDocType>
+      <IDRegDocType ID="1613">Cedula No.</IDRegDocType>
+    </IDRegDocTypeValues>
+    <PartySubTypeValues><PartySubType ID="4" PartyTypeID="1">Unknown</PartySubType></PartySubTypeValues>
+    <ValidityValues><Validity ID="1">Valid</Validity><Validity ID="2">Fraudulent</Validity></ValidityValues>
+  </ReferenceValueSets>
+  <IDRegDocuments>
+    <IDRegDocument ID="1995" IDRegDocTypeID="1571" IdentityID="2628" ValidityID="1">
+      <IDRegistrationNo>NO33301/862</IDRegistrationNo>
+      ${ofacDocDate('1480', ofacBound('Start', [1997, 10, 17]), ofacBound('End', [1997, 10, 17]))}
+      ${ofacDocDate('1481', ofacBound('Start', [2005, 10, 1]), ofacBound('End', [2005, 10, 1]))}
+    </IDRegDocument>
+    <IDRegDocument ID="1996" IDRegDocTypeID="1571" IdentityID="2628" ValidityID="1">
+      <IDRegistrationNo>M0003264580</IDRegistrationNo>
+    </IDRegDocument>
+    <IDRegDocument ID="1997" IDRegDocTypeID="1571" IdentityID="2628" ValidityID="1">
+      <IDRegistrationNo>H0100009</IDRegistrationNo>
+      ${ofacDocDate('1480', ofacBound('Start', [2002, 5, 1]), ofacBound('End', [2002, 5, 1]))}
+    </IDRegDocument>
+    <IDRegDocument ID="1994" IDRegDocTypeID="1571" IdentityID="2628" ValidityID="1">
+      <IDRegistrationNo>MONTH-ONLY</IDRegistrationNo>
+      ${ofacDocDate('1480', ofacBound('Start', [1997, 7, 1]), ofacBound('End', [1997, 7, 31]))}
+    </IDRegDocument>
+    <IDRegDocument ID="5080" IDRegDocTypeID="1613" IdentityID="2628" IssuedBy-CountryID="11109" ValidityID="1">
+      <IDRegistrationNo>YEAR-ONLY</IDRegistrationNo>
+      ${ofacDocDate('1480', ofacBound('Start', [1999, 1, 1]), ofacBound('End', [1999, 12, 31]))}
+    </IDRegDocument>
+    <IDRegDocument ID="28296" IDRegDocTypeID="1571" IdentityID="2628" IssuedBy-CountryID="11109" ValidityID="1">
+      <IDRegistrationNo>D10003923</IDRegistrationNo>
+      ${ofacDocDate('1481', ofacBound('Start', [2023, 8, 15]), ofacBound('End', [2024, 8, 15]))}
+    </IDRegDocument>
+    <IDRegDocument ID="28297" IDRegDocTypeID="1571" IdentityID="2628" ValidityID="2">
+      <Comment>Approx dates</Comment>
+      <IDRegistrationNo>CIRCA-1</IDRegistrationNo>
+      ${ofacDocDate('1480', ofacBound('Start', [1999, 1, 1], [1999, 1, 1], true), ofacBound('End', [1999, 12, 31]))}
+      ${ofacDocDate('1481', ofacBound('Start', [2009, 5, 1]), ofacBound('End', [2009, 5, 31], [2009, 5, 31], true))}
+      ${ofacDocDate('1482', ofacBound('Start', [2001, 1, 1]), ofacBound('End', [2001, 1, 1]))}
+      ${ofacDocDate('9999', ofacBound('Start', [2003, 1, 1]), ofacBound('End', [2003, 1, 1]))}
+    </IDRegDocument>
+  </IDRegDocuments>
+  <DistinctParties>${ofacParty('7874', '2628', 'DATED PARTY', [])}</DistinctParties>
+</Sanctions>`;
+
+const DATES_OFAC_STANDARD_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<sdnList>
+  <sdnEntry>
+    <uid>7874</uid>
+    <lastName>STANDARD DATED</lastName>
+    <sdnType>Individual</sdnType>
+    <idList>
+      <id><idType>Passport</idType><idNumber>P-EXACT</idNumber><idCountry>Iran</idCountry><issueDate>18 Jan 1984</issueDate><expirationDate>17 Jul 2011</expirationDate></id>
+      <id><idType>Passport</idType><idNumber>P-PREC</idNumber><issueDate>circa Jul 1997</issueDate><expirationDate>15 Aug 2023 to 15 Aug 2024</expirationDate></id>
+      <id><idType>Passport</idType><idNumber>P-YEAR</idNumber><issueDate>1999</issueDate><expirationDate>circa 2005</expirationDate></id>
+      <id><idType>Passport</idType><idNumber>P-RAW</idNumber><issueDate>Spring 2001</issueDate><expirationDate>N/A</expirationDate></id>
+      <id><idType>Passport</idType><idNumber>P-PLAIN</idNumber><issueDate> </issueDate><expirationDate/></id>
+    </idList>
+  </sdnEntry>
+</sdnList>`;
+
+const DATES_EU_XML = `<export>
+  ${euEntity('537', 'person', [
+    euAlias('Eu Dated One'),
+    '<identification knownExpired="true" knownFalse="false" reportedLost="false" revokedByIssuer="false" validTo="2014-02-21" number="347834" identificationTypeDescription="National passport" countryDescription="KUWAIT"/>',
+    '<identification knownExpired="false" knownFalse="false" reportedLost="false" revokedByIssuer="false" validTo="1995-09-13" number="456682" identificationTypeDescription="National passport" countryDescription="LIBYA"/>',
+    '<identification knownExpired="false" knownFalse="false" reportedLost="false" revokedByIssuer="false" number="203037" identificationTypeDescription="National passport" countryDescription="LIBYA"/>',
+  ])}
+  ${euEntity('7486', 'person', [
+    euAlias('Eu Distinct Dates'),
+    '<identification issueDate="2012-07-31" validFrom="2022-07-30" number="12CP63882.3FRA" identificationTypeDescription="National passport" countryDescription="FRANCE"/>',
+    '<identification issueDate="2015-01-02" validFrom="2015-01-03" validTo="2025-01-02" number="ALL-THREE" identificationTypeDescription="National passport" countryDescription="FRANCE"/>',
+    '<identification issueDate="2019-06-01" number="" identificationTypeDescription="National passport" countryDescription="FRANCE"/>',
+  ])}
+  ${euEntity('174984', 'enterprise', [
+    euAlias('Eu Duplicate Number Dated'),
+    '<identification issueDate="2002-09-20" number="1027802718437" identificationTypeDescription="Registration Number" countryDescription="RUSSIAN FEDERATION"/>',
+    '<identification issueDate="2001-11-01" number="1027802718437" identificationTypeDescription="Registration Number" countryDescription="RUSSIAN FEDERATION"/>',
+    '<identification issueDate="2001-11-01" number="1027802718437" identificationTypeDescription="Registration Number" countryDescription="RUSSIAN FEDERATION"/>',
+  ])}
+</export>`;
+
+const DATES_UN_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<CONSOLIDATED_LIST><INDIVIDUALS>
+  <INDIVIDUAL>
+    <DATAID>690727</DATAID><FIRST_NAME>UN</FIRST_NAME><SECOND_NAME>ISSUEONLY</SECOND_NAME>
+    <INDIVIDUAL_DOCUMENT>
+      <TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT><NUMBER>D00002264</NUMBER>
+      <ISSUING_COUNTRY>Afghanistan</ISSUING_COUNTRY>
+      <DATE_OF_ISSUE>2013-06-11</DATE_OF_ISSUE>
+      <NOTE>Expires 2018-06-11</NOTE>
+    </INDIVIDUAL_DOCUMENT>
+  </INDIVIDUAL>
+  <INDIVIDUAL>
+    <DATAID>110578</DATAID><FIRST_NAME>UN</FIRST_NAME><SECOND_NAME>BOTHDATES</SECOND_NAME>
+    <INDIVIDUAL_DOCUMENT>
+      <TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT><NUMBER>D0009925</NUMBER>
+      <DATE_OF_ISSUE>2022-05-22</DATE_OF_ISSUE>
+      <DATE_OF_EXPIRY>2027-05-22</DATE_OF_EXPIRY>
+    </INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT>
+      <TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT><NUMBER>AB850901</NUMBER>
+      <DATE_OF_EXPIRY>2026-12-11-04:00</DATE_OF_EXPIRY>
+    </INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT>
+      <TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT><NUMBER>UN-PLAIN</NUMBER>
+      <DATE_OF_ISSUE>N/A</DATE_OF_ISSUE>
+      <DATE_OF_EXPIRY> </DATE_OF_EXPIRY>
+    </INDIVIDUAL_DOCUMENT>
+    <INDIVIDUAL_DOCUMENT>
+      <TYPE_OF_DOCUMENT>Passport</TYPE_OF_DOCUMENT>
+      <DATE_OF_ISSUE>2020-01-01</DATE_OF_ISSUE>
+      <DATE_OF_EXPIRY>2025-01-01</DATE_OF_EXPIRY>
+    </INDIVIDUAL_DOCUMENT>
+  </INDIVIDUAL>
+</INDIVIDUALS></CONSOLIDATED_LIST>`;
+
+describe('document issue and expiration dates (#194)', () => {
+  it('OFAC advanced: reads Issue Date and Expiration Date at published precision, with circa, ignoring unknown types', () => {
+    const [party] = parseOfac(parseXml(DATES_OFAC_ADVANCED_XML), 'ofac_sdn');
+    expect(party?.payload.identifiers).toEqual([
+      {
+        type: 'Passport',
+        value: 'NO33301/862',
+        issueDate: '1997-10-17',
+        expirationDate: '2005-10-01',
+      },
+      { type: 'Passport', value: 'M0003264580' },
+      { type: 'Passport', value: 'H0100009', issueDate: '2002-05-01' },
+      { type: 'Passport', value: 'MONTH-ONLY', issueDate: '1997-07' },
+      { type: 'Cedula No.', value: 'YEAR-ONLY', country: 'Iran', issueDate: '1999' },
+      {
+        type: 'Passport',
+        value: 'D10003923',
+        country: 'Iran',
+        expirationDate: '2023-08-15/2024-08-15',
+      },
+      {
+        type: 'Passport',
+        value: 'CIRCA-1',
+        issueDate: '1999',
+        issueDateCirca: true,
+        expirationDate: '2009-05',
+        expirationDateCirca: true,
+        validity: 'Fraudulent',
+        note: 'Approx dates',
+      },
+    ]);
+    expect(Object.keys(party?.payload.identifiers[1] ?? {})).toEqual(['type', 'value']);
+  });
+
+  it('OFAC standard: parses issueDate and expirationDate display text, omitting blank placeholders', () => {
+    const [party] = parseOfac(parseXml(DATES_OFAC_STANDARD_XML), 'ofac_sdn');
+    expect(party?.payload.identifiers).toEqual([
+      {
+        type: 'Passport',
+        value: 'P-EXACT',
+        country: 'Iran',
+        issueDate: '1984-01-18',
+        expirationDate: '2011-07-17',
+      },
+      {
+        type: 'Passport',
+        value: 'P-PREC',
+        issueDate: '1997-07',
+        issueDateCirca: true,
+        expirationDate: '2023-08-15/2024-08-15',
+      },
+      {
+        type: 'Passport',
+        value: 'P-YEAR',
+        issueDate: '1999',
+        expirationDate: '2005',
+        expirationDateCirca: true,
+      },
+      { type: 'Passport', value: 'P-RAW', issueDate: 'Spring 2001' },
+      { type: 'Passport', value: 'P-PLAIN' },
+    ]);
+  });
+
+  it('EU: keeps issueDate, validFrom, and validTo distinct, never infers validity, and separates same-number docs by date', () => {
+    const records = parseEu(parseXml(DATES_EU_XML));
+    expect(byEntryId(records, '537').payload.identifiers).toEqual([
+      {
+        type: 'National passport',
+        value: '347834',
+        country: 'KUWAIT',
+        expirationDate: '2014-02-21',
+        validity: 'knownExpired',
+      },
+      {
+        type: 'National passport',
+        value: '456682',
+        country: 'LIBYA',
+        expirationDate: '1995-09-13',
+      },
+      { type: 'National passport', value: '203037', country: 'LIBYA' },
+    ]);
+    expect(byEntryId(records, '7486').payload.identifiers).toEqual([
+      {
+        type: 'National passport',
+        value: '12CP63882.3FRA',
+        country: 'FRANCE',
+        issueDate: '2012-07-31',
+        validFrom: '2022-07-30',
+      },
+      {
+        type: 'National passport',
+        value: 'ALL-THREE',
+        country: 'FRANCE',
+        issueDate: '2015-01-02',
+        validFrom: '2015-01-03',
+        expirationDate: '2025-01-02',
+      },
+    ]);
+    expect(byEntryId(records, '174984').payload.identifiers).toEqual([
+      {
+        type: 'Registration Number',
+        value: '1027802718437',
+        country: 'RUSSIAN FEDERATION',
+        issueDate: '2002-09-20',
+      },
+      {
+        type: 'Registration Number',
+        value: '1027802718437',
+        country: 'RUSSIAN FEDERATION',
+        issueDate: '2001-11-01',
+      },
+    ]);
+  });
+
+  it('UN: reads both DATE_OF_ISSUE and DATE_OF_EXPIRY via unDate, never extracting dates from NOTE', () => {
+    const records = parseUn(parseXml(DATES_UN_XML));
+    expect(byEntryId(records, '690727').payload.identifiers).toEqual([
+      {
+        type: 'Passport',
+        value: 'D00002264',
+        country: 'Afghanistan',
+        issueDate: '2013-06-11',
+        note: 'Expires 2018-06-11',
+      },
+    ]);
+    expect(byEntryId(records, '110578').payload.identifiers).toEqual([
+      {
+        type: 'Passport',
+        value: 'D0009925',
+        issueDate: '2022-05-22',
+        expirationDate: '2027-05-22',
+      },
+      { type: 'Passport', value: 'AB850901', expirationDate: '2026-12-11' },
+      { type: 'Passport', value: 'UN-PLAIN' },
+    ]);
+  });
+
+  it.each([
+    [
+      'OFAC advanced',
+      DATES_OFAC_ADVANCED_XML,
+      (doc: Record<string, unknown>) => parseOfac(doc, 'ofac_sdn'),
+      (chunks: AsyncIterable<string>, state: HarvestState) =>
+        streamOfacFromText(chunks, 'ofac_sdn', state),
+    ],
+    [
+      'OFAC standard',
+      DATES_OFAC_STANDARD_XML,
+      (doc: Record<string, unknown>) => parseOfac(doc, 'ofac_sdn'),
+      (chunks: AsyncIterable<string>, state: HarvestState) =>
+        streamOfacFromText(chunks, 'ofac_sdn', state),
+    ],
+    ['EU', DATES_EU_XML, parseEu, streamEuFromText],
+    ['UN', DATES_UN_XML, parseUn, streamUnFromText],
+  ] as const)(
+    '%s: streams the same dated identifiers at every chunk size',
+    async (_label, xml, parse, stream) => {
       const oracle = parse(parseXml(xml));
       for (const size of CHUNK_SIZES) {
         const { records } = await streamAll(stream, xml, size);

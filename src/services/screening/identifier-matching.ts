@@ -244,12 +244,17 @@ export function identifierProbes(
 
 /**
  * The same published identifier: a number marked `Fraudulent` and the same number
- * unmarked are two, and so is one number printed with two notes.
+ * unmarked are two, and so is one number printed with two notes or different dates.
  */
 const sameIdentifier = (a: IdentifierRecord, b: IdentifierRecord): boolean =>
   a.type === b.type &&
   a.value === b.value &&
   a.country === b.country &&
+  a.issueDate === b.issueDate &&
+  a.issueDateCirca === b.issueDateCirca &&
+  a.validFrom === b.validFrom &&
+  a.expirationDate === b.expirationDate &&
+  a.expirationDateCirca === b.expirationDateCirca &&
   a.validity === b.validity &&
   a.note === b.note;
 

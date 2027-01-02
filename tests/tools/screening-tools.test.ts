@@ -1602,8 +1602,18 @@ describe('UN reference numbers on both surfaces (issue #89)', () => {
       '**Entry ID:** FX-1010 | **UN reference:** QDe.110 | **Type:** organization',
     );
 
-    const fuzzy = await runToolContract(screenNameTool, {
+    const compact = await runToolContract(screenNameTool, {
       name: 'vanderbergshipping',
+      matchMode: 'strict',
+    });
+    expect(hitsOf(compact).find((h) => h.sourceEntryId === 'FX-1010')).toMatchObject({
+      matchType: 'strong',
+      unReferenceNumber: 'QDe.110',
+    });
+    expect(textOf(compact)).toContain('| **UN reference:** QDe.110 |');
+
+    const fuzzy = await runToolContract(screenNameTool, {
+      name: 'vanderbergshiping',
       matchMode: 'fuzzy',
     });
     expect(hitsOf(fuzzy).find((h) => h.sourceEntryId === 'FX-1010')).toMatchObject({
@@ -2389,6 +2399,141 @@ describe('OFAC ProfileRelationship links and UK entity details on sanctions_get_
     ]) {
       expect(ofac.structuredContent, `ofac:${ukField}`).not.toHaveProperty(ukField);
     }
+  });
+});
+
+describe('screen_name — space-collapsed strict matches on both surfaces (issue #182)', () => {
+  let seeded: SeededService;
+  beforeEach(async () => {
+    seeded = await seededGlobalService();
+    await recordRun(seeded.service, DAY_1, 'complete', harvested(DAY_1));
+    await seeded.service.ingestDesignations([
+      {
+        id: 'ca_terror:694393',
+        source: 'ca_terror',
+        sourceEntryId: '694393',
+        entityType: 'unknown',
+        primaryName: 'Hizballah',
+        payload: {
+          aliases: [
+            {
+              name: 'Ansar al-Allah (Followers of God/Partisans of God/God’s Helpers)',
+              nameType: 'aka',
+            },
+          ],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+      {
+        id: 'ca_terror:1497778',
+        source: 'ca_terror',
+        sourceEntryId: '1497778',
+        entityType: 'unknown',
+        primaryName: 'Ansarallah',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+    ]);
+    await storeRemovals(seeded.service, 950, '2025-05-01', [
+      removedEntity({ id: '48244', name: 'MOSHES FARM', type: 'Entity' }),
+    ]);
+  });
+  afterEach(async () => {
+    await seeded.cleanup();
+  });
+
+  it('returns spacing-only variants as strong on settled lists and in ofacRemovals on both surfaces, with paging', async () => {
+    const res = await runToolContract(screenNameTool, {
+      name: 'Ansar Allah',
+      sources: ['ca_terror'],
+    });
+    expect(res.isError).toBeFalsy();
+    const structured = res.structuredContent as {
+      fuzzySources?: string[];
+      hits: { matchType: string; matchedName: string; sourceEntryId: string }[];
+      totalAvailable: number;
+    };
+    expect(structured.totalAvailable).toBe(2);
+    expect(structured.fuzzySources).toBeUndefined();
+    expect(structured.hits).toMatchObject([
+      { sourceEntryId: '694393', matchType: 'strong' },
+      { sourceEntryId: '1497778', matchedName: 'Ansarallah', matchType: 'strong' },
+    ]);
+    const text = contentOf(res);
+    expect(text).toContain('### Ansarallah — strong');
+    expect(text).toContain('**Matched on:** "Ansarallah" (primary)');
+
+    // Cap & offset boundaries over compact hits.
+    const capped = await runToolContract(screenNameTool, {
+      name: 'Ansar Allah',
+      sources: ['ca_terror'],
+      limit: 1,
+    });
+    expect(capped.structuredContent).toMatchObject({
+      hasMore: true,
+      nextOffset: 1,
+      totalAvailable: 2,
+      hits: [{ sourceEntryId: '694393', matchType: 'strong' }],
+    });
+    const page2 = await runToolContract(screenNameTool, {
+      name: 'Ansar Allah',
+      sources: ['ca_terror'],
+      limit: 1,
+      offset: 1,
+    });
+    expect(page2.structuredContent).toMatchObject({
+      hasMore: false,
+      totalAvailable: 2,
+      hits: [{ sourceEntryId: '1497778', matchedName: 'Ansarallah', matchType: 'strong' }],
+    });
+    const pastEnd = await runToolContract(screenNameTool, {
+      name: 'Ansar Allah',
+      sources: ['ca_terror'],
+      offset: 10,
+    });
+    expect(pastEnd.structuredContent).toMatchObject({
+      hits: [],
+      hasMore: false,
+      totalAvailable: 2,
+    });
+    expect(contentOf(pastEnd)).toContain('No potential matches found');
+
+    // Space-collapsed OFAC removal surfaces as strong on both structuredContent and content[].
+    const removal = await runToolContract(screenNameTool, {
+      name: "Moshe's Farm",
+      sources: ['ofac_sdn'],
+    });
+    expect(removal.isError).toBeFalsy();
+    expect(removal.structuredContent).toMatchObject({
+      ofacRemovalsTotal: 1,
+      ofacRemovals: [
+        {
+          sourceEntryId: '48244',
+          primaryName: 'MOSHES FARM',
+          matchedName: 'MOSHES FARM',
+          matchType: 'strong',
+        },
+      ],
+    });
+    const removalText = contentOf(removal);
+    expect(removalText).toContain('### MOSHES FARM — strong · removed 2025-05-01');
+    expect(removalText).toContain('**Matched on:** "MOSHES FARM" (primary)');
+
+    // Later page omits ofacRemovals.
+    const removalPage2 = await runToolContract(screenNameTool, {
+      name: "Moshe's Farm",
+      sources: ['ofac_sdn'],
+      offset: 1,
+    });
+    expect(removalPage2.structuredContent).not.toHaveProperty('ofacRemovals');
   });
 });
 

@@ -287,7 +287,17 @@ describe('sanctions_get_designation format()', () => {
       identifiers: [
         { type: 'Passport', value: 'X1234567', country: 'RU' },
         { type: 'Tax ID', value: 'TIN-88' },
-        { type: 'Passport', value: 'X1234567', country: 'RU', validity: 'Fraudulent' },
+        {
+          type: 'Passport',
+          value: 'X1234567',
+          country: 'RU',
+          issueDate: '1997-10-17',
+          issueDateCirca: true,
+          validFrom: '1997-11-01',
+          expirationDate: '2005-10-01',
+          expirationDateCirca: true,
+          validity: 'Fraudulent',
+        },
         { type: 'MMSI', value: '572469210', validity: 'Fraudulent' },
         { type: 'Passport', value: 'D0009871', note: 'Expired 25 June 2014' },
       ],
@@ -318,7 +328,7 @@ describe('sanctions_get_designation format()', () => {
     expect(text.split('\n')).toEqual(
       expect.arrayContaining([
         '- **Passport:** X1234567 (RU)',
-        '- **Passport:** X1234567 (RU; validity: Fraudulent)',
+        '- **Passport:** X1234567 (RU; issued circa 1997-10-17; valid from 1997-11-01; expires circa 2005-10-01; validity: Fraudulent)',
         '- **MMSI:** 572469210 (validity: Fraudulent)',
         '- **Passport:** D0009871 (note: Expired 25 June 2014)',
       ]),
@@ -2095,6 +2105,10 @@ describe('sanctions_list_designations format()', () => {
           program: 'DPRK3',
           designationDate: '2019-09-13',
           matchingIdentifierCount: 8,
+          matchingAddresses: [
+            { full: '18 Luard Rd, Wan Chai, Hong Kong', country: 'Hong Kong' },
+            { full: '99 Commerce Way, Testopolis', country: 'Testland' },
+          ],
         },
       ],
       caveat: SCREENING_CAVEAT,
@@ -2108,6 +2122,10 @@ describe('sanctions_list_designations format()', () => {
     expect(text).toContain('**Program:** DPRK3');
     expect(text).toContain('**Designated:** 2019-09-13 (the `ofac_sdn` record)');
     expect(text).toContain('**Matching identifiers:** 8');
+    expect(text).toContain('**Matching addresses:**');
+    expect(text).toContain('- 18 Luard Rd, Wan Chai, Hong Kong\n');
+    expect(text).not.toContain('Hong Kong — Hong Kong');
+    expect(text).toContain('- 99 Commerce Way, Testopolis — Testland');
     expect(text).not.toContain('`27307`');
     expect(text).toMatch(/not a compliance determination/i);
   });
@@ -2135,6 +2153,7 @@ describe('sanctions_list_designations format()', () => {
     expect(text).not.toContain('Program:');
     expect(text).not.toContain('Designated:');
     expect(text).not.toContain('Matching identifiers:');
+    expect(text).not.toContain('Matching addresses:');
   });
 
   it('renders an empty listing with the decision-support caveat', () => {
@@ -2212,7 +2231,18 @@ describe('GLEIF tool text in content[] (issue #96)', () => {
     matchType: 'exact',
     matchedIdentifiers: [
       { type: fill(), value: fill() },
-      { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+      {
+        type: fill(),
+        value: fill(),
+        country: fill(),
+        issueDate: fill(),
+        issueDateCirca: true,
+        validFrom: fill(),
+        expirationDate: fill(),
+        expirationDateCirca: true,
+        validity: fill(),
+        note: fill(),
+      },
       { type: fill(), value: fill(), note: fill() },
     ],
     matchedOn,
@@ -2651,7 +2681,18 @@ describe('sanctions list text in content[] (issue #96)', () => {
         matchedIdentifiers: [
           { type: fill(), value: fill() },
           { type: fill(), value: fill(), country: fill() },
-          { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+          {
+            type: fill(),
+            value: fill(),
+            country: fill(),
+            issueDate: fill(),
+            issueDateCirca: true,
+            validFrom: fill(),
+            expirationDate: fill(),
+            expirationDateCirca: true,
+            validity: fill(),
+            note: fill(),
+          },
           { type: fill(), value: fill(), validity: fill() },
         ],
       },
@@ -2671,7 +2712,16 @@ describe('sanctions list text in content[] (issue #96)', () => {
         matchedValues: [fill(), fill()],
         matchedIdentifiers: [
           { type: fill(), value: fill() },
-          { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+          {
+            type: fill(),
+            value: fill(),
+            country: fill(),
+            issueDate: fill(),
+            validFrom: fill(),
+            expirationDate: fill(),
+            validity: fill(),
+            note: fill(),
+          },
         ],
       },
     ],
@@ -2700,7 +2750,18 @@ describe('sanctions list text in content[] (issue #96)', () => {
     identifiers: [
       { type: fill(), value: fill(), country: fill() },
       { type: fill(), value: fill() },
-      { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+      {
+        type: fill(),
+        value: fill(),
+        country: fill(),
+        issueDate: fill(),
+        issueDateCirca: true,
+        validFrom: fill(),
+        expirationDate: fill(),
+        expirationDateCirca: true,
+        validity: fill(),
+        note: fill(),
+      },
       { type: fill(), value: fill(), note: fill() },
     ],
     addresses: [{ full: fill(), country: fill() }, { full: fill() }],
@@ -2742,8 +2803,20 @@ describe('sanctions list text in content[] (issue #96)', () => {
         matchingIdentifierCount: 2,
         matchingIdentifiers: [
           { type: fill(), value: fill() },
-          { type: fill(), value: fill(), country: fill(), validity: fill(), note: fill() },
+          {
+            type: fill(),
+            value: fill(),
+            country: fill(),
+            issueDate: fill(),
+            issueDateCirca: true,
+            validFrom: fill(),
+            expirationDate: fill(),
+            expirationDateCirca: true,
+            validity: fill(),
+            note: fill(),
+          },
         ],
+        matchingAddresses: [{ full: fill(), country: fill() }, { full: fill() }],
       },
       {
         source: 'bis_el',

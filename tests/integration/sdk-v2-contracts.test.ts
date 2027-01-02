@@ -202,6 +202,26 @@ toolContractSuite(listDesignationsTool, {
       },
     },
     {
+      name: 'filters by published address and returns matchingAddresses on both surfaces',
+      input: { address: '1 Test St' },
+      assert: (result) => {
+        const structured = result.structuredContent as {
+          designations: {
+            matchingAddresses?: { country?: string; full: string }[];
+            sourceEntryId: string;
+          }[];
+          totalAvailable: number;
+        };
+        expect(structured.totalAvailable).toBe(1);
+        expect(structured.designations[0]).toMatchObject({
+          sourceEntryId: 'FX-1001',
+          matchingAddresses: [{ full: '1 Test Street, Testograd, Testland', country: 'Testland' }],
+        });
+        expect(renderContent(result.content)).toContain('**Matching addresses:**');
+        expect(renderContent(result.content)).toContain('- 1 Test Street, Testograd, Testland');
+      },
+    },
+    {
       name: 'returns an empty page past the end without calling it a clearance',
       input: { sources: ['ofac_sdn'], offset: 500 },
       assert: (result) => {
@@ -224,6 +244,12 @@ toolContractSuite(listDesignationsTool, {
       input: { program: '   ' },
       code: JsonRpcErrorCode.InvalidParams,
       reason: 'program_not_searchable',
+    },
+    {
+      name: 'rejects a whitespace-only address filter',
+      input: { address: '   ' },
+      code: JsonRpcErrorCode.InvalidParams,
+      reason: 'address_not_searchable',
     },
   ],
 });

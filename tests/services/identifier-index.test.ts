@@ -120,6 +120,112 @@ describe('a note a list prints on an identifier', () => {
   });
 });
 
+describe('document issue and expiration dates in the identifier index (#194)', () => {
+  const dated: IdentifierRecord = {
+    type: 'Passport',
+    value: 'DT990011',
+    country: 'France',
+    issueDate: '2012-07-31',
+    issueDateCirca: true,
+    validFrom: '2022-07-30',
+    expirationDate: '2025-07-31',
+    expirationDateCirca: true,
+    validity: 'knownExpired',
+    note: 'Renewed',
+  };
+  const regA: IdentifierRecord = {
+    type: 'Registration Number',
+    value: '1027802718437',
+    country: 'RUSSIAN FEDERATION',
+    issueDate: '2002-09-20',
+  };
+  const regB: IdentifierRecord = {
+    type: 'Registration Number',
+    value: '1027802718437',
+    country: 'RUSSIAN FEDERATION',
+    issueDate: '2001-11-01',
+  };
+  const undated: IdentifierRecord = { type: 'Passport', value: 'DT990022' };
+
+  it('round-trips every date field through lookup, listing, and cross-reference while omitting them on undated rows', async () => {
+    await svc.ingestDesignations([
+      publishing('eu:174984', 'organization', 'Dated Entity', [regA, regB]),
+      publishing('ofac_sdn:D-1', 'person', 'Dated Holder', [dated, undated]),
+    ]);
+    const hits = await svc.screenIdentifier({
+      value: 'DT990011',
+      type: 'passport',
+      sources: ['ofac_sdn'],
+    });
+    expect(hits.map((h) => h.matchedIdentifiers)).toEqual([[dated]]);
+
+    const plainHits = await svc.screenIdentifier({
+      value: 'DT990022',
+      type: 'passport',
+      sources: ['ofac_sdn'],
+    });
+    expect(plainHits[0]?.matchedIdentifiers).toEqual([undated]);
+    expect(Object.keys(plainHits[0]?.matchedIdentifiers[0] ?? {})).toEqual(['type', 'value']);
+
+    const euHits = await svc.screenIdentifier({
+      value: '1027802718437',
+      type: 'any',
+      sources: ['eu'],
+    });
+    expect(euHits[0]?.matchedIdentifiers).toEqual([regA, regB]);
+
+    const listing = await svc.listDesignations({
+      sources: ['ofac_sdn'],
+      identifierType: 'passport',
+      includeIdentifiers: true,
+      limit: 10,
+    });
+    expect(listing.designations[0]?.matchingIdentifierCount).toBe(2);
+    expect(listing.designations[0]?.matchingIdentifiers).toEqual([dated, undated]);
+
+    const entity: CrossReferenceEntity = {
+      lei: '253400DATEDENTITY000',
+      legalName: 'Unlisted Entity',
+      alternateNames: [],
+      jurisdiction: 'RU',
+      registrationAuthorityEntityId: '1027802718437',
+    };
+    const xref = await crossReferenceEntity(svc, entity, 10, createMockContext());
+    expect(xref.hits.map((h) => h.matchedIdentifiers)).toEqual([[regA, regB]]);
+  });
+
+  it("keeps same-number identifiers with different dates distinct across an OFAC party's two records", async () => {
+    const first: IdentifierRecord = {
+      type: 'Passport',
+      value: 'OFAC-D1',
+      issueDate: '1997-10-17',
+    };
+    const second: IdentifierRecord = {
+      type: 'Passport',
+      value: 'OFAC-D1',
+      issueDate: '2002-05-01',
+    };
+    await svc.ingestDesignations([
+      publishing('ofac_sdn:D-2', 'person', 'Split Dates', [first]),
+      publishing('ofac_consolidated:D-2', 'person', 'Split Dates', [first, second]),
+    ]);
+    const hits = await svc.screenIdentifier({
+      value: 'OFAC-D1',
+      type: 'passport',
+      sources: ['ofac_sdn', 'ofac_consolidated'],
+    });
+    expect(hits.map((h) => h.matchedIdentifiers)).toEqual([[first, second]]);
+    const listing = await svc.listDesignations({
+      sources: ['ofac_sdn', 'ofac_consolidated'],
+      identifierType: 'passport',
+      includeIdentifiers: true,
+      limit: 10,
+    });
+    expect(listing.designations[0]?.matchingIdentifierCount).toBe(2);
+    expect(listing.designations[0]?.matchingIdentifiers).toEqual([first, second]);
+  });
+});
+
 describe('personal identity numbers under local labels', () => {
   /** Two Turkish companies and a Romanian one hold their company number under a personal-ID label. */
   const ROMANIAN = publishing('ofac_sdn:54874', 'organization', 'NEST WISE TRADING S.R.L.', [

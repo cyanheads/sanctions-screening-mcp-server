@@ -76,4 +76,12 @@ describe('server instructions on initialize', () => {
       'In content[], a backslash before punctuation or a line break, and a numeric reference such as &#32; at the edge of a value, are Markdown encoding; structuredContent carries every string as written.',
     );
   });
+
+  it('guides callers on sanctions_list_designations address filtering (#192)', async () => {
+    const instructions = await advertisedInstructions();
+
+    expect(instructions).toContain(
+      'for address, pass a building name or street number and name rather than a full address, and remember an address match never establishes identity and an empty result never clears an address.',
+    );
+  });
 });

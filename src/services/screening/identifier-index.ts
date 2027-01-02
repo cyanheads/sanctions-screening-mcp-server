@@ -31,7 +31,7 @@ import type { IdentifierRecord } from '@/services/screening/types.js';
  * build used. Every index an earlier release wrote carries another prefix, or
  * none, and is rebuilt before a lookup reads it.
  */
-const IDENTIFIER_STAMP_VERSION = 'v3:';
+const IDENTIFIER_STAMP_VERSION = 'v4:';
 
 /** Record `stamp` ({@link syncStamp}) as the run the index now holds, under the current rules. */
 export function writeIdentifierStamp(handle: SqliteHandle, stamp: string): void {
@@ -92,8 +92,13 @@ export type IdentifierTable = typeof IDENTIFIER_TABLE | typeof OFAC_REMOVAL_IDEN
 /** The columns of either identifier index that hold an identifier as published. */
 export interface IndexedIdentifierRow {
   country: string | null;
+  expiration_date: string | null;
+  expiration_date_circa: number | null;
+  issue_date: string | null;
+  issue_date_circa: number | null;
   note: string | null;
   type: string;
+  valid_from: string | null;
   validity: string | null;
   value: string;
 }
@@ -104,6 +109,13 @@ export function indexedIdentifier(row: IndexedIdentifierRow): IdentifierRecord {
     type: row.type,
     value: row.value,
     ...(row.country ? { country: row.country } : {}),
+    ...(row.issue_date ? { issueDate: row.issue_date } : {}),
+    ...(row.issue_date && row.issue_date_circa ? { issueDateCirca: true as const } : {}),
+    ...(row.valid_from ? { validFrom: row.valid_from } : {}),
+    ...(row.expiration_date ? { expirationDate: row.expiration_date } : {}),
+    ...(row.expiration_date && row.expiration_date_circa
+      ? { expirationDateCirca: true as const }
+      : {}),
     ...(row.validity ? { validity: row.validity } : {}),
     ...(row.note ? { note: row.note } : {}),
   };
@@ -137,8 +149,8 @@ export function prepareIdentifierInsert(
   table: IdentifierTable = IDENTIFIER_TABLE,
 ): SqliteStatement {
   return handle.prepare(
-    `INSERT INTO ${table} (designation_id, category, key, number_key, type, value, country, validity, note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO ${table} (designation_id, category, key, number_key, type, value, country, validity, note, issue_date, issue_date_circa, valid_from, expiration_date, expiration_date_circa)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 }
 
@@ -165,6 +177,11 @@ export function writeIdentifiers(
       identifier.country ?? null,
       identifier.validity ?? null,
       identifier.note ?? null,
+      identifier.issueDate ?? null,
+      identifier.issueDateCirca ? 1 : null,
+      identifier.validFrom ?? null,
+      identifier.expirationDate ?? null,
+      identifier.expirationDateCirca ? 1 : null,
     );
   }
 }

@@ -8,11 +8,16 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { expect } from 'vitest';
 import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
-import type { IdentifierRecord, NormalizedDesignation } from '@/services/screening/types.js';
+import type {
+  AddressRecord,
+  IdentifierRecord,
+  NormalizedDesignation,
+} from '@/services/screening/types.js';
 
 interface ListedRow {
   designationDate?: string;
   entityType: string;
+  matchingAddresses?: AddressRecord[];
   matchingIdentifierCount?: number;
   matchingIdentifiers?: IdentifierRecord[];
   primaryName: string;

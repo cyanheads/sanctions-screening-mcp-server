@@ -32,6 +32,8 @@ export const REFERENCE_NUMBER_INDEX = 'designation_source_reference_number_idx';
 export const UN_REFERENCE_NUMBER_INDEX = 'designation_source_un_reference_number_idx';
 /** Per-name/alias matching index, projected from `designation.payload`. */
 export const NAME_TABLE = 'name';
+/** Expression index over `REPLACE(name.normalized, ' ', '')` for space-collapsed strict matches. */
+export const NAME_COMPACT_INDEX = 'idx_name_compact';
 /** FTS5 external-content index over `name.normalized` — the shape every release's strict match reads. */
 export const NAME_FTS_TABLE = 'name_fts';
 /** FTS5 external-content index over `name`'s fold tokens, suffix terms, and phonetic keys, for fuzzy blocking. */
@@ -46,6 +48,12 @@ export const ADDRESS_PLACE_TABLE = 'address_place';
 export const IDENTIFIER_TABLE = 'designation_identifier';
 /** One row: the sync-state stamp of the designation data the identifier index was built from. */
 export const IDENTIFIER_STAMP_TABLE = 'designation_identifier_stamp';
+/** Per-address search index, projected from `designation.payload.addresses`. */
+export const ADDRESS_TABLE = 'designation_address';
+/** FTS5 external-content index over `designation_address.normalized` (folded + 7 street-word equivalences). */
+export const ADDRESS_FTS_TABLE = 'designation_address_fts';
+/** One row: the sync-state stamp of the designation data the address index was built from. */
+export const ADDRESS_STAMP_TABLE = 'designation_address_stamp';
 /** One row per sanctions list: its last successful harvest, that document's date, and its last attempt. */
 export const SOURCE_HARVEST_TABLE = 'source_harvest';
 /** OFAC `<ProfileRelationship>` edges, keyed by `(source, relationship_id)` and indexed both ways. */
@@ -54,6 +62,8 @@ export const DESIGNATION_RELATIONSHIP_TABLE = 'designation_relationship';
 export const OFAC_REMOVAL_TABLE = 'ofac_removal';
 /** Per-name index of the removed entries, projected from `ofac_removal.payload`. */
 export const OFAC_REMOVAL_NAME_TABLE = 'ofac_removal_name';
+/** Expression index over `REPLACE(ofac_removal_name.normalized, ' ', '')` for space-collapsed strict matches. */
+export const OFAC_REMOVAL_NAME_COMPACT_INDEX = 'idx_ofac_removal_name_compact';
 /** FTS5 external-content index over `ofac_removal_name.normalized`, in the shape of `name_fts`. */
 export const OFAC_REMOVAL_NAME_FTS_TABLE = 'ofac_removal_name_fts';
 /** Per-identifier index of the removed entries, projected from `ofac_removal.payload`. */
@@ -249,9 +259,10 @@ export const leiStoreSpec: Omit<SqliteMirrorStoreSpec, 'path'> = {
  * that release, which writes names without it, still can.
  *
  * `designation_identifier.number_key` holds the key of the number alone where a
- * list prints a label inside the value (`INN: 7831000122`). It, `validity`, and
- * `note` are nullable, so an earlier release, which writes none of them, can still
- * insert.
+ * list prints a label inside the value (`INN: 7831000122`). It, `validity`,
+ * `note`, and the five document-date columns (`issue_date`, `issue_date_circa`,
+ * `valid_from`, `expiration_date`, `expiration_date_circa`) are nullable, so an
+ * earlier release, which writes none of them, can still insert.
  *
  * The `ofac_removal` tables hold the entries OFAC has removed, apart from
  * `designation` and `name` because every release reads those as current listings.
@@ -275,6 +286,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_name_designation ON ${NAME_TABLE}(designation_id);
     CREATE INDEX IF NOT EXISTS idx_name_normalized ON ${NAME_TABLE}(normalized);
+    CREATE INDEX IF NOT EXISTS ${NAME_COMPACT_INDEX}
+      ON ${NAME_TABLE}(REPLACE(normalized, ' ', ''));
 
     CREATE VIRTUAL TABLE IF NOT EXISTS ${NAME_FTS_TABLE}
       USING fts5(normalized, content='${NAME_TABLE}', content_rowid='rowid',
@@ -325,15 +338,20 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
     END;
 
     CREATE TABLE IF NOT EXISTS ${IDENTIFIER_TABLE} (
-      designation_id TEXT NOT NULL,
-      category       TEXT NOT NULL,
-      key            TEXT NOT NULL,
-      type           TEXT NOT NULL,
-      value          TEXT NOT NULL,
-      country        TEXT,
-      number_key     TEXT,
-      validity       TEXT,
-      note           TEXT
+      designation_id        TEXT NOT NULL,
+      category              TEXT NOT NULL,
+      key                   TEXT NOT NULL,
+      type                  TEXT NOT NULL,
+      value                 TEXT NOT NULL,
+      country               TEXT,
+      number_key            TEXT,
+      validity              TEXT,
+      note                  TEXT,
+      issue_date            TEXT,
+      issue_date_circa      INTEGER,
+      valid_from            TEXT,
+      expiration_date       TEXT,
+      expiration_date_circa INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_identifier_key ON ${IDENTIFIER_TABLE}(key, category);
     CREATE INDEX IF NOT EXISTS idx_identifier_number_key
@@ -342,6 +360,33 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
     CREATE INDEX IF NOT EXISTS idx_identifier_category ON ${IDENTIFIER_TABLE}(category, designation_id);
 
     CREATE TABLE IF NOT EXISTS ${IDENTIFIER_STAMP_TABLE} (
+      id    INTEGER PRIMARY KEY CHECK (id = 1),
+      stamp TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ${ADDRESS_TABLE} (
+      designation_id TEXT NOT NULL,
+      source         TEXT NOT NULL,
+      normalized     TEXT NOT NULL,
+      full           TEXT NOT NULL,
+      country        TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_address_designation ON ${ADDRESS_TABLE}(designation_id);
+    CREATE INDEX IF NOT EXISTS idx_address_source ON ${ADDRESS_TABLE}(source, designation_id);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS ${ADDRESS_FTS_TABLE}
+      USING fts5(normalized, content='${ADDRESS_TABLE}', content_rowid='rowid',
+                 tokenize = 'unicode61 remove_diacritics 2');
+
+    CREATE TRIGGER IF NOT EXISTS ${ADDRESS_TABLE}_ai AFTER INSERT ON ${ADDRESS_TABLE} BEGIN
+      INSERT INTO ${ADDRESS_FTS_TABLE}(rowid, normalized) VALUES (new.rowid, new.normalized);
+    END;
+    CREATE TRIGGER IF NOT EXISTS ${ADDRESS_TABLE}_ad AFTER DELETE ON ${ADDRESS_TABLE} BEGIN
+      INSERT INTO ${ADDRESS_FTS_TABLE}(${ADDRESS_FTS_TABLE}, rowid, normalized)
+        VALUES ('delete', old.rowid, old.normalized);
+    END;
+
+    CREATE TABLE IF NOT EXISTS ${ADDRESS_STAMP_TABLE} (
       id    INTEGER PRIMARY KEY CHECK (id = 1),
       stamp TEXT NOT NULL
     );
@@ -394,6 +439,8 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
     );
     CREATE INDEX IF NOT EXISTS idx_ofac_removal_name_designation
       ON ${OFAC_REMOVAL_NAME_TABLE}(designation_id);
+    CREATE INDEX IF NOT EXISTS ${OFAC_REMOVAL_NAME_COMPACT_INDEX}
+      ON ${OFAC_REMOVAL_NAME_TABLE}(REPLACE(normalized, ' ', ''));
     CREATE VIRTUAL TABLE IF NOT EXISTS ${OFAC_REMOVAL_NAME_FTS_TABLE}
       USING fts5(normalized, content='${OFAC_REMOVAL_NAME_TABLE}', content_rowid='rowid',
                  tokenize = 'unicode61 remove_diacritics 2');
@@ -408,15 +455,20 @@ export function ensureDesignationAuxSchema(handle: SqliteHandle): void {
     END;
 
     CREATE TABLE IF NOT EXISTS ${OFAC_REMOVAL_IDENTIFIER_TABLE} (
-      designation_id TEXT NOT NULL,
-      category       TEXT NOT NULL,
-      key            TEXT NOT NULL,
-      number_key     TEXT,
-      type           TEXT NOT NULL,
-      value          TEXT NOT NULL,
-      country        TEXT,
-      validity       TEXT,
-      note           TEXT
+      designation_id        TEXT NOT NULL,
+      category              TEXT NOT NULL,
+      key                   TEXT NOT NULL,
+      number_key            TEXT,
+      type                  TEXT NOT NULL,
+      value                 TEXT NOT NULL,
+      country               TEXT,
+      validity              TEXT,
+      note                  TEXT,
+      issue_date            TEXT,
+      issue_date_circa      INTEGER,
+      valid_from            TEXT,
+      expiration_date       TEXT,
+      expiration_date_circa INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_ofac_removal_identifier_key
       ON ${OFAC_REMOVAL_IDENTIFIER_TABLE}(key, category);
@@ -464,10 +516,17 @@ function missingHarvestColumns(handle: SqliteHandle): string[] {
  */
 export function designationAuxSchemaIncomplete(handle: SqliteHandle): boolean {
   const table = handle.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
-  const missing = [ADDRESS_PLACE_TABLE, DESIGNATION_RELATIONSHIP_TABLE, OFAC_REMOVAL_TABLE].some(
-    (name) => !table.get(name),
+  const index = handle.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?");
+  const missingTable = [
+    ADDRESS_PLACE_TABLE,
+    ADDRESS_TABLE,
+    DESIGNATION_RELATIONSHIP_TABLE,
+    OFAC_REMOVAL_TABLE,
+  ].some((name) => !table.get(name));
+  const missingIndex = [NAME_COMPACT_INDEX, OFAC_REMOVAL_NAME_COMPACT_INDEX].some(
+    (name) => !index.get(name),
   );
-  return missing || missingHarvestColumns(handle).length > 0;
+  return missingTable || missingIndex || missingHarvestColumns(handle).length > 0;
 }
 
 /**
@@ -494,6 +553,14 @@ export function dropIdentifierIndexes(handle: SqliteHandle): void {
   handle.exec(
     `DROP TABLE IF EXISTS ${IDENTIFIER_TABLE}; DROP TABLE IF EXISTS ${OFAC_REMOVAL_IDENTIFIER_TABLE};`,
   );
+}
+
+/**
+ * Drop the address index and its FTS virtual table, for
+ * {@link ensureDesignationAuxSchema} to recreate on an address-index rebuild.
+ */
+export function dropAddressIndex(handle: SqliteHandle): void {
+  handle.exec(`DROP TABLE IF EXISTS ${ADDRESS_FTS_TABLE}; DROP TABLE IF EXISTS ${ADDRESS_TABLE};`);
 }
 
 /**

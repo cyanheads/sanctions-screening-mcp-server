@@ -546,8 +546,29 @@ const ValiditySchema = z
   .string()
   .optional()
   .describe(
-    "The list's own mark on an identifier it knows to be bad: Fraudulent (OFAC); Not valid (a removed OFAC entry); knownExpired, knownFalse, reportedLost, or revokedByIssuer (EU, several joined with '; '); or unknown (ValidityID N), an OFAC mark its file does not define. Absent when the list marks nothing. Only the OFAC and EU lists publish marks. note can say that an unmarked document is cancelled, revoked, forged, or expired, and no expiry date is read, so one that neither field marks can still have expired.",
+    "The list's own mark on an identifier it knows to be bad: Fraudulent (OFAC); Not valid (a removed OFAC entry); knownExpired, knownFalse, reportedLost, or revokedByIssuer (EU, several joined with '; '); or unknown (ValidityID N), an OFAC mark its file does not define. Absent when the list marks nothing. Only the OFAC and EU lists publish marks. Never inferred from expirationDate: a document with a past expirationDate can stay unmarked, and note can say that an unmarked or undated document is cancelled, revoked, forged, or expired.",
   );
+
+/**
+ * One published address, on every surface that returns a designation's addresses
+ * (`sanctions_get_designation` and `sanctions_list_designations`).
+ */
+export const AddressSchema = z
+  .object({
+    full: z.string().describe('Single-line rendering of the address.'),
+    country: z.string().optional().describe('Country, when published.'),
+  })
+  .describe('One published address.');
+
+/**
+ * Render one published address as escaped inline Markdown, naming `country`
+ * separately only when it is not already the last component of `full`.
+ */
+export function formatAddress(address: z.infer<typeof AddressSchema>): string {
+  const esc = escapeMarkdownInline;
+  const inFull = address.full === address.country || address.full.endsWith(`, ${address.country}`);
+  return `${esc(address.full)}${address.country && !inFull ? ` — ${esc(address.country)}` : ''}`;
+}
 
 /**
  * One identifier a designation publishes, on every surface that returns one. A use
@@ -563,12 +584,40 @@ export const IdentifierSchema = z
       ),
     value: z.string().describe('Identifier value exactly as published, letter case included.'),
     country: z.string().optional().describe('Issuing country/authority, when published.'),
+    issueDate: z
+      .string()
+      .optional()
+      .describe(
+        'Document issue date as published on ofac_*, eu, and un, in ISO 8601 at the precision published (YYYY-MM-DD, YYYY-MM, YYYY, or an interval such as 2023-08-15/2024-08-15); text with no ISO form stays as published. Distinct from validFrom on eu. Absent when unpublished.',
+      ),
+    issueDateCirca: z
+      .literal(true)
+      .optional()
+      .describe('Present when the source flags issueDate as approximate; never without issueDate.'),
+    validFrom: z
+      .string()
+      .optional()
+      .describe(
+        'Date from which the document is valid (eu validFrom only, YYYY-MM-DD), distinct from issueDate. Absent when unpublished.',
+      ),
+    expirationDate: z
+      .string()
+      .optional()
+      .describe(
+        'Document expiration date as published on ofac_*, eu (validTo), and un, in ISO 8601 at the precision published (YYYY-MM-DD, YYYY-MM, YYYY, or an interval); text with no ISO form stays as published. Never sets validity and never suppresses a match. Absent when unpublished.',
+      ),
+    expirationDateCirca: z
+      .literal(true)
+      .optional()
+      .describe(
+        'Present when the source flags expirationDate as approximate; never without expirationDate.',
+      ),
     validity: ValiditySchema,
     note: z
       .string()
       .optional()
       .describe(
-        "The list's own note on this identifier, as published (on ofac_*, uk, and un only): what kind of number it is, who issued it and in what name, its issue and expiry dates, a status such as cancelled, revoked, or expired, or another number. Nothing is read out of it, so a number printed only in a note is not found by sanctions_screen_identifier. Absent when the list prints none.",
+        "The list's own note on this identifier, as published (on ofac_*, uk, and un only): what kind of number it is, who issued it and in what name, issue or expiry dates printed only as free text, a status such as cancelled, revoked, or expired, or another number. Nothing is read out of it, so a number or date printed only in a note is not indexed or moved to the date fields. Absent when the list prints none.",
       ),
   })
   .describe('One identifier the designation publishes.');
@@ -642,18 +691,31 @@ export function screenedInputText({ input, value, nameType }: ScreenedInputOutpu
 }
 
 /**
- * An identifier's value as `format()` shows it, with its issuing country, its
- * list's mark, and its list's note: `040070827 (Mexico; validity: Fraudulent)`,
+ * An identifier's value as `format()` shows it, with its issuing country,
+ * published dates, its list's mark, and its list's note:
+ * `040070827 (Mexico; issued 1997-10-17; expires 2005-10-01; validity: Fraudulent)`,
  * `BP4199631 (note: Pakistan. Expired 25 June 2014.)`. Plain text, which the
  * caller escapes as one string.
  */
 export function identifierValueText({
   country,
+  expirationDate,
+  expirationDateCirca,
+  issueDate,
+  issueDateCirca,
   note,
+  validFrom,
   validity,
   value,
 }: Omit<z.infer<typeof IdentifierSchema>, 'type'>): string {
-  const details = [country, validity && `validity: ${validity}`, note && `note: ${note}`]
+  const details = [
+    country,
+    issueDate && `issued ${issueDateCirca ? 'circa ' : ''}${issueDate}`,
+    validFrom && `valid from ${validFrom}`,
+    expirationDate && `expires ${expirationDateCirca ? 'circa ' : ''}${expirationDate}`,
+    validity && `validity: ${validity}`,
+    note && `note: ${note}`,
+  ]
     .filter(Boolean)
     .join('; ');
   return details ? `${value} (${details})` : value;
@@ -670,7 +732,7 @@ export function matchedIdentifierText(identifier: z.infer<typeof IdentifierSchem
 
 /** What `matchType` says of a cross-reference hit, on `sanctions_get_entity` and `sanctions_trace_ownership`. */
 export const CROSS_REFERENCE_MATCH_TYPE_TEXT =
-  'Exact or strong, never approximate. strong: the listed name holds every word of a screened name, and can hold more, or it is that name without the legal form (Sovcomflot for PAO Sovcomflot), where the list gives the country of the jurisdiction. The annexes of Russian banks and state companies on eu_833 print no country and count as Russia. Absent when only an identifier matched.';
+  'Exact or strong, never approximate. strong: the listed name holds every word of a screened name, and can hold more, or matches the same letters with different spacing, or it is that name without the legal form (Sovcomflot for PAO Sovcomflot), where the list gives the country of the jurisdiction. The annexes of Russian banks and state companies on eu_833 print no country and count as Russia. Absent when only an identifier matched.';
 
 /**
  * The guidance for a capped cross-reference: every name it screened, to re-run

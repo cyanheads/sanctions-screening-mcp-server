@@ -34,6 +34,7 @@ import { entityResource } from '@/mcp-server/resources/definitions/entity.resour
 import type { SourcesPayload } from '@/mcp-server/tools/definitions/_shared.js';
 import { getDesignationTool } from '@/mcp-server/tools/definitions/get-designation.tool.js';
 import { getEntityTool } from '@/mcp-server/tools/definitions/get-entity.tool.js';
+import { listDesignationsTool } from '@/mcp-server/tools/definitions/list-designations.tool.js';
 import { listSourcesTool } from '@/mcp-server/tools/definitions/list-sources.tool.js';
 import { resolveEntityTool } from '@/mcp-server/tools/definitions/resolve-entity.tool.js';
 import { screenIdentifierTool } from '@/mcp-server/tools/definitions/screen-identifier.tool.js';
@@ -46,9 +47,15 @@ import {
 } from '@/services/screening/fixtures.js';
 import { loadGleifGoldenCopies, refreshGleif } from '@/services/screening/gleif-sync.js';
 import {
+  ADDRESS_FTS_TABLE,
+  ADDRESS_STAMP_TABLE,
+  ADDRESS_TABLE,
+  designationAuxSchemaIncomplete,
   designationStoreSpec,
   IDENTIFIER_TABLE,
   LEI_STATUS_INDEX,
+  NAME_COMPACT_INDEX,
+  OFAC_REMOVAL_NAME_COMPACT_INDEX,
   REFERENCE_NUMBER_INDEX,
   SOURCE_HARVEST_TABLE,
   UN_REFERENCE_NUMBER_INDEX,
@@ -839,7 +846,7 @@ describe('a 0.7.0 mirror opened by the current service', () => {
     ).toBe(1);
     expect(
       upgraded.prepare<{ stamp: string }>('SELECT stamp FROM designation_identifier_stamp').get(),
-    ).toEqual({ stamp: `v3:${startedAt}` });
+    ).toEqual({ stamp: `v4:${startedAt}` });
   });
 });
 
@@ -970,7 +977,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
     expect(await screenIdentifier('IMO 9900112')).toEqual(['ofac_sdn:MARKED-1']);
     const handle = await getScreeningService().designations.raw();
     expect(markedRows(handle)).toEqual(MARKED_ROWS);
-    expect(stamp(handle)).toBe('v3:|2026-09-24T04:00:00.000Z');
+    expect(stamp(handle)).toBe('v4:|2026-09-24T04:00:00.000Z');
 
     // The mark reaches the lookup's hit; an unmarked identifier has no such field.
     const lookUp = (value: string) =>
@@ -994,7 +1001,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
     expect(await screenIdentifier('IMO 9900112')).toEqual(['ofac_sdn:MARKED-1']);
     const handle = await getScreeningService().designations.raw();
     expect(markedRows(handle)).toEqual(MARKED_ROWS);
-    expect(stamp(handle)).toBe('v3:|2026-09-24T04:00:00.000Z');
+    expect(stamp(handle)).toBe('v4:|2026-09-24T04:00:00.000Z');
   });
 
   describe('while the current service is serving it (#124)', () => {
@@ -1045,7 +1052,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
         expect(stamp(other)).toBe('v1:|2026-09-24T04:00:00.000Z');
         expect(await markedHit()).toEqual(MARKED_HIT);
         expect(markedRows(other)).toEqual(MARKED_ROWS);
-        expect(stamp(other)).toBe('v3:|2026-09-24T04:00:00.000Z');
+        expect(stamp(other)).toBe('v4:|2026-09-24T04:00:00.000Z');
       }
     });
 
@@ -1073,7 +1080,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
       setRun('complete', '2026-09-25T04:00:00.000Z');
       expect(await screenIdentifier('9900124')).toEqual(['ofac_sdn:MARKED-1']);
       expect(await screenIdentifier('9900112')).toEqual([]);
-      expect(stamp(other)).toBe('v3:2026-09-25T04:00:00.000Z');
+      expect(stamp(other)).toBe('v4:2026-09-25T04:00:00.000Z');
     });
 
     it('serves an index under the current rules through a run, neither rebuilding it nor waiting for the writer', async () => {
@@ -1087,7 +1094,7 @@ describe('a 0.8.0 mirror opened by the current service', () => {
       } finally {
         other.exec('ROLLBACK');
       }
-      expect(stamp(other)).toBe('v3:|2026-09-24T04:00:00.000Z');
+      expect(stamp(other)).toBe('v4:|2026-09-24T04:00:00.000Z');
     });
 
     it('rebuilds an index an earlier release rewrote during a run', async () => {
@@ -1431,6 +1438,505 @@ describe('a 0.9.5 mirror opened by the current service', () => {
     await asEarlierRelease(openAsV095);
     expect(await held()).toEqual([noted.payload.identifiers]);
     expect(await removalsOf(REMOVED_WALLET)).toEqual(['FX-1101']);
+  });
+});
+
+describe('a 0.9.6 mirror opened by the current service (#194)', () => {
+  /** Both identifier indexes in the nine-column shape 0.9.6 gives them, with no date columns. */
+  const V096_IDENTIFIER_DDL = ['designation_identifier', 'ofac_removal_identifier']
+    .map(
+      (table) => `
+  DROP TABLE IF EXISTS ${table};
+  CREATE TABLE ${table} (
+    designation_id TEXT NOT NULL,
+    category       TEXT NOT NULL,
+    key            TEXT NOT NULL,
+    number_key     TEXT,
+    type           TEXT NOT NULL,
+    value          TEXT NOT NULL,
+    country        TEXT,
+    validity       TEXT,
+    note           TEXT
+  );`,
+    )
+    .join('');
+
+  const DATE_COLUMNS = [
+    'issue_date',
+    'issue_date_circa',
+    'valid_from',
+    'expiration_date',
+    'expiration_date_circa',
+  ];
+
+  const columnsOf = (handle: SqliteHandle, table: string) =>
+    handle
+      .prepare<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`)
+      .all()
+      .map((column) => column.name);
+
+  async function asEarlierRelease(write: (handle: SqliteHandle) => void): Promise<void> {
+    await getScreeningService().close();
+    resetScreeningService();
+    const store = sqliteMirrorStore({ path, ...designationStoreSpec });
+    write(await store.raw());
+    await store.close();
+    initScreeningService();
+  }
+
+  /** What 0.9.6's open leaves of both indexes: nine-column tables stamped `v3:`. */
+  function openAsV096(handle: SqliteHandle): void {
+    handle.exec(V096_IDENTIFIER_DDL);
+    handle.exec(
+      "INSERT INTO ofac_removal_identifier (designation_id, category, key, type, value) SELECT id, 'digital_currency_address', '0xfedcba9876543210fedcba9876543210fedcba98', 'Digital Currency Address - ETH', '0xfedcba9876543210fedcba9876543210fedcba98' FROM ofac_removal WHERE source_entry_id = 'FX-1101' LIMIT 1",
+    );
+    handle.exec(
+      "INSERT OR REPLACE INTO designation_identifier_stamp (id, stamp) VALUES (1, 'v3:|2026-09-24T04:00:00.000Z')",
+    );
+  }
+
+  const REMOVED_WALLET = '0xfedcba9876543210fedcba9876543210fedcba98';
+  const removalsOf = async (value: string) =>
+    (
+      await getScreeningService().screenRemovedIdentifier({
+        value,
+        type: 'any',
+        sources: ['ofac_sdn', 'ofac_consolidated'],
+      })
+    ).map((match) => match.sourceEntryId);
+
+  beforeEach(async () => {
+    const service = getScreeningService();
+    await service.recordChangePublications(
+      [{ publicationId: 2, uploadedAt: '2023-03-21T00:00:00' }],
+      '2026-12-28T04:00:00.000Z',
+    );
+    for (const file of FIXTURE_CHANGE_FILES) await service.ingestChangeFile(file);
+    await asEarlierRelease(openAsV096);
+  });
+
+  it('upgrades both identifier tables in place to v4: without a reload', async () => {
+    expect(await screenIdentifier('X1234567')).toEqual(['ofac_sdn:FX-1001']);
+    expect(await removalsOf(REMOVED_WALLET)).toEqual(['FX-1101']);
+    const handle = await getScreeningService().designations.raw();
+    for (const table of ['designation_identifier', 'ofac_removal_identifier']) {
+      expect(columnsOf(handle, table), table).toEqual(expect.arrayContaining(DATE_COLUMNS));
+    }
+    expect(
+      handle
+        .prepare<{ stamp: string }>('SELECT stamp FROM designation_identifier_stamp WHERE id = 1')
+        .get(),
+    ).toEqual({ stamp: 'v4:|2026-09-24T04:00:00.000Z' });
+  });
+
+  it('rebuilds document dates from stored payloads after a rollback to 0.9.6 and reopen', async () => {
+    const dated: NormalizedDesignation = {
+      id: 'eu:DATED-1',
+      source: 'eu',
+      sourceEntryId: 'DATED-1',
+      entityType: 'person',
+      primaryName: 'Dated Rollback Holder',
+      payload: {
+        aliases: [],
+        identifiers: [
+          {
+            type: 'National passport',
+            value: 'DT700700',
+            country: 'FRANCE',
+            issueDate: '2012-07-31',
+            issueDateCirca: true,
+            validFrom: '2022-07-30',
+            expirationDate: '2025-07-31',
+            expirationDateCirca: true,
+          },
+        ],
+        addresses: [],
+        datesOfBirth: [],
+        nationalities: [],
+      },
+    };
+    const service = getScreeningService();
+    await service.ingestDesignations([dated]);
+    const held = async () =>
+      (
+        await getScreeningService().screenIdentifier({
+          value: 'DT700700',
+          type: 'passport',
+          sources: ['eu'],
+        })
+      ).map((hit) => hit.matchedIdentifiers);
+    expect(await held()).toEqual([dated.payload.identifiers]);
+
+    await asEarlierRelease(openAsV096);
+    expect(await held()).toEqual([dated.payload.identifiers]);
+    expect(await removalsOf(REMOVED_WALLET)).toEqual(['FX-1101']);
+  });
+});
+
+describe('a 0.9.6 mirror upgraded in place for compact name indexes (#182)', () => {
+  async function asV096WithoutCompactIndexes(
+    write?: (handle: SqliteHandle) => void,
+  ): Promise<void> {
+    await getScreeningService().close();
+    resetScreeningService();
+    const store = sqliteMirrorStore({ path, ...designationStoreSpec });
+    const handle = await store.raw();
+    handle.exec(`DROP INDEX IF EXISTS ${NAME_COMPACT_INDEX}`);
+    handle.exec(`DROP INDEX IF EXISTS ${OFAC_REMOVAL_NAME_COMPACT_INDEX}`);
+    write?.(handle);
+    await store.close();
+    initScreeningService();
+  }
+
+  it('builds both compact expression indexes in place without rebuilding name or altering name_fts', async () => {
+    const service = getScreeningService();
+    await service.recordChangePublications(
+      [{ publicationId: 2, uploadedAt: '2023-03-21T00:00:00' }],
+      '2026-12-28T04:00:00.000Z',
+    );
+    for (const file of FIXTURE_CHANGE_FILES) await service.ingestChangeFile(file);
+    await service.ingestDesignations([
+      {
+        id: 'ca_terror:1497778',
+        source: 'ca_terror',
+        sourceEntryId: '1497778',
+        entityType: 'unknown',
+        primaryName: 'Ansarallah',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+    ]);
+
+    // Simulate a 0.9.6 mirror whose stamps are current (`v3:` names, `v4:` identifiers)
+    // but which lacks both compact expression indexes, plus a sentinel deletion in `name`
+    // that only a full name-index rebuild would erase.
+    let incompleteBefore = false;
+    await asV096WithoutCompactIndexes((handle) => {
+      handle.prepare("DELETE FROM name WHERE designation_id = 'ofac_sdn:FX-1001'").run();
+      incompleteBefore = designationAuxSchemaIncomplete(handle);
+    });
+    expect(incompleteBefore).toBe(true);
+
+    // First read upgrades in place and answers space-collapsed queries immediately.
+    const res = await runToolContract(screenNameTool, {
+      name: 'Ansar Allah',
+      sources: ['ca_terror'],
+    });
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toMatchObject({
+      hits: [{ sourceEntryId: '1497778', matchedName: 'Ansarallah', matchType: 'strong' }],
+    });
+
+    const upgraded = await getScreeningService().designations.raw();
+    expect(designationAuxSchemaIncomplete(upgraded)).toBe(false);
+    // Name index was NOT rebuilt and NAME_STAMP_VERSION stayed `v3:`.
+    expect(
+      upgraded
+        .prepare<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM name WHERE designation_id = 'ofac_sdn:FX-1001'",
+        )
+        .get()?.n,
+    ).toBe(0);
+    expect(
+      upgraded.prepare<{ stamp: string }>('SELECT stamp FROM name_index_stamp WHERE id = 1').get()
+        ?.stamp,
+    ).toMatch(/^v3:/);
+    // `name_fts` stays single-column.
+    expect(
+      upgraded
+        .prepare<{ name: string }>("SELECT name FROM pragma_table_info('name_fts')")
+        .all()
+        .map((column) => column.name),
+    ).toEqual(['normalized']);
+    // Both expression indexes exist and are used by EXPLAIN QUERY PLAN.
+    const namePlan = upgraded
+      .prepare<{ detail: string }>(
+        `EXPLAIN QUERY PLAN
+         SELECT n.designation_id FROM name n JOIN designation d ON d.id = n.designation_id
+         WHERE REPLACE(n.normalized, ' ', '') = ? ORDER BY n.rowid`,
+      )
+      .all('ansarallah')
+      .map((row) => row.detail)
+      .join('\n');
+    expect(namePlan).toContain(`USING INDEX ${NAME_COMPACT_INDEX}`);
+
+    const removalPlan = upgraded
+      .prepare<{ detail: string }>(
+        `EXPLAIN QUERY PLAN
+         SELECT n.designation_id FROM ofac_removal_name n JOIN ofac_removal d ON d.id = n.designation_id
+         WHERE REPLACE(n.normalized, ' ', '') = ? ORDER BY n.rowid`,
+      )
+      .all('delistedmixerprotocol')
+      .map((row) => row.detail)
+      .join('\n');
+    expect(removalPlan).toContain(`USING INDEX ${OFAC_REMOVAL_NAME_COMPACT_INDEX}`);
+
+    // Space-collapsed removal match works via the upgraded index.
+    const removal = await runToolContract(screenNameTool, {
+      name: 'DelistedMixerProtocol',
+      sources: ['ofac_sdn'],
+    });
+    expect(removal.structuredContent).toMatchObject({
+      ofacRemovals: [{ sourceEntryId: 'FX-1101', matchType: 'strong' }],
+    });
+  });
+
+  it('keeps expression indexes maintained across rollback writes from 0.9.6', async () => {
+    const service = getScreeningService();
+    await service.recordChangePublications(
+      [{ publicationId: 2, uploadedAt: '2023-03-21T00:00:00' }],
+      '2026-12-28T04:00:00.000Z',
+    );
+    for (const file of FIXTURE_CHANGE_FILES) await service.ingestChangeFile(file);
+    // Force initial schema upgrade so both expression indexes exist on disk.
+    await service.sanctionsReady();
+    await service.close();
+    resetScreeningService();
+
+    // Simulate a rolled-back 0.9.6 process writing directly to `designation`, `name`,
+    // `ofac_removal`, and `ofac_removal_name` without knowing about the compact indexes.
+    const rolledBack = sqliteMirrorStore({ path, ...designationStoreSpec });
+    const rbHandle = await rolledBack.raw();
+    await rolledBack.applyBatch(
+      [
+        {
+          id: 'eu:RB-COMPACT',
+          source: 'eu',
+          source_entry_id: 'RB-COMPACT',
+          entity_type: 'organization',
+          primary_name: 'SBERBANK',
+          normalized_name: 'sberbank',
+          program: null,
+          legal_basis: null,
+          designation_date: null,
+          reference_number: null,
+          un_reference_number: null,
+          payload: JSON.stringify({
+            aliases: [],
+            identifiers: [],
+            addresses: [],
+            datesOfBirth: [],
+            nationalities: [],
+          }),
+        },
+      ],
+      [],
+    );
+    rbHandle
+      .prepare(
+        'INSERT INTO name (designation_id, name, normalized, phonetic, name_type) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run('eu:RB-COMPACT', 'SBERBANK', 'sberbank', doubleMetaphone('sberbank'), 'primary');
+    rbHandle
+      .prepare(
+        `INSERT INTO ofac_removal
+           (id, source, source_entry_id, entity_type, primary_name, removal_date, publication_id, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'ofac_sdn:RB-REM-1',
+        'ofac_sdn',
+        'RB-REM-1',
+        'organization',
+        'MOSHES FARM',
+        '2025-05-01',
+        2,
+        JSON.stringify({ aliases: [], identifiers: [] }),
+      );
+    rbHandle
+      .prepare(
+        'INSERT INTO ofac_removal_name (designation_id, name, normalized, name_type) VALUES (?, ?, ?, ?)',
+      )
+      .run('ofac_sdn:RB-REM-1', 'MOSHES FARM', 'moshes farm', 'primary');
+
+    // 0.9.6's own strict FTS query still sees what it wrote through single-column `name_fts`.
+    expect(releasedStrictHits(rbHandle, 'SBERBANK')).toContain('eu:RB-COMPACT · SBERBANK');
+    await rolledBack.close();
+
+    // Reopen on current code: SQLite maintained both expression indexes automatically.
+    initScreeningService();
+    const res = await runToolContract(screenNameTool, { name: 'Sber Bank', sources: ['eu'] });
+    expect(res.structuredContent).toMatchObject({
+      hits: [{ sourceEntryId: 'RB-COMPACT', matchedName: 'SBERBANK', matchType: 'strong' }],
+    });
+    const rem = await runToolContract(screenNameTool, {
+      name: "Moshe's Farm",
+      sources: ['ofac_sdn'],
+    });
+    expect(rem.structuredContent).toMatchObject({
+      ofacRemovals: [
+        { sourceEntryId: 'RB-REM-1', matchedName: 'MOSHES FARM', matchType: 'strong' },
+      ],
+    });
+  });
+});
+
+describe('a 0.9.6 mirror upgraded in place for the address index (#192)', () => {
+  async function dropAddressTables(write?: (handle: SqliteHandle) => void): Promise<void> {
+    await getScreeningService().close();
+    resetScreeningService();
+    const store = sqliteMirrorStore({ path, ...designationStoreSpec });
+    const handle = await store.raw();
+    handle.exec(`DROP TABLE IF EXISTS ${ADDRESS_FTS_TABLE}`);
+    handle.exec(`DROP TABLE IF EXISTS ${ADDRESS_TABLE}`);
+    handle.exec(`DROP TABLE IF EXISTS ${ADDRESS_STAMP_TABLE}`);
+    write?.(handle);
+    await store.close();
+    initScreeningService();
+  }
+
+  it('backfills designation_address and designation_address_fts in place without rebuilding name or identifiers', async () => {
+    const service = getScreeningService();
+    await service.ingestDesignations([
+      {
+        id: 'bis_el:ADDR-UPG-1',
+        source: 'bis_el',
+        sourceEntryId: 'ADDR-UPG-1',
+        entityType: 'organization',
+        primaryName: 'Address 01',
+        payload: {
+          aliases: [],
+          identifiers: [],
+          addresses: [
+            {
+              full: 'Unit D, 16/F One Capital Place, 18 Luard Rd, Wan Chai, Hong Kong',
+              country: 'HK',
+            },
+          ],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+    ]);
+
+    // Remove address tables and delete a sentinel row from `name` to prove only the
+    // address index rebuilds on upgrade, leaving `name` and `designation_identifier` untouched.
+    let incompleteBefore = false;
+    await dropAddressTables((handle) => {
+      handle.prepare("DELETE FROM name WHERE designation_id = 'ofac_sdn:FX-1001'").run();
+      incompleteBefore = designationAuxSchemaIncomplete(handle);
+    });
+    expect(incompleteBefore).toBe(true);
+
+    const res = await runToolContract(listDesignationsTool, {
+      sources: ['bis_el'],
+      address: '18 Luard Road',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toMatchObject({
+      totalAvailable: 1,
+      designations: [
+        {
+          source: 'bis_el',
+          sourceEntryId: 'ADDR-UPG-1',
+          matchingAddresses: [
+            {
+              full: 'Unit D, 16/F One Capital Place, 18 Luard Rd, Wan Chai, Hong Kong',
+              country: 'HK',
+            },
+          ],
+        },
+      ],
+    });
+
+    const upgraded = await getScreeningService().designations.raw();
+    expect(designationAuxSchemaIncomplete(upgraded)).toBe(false);
+    // Name index was NOT rebuilt; sentinel deletion survived and name_fts stays 1-column.
+    expect(
+      upgraded
+        .prepare<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM name WHERE designation_id = 'ofac_sdn:FX-1001'",
+        )
+        .get()?.n,
+    ).toBe(0);
+    expect(
+      upgraded
+        .prepare<{ stamp: string }>(`SELECT stamp FROM ${ADDRESS_STAMP_TABLE} WHERE id = 1`)
+        .get()?.stamp,
+    ).toMatch(/^v1:/);
+    expect(
+      upgraded
+        .prepare<{ name: string }>("SELECT name FROM pragma_table_info('name_fts')")
+        .all()
+        .map((column) => column.name),
+    ).toEqual(['normalized']);
+  });
+
+  it('stays readable after rollback to 0.9.6 and rebuilds addresses on reopen after a 0.9.6 sync', async () => {
+    const service = getScreeningService();
+    // Ensure address index is populated and stamped.
+    await service.sanctionsReady();
+    await service.close();
+    resetScreeningService();
+
+    // Simulate a rolled-back 0.9.6 process syncing a new designation and updating sync_state
+    // without touching designation_address or designation_address_stamp.
+    const rolledBack = sqliteMirrorStore({ path, ...designationStoreSpec });
+    const rbHandle = await rolledBack.raw();
+    await rolledBack.applyBatch(
+      [
+        {
+          id: 'bis_el:RB-ADDR-1',
+          source: 'bis_el',
+          source_entry_id: 'RB-ADDR-1',
+          entity_type: 'organization',
+          primary_name: 'Address 11',
+          normalized_name: 'address 11',
+          program: null,
+          legal_basis: null,
+          designation_date: null,
+          reference_number: null,
+          un_reference_number: null,
+          payload: JSON.stringify({
+            aliases: [],
+            identifiers: [],
+            addresses: [
+              { full: 'Flat/Rm A 12/F, 135 Bonham Strand, Sheung Wan, Hong Kong', country: 'HK' },
+            ],
+            datesOfBirth: [],
+            nationalities: [],
+          }),
+        },
+      ],
+      [],
+    );
+    rbHandle
+      .prepare(
+        'INSERT INTO name (designation_id, name, normalized, phonetic, name_type) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(
+        'bis_el:RB-ADDR-1',
+        'Address 11',
+        'address 11',
+        doubleMetaphone('address 11'),
+        'primary',
+      );
+    await rolledBack.writeState({
+      status: 'complete',
+      startedAt: '2026-12-30T04:00:00.000Z',
+      completedAt: '2026-12-30T04:05:00.000Z',
+      total: FIXTURE_DESIGNATIONS.length + 1,
+    });
+    // 0.9.6 reads its own strict FTS index cleanly despite the extra address tables.
+    expect(releasedStrictHits(rbHandle, 'Address 11')).toContain('bis_el:RB-ADDR-1 · Address 11');
+    await rolledBack.close();
+
+    // Reopen on current code: stamp mismatch rebuilds designation_address automatically.
+    initScreeningService();
+    const res = await runToolContract(listDesignationsTool, {
+      sources: ['bis_el'],
+      address: '135 Bonham Strand',
+    });
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toMatchObject({
+      totalAvailable: 1,
+      designations: [{ source: 'bis_el', sourceEntryId: 'RB-ADDR-1' }],
+    });
   });
 });
 

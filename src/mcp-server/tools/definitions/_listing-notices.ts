@@ -11,8 +11,15 @@ import type {
   ListDesignationsOptions,
   ListDesignationsResult,
   UnplacedEntries,
+  WithoutAddressAndDateEntries,
+  WithoutAddressEntries,
 } from '@/services/screening/designation-listing.js';
-import type { ListPrograms, ProgramReading } from '@/services/screening/program-values.js';
+import {
+  compactProgram,
+  hasWholeWordCompactSpan,
+  type ListPrograms,
+  type ProgramReading,
+} from '@/services/screening/program-values.js';
 import { fold } from '@/services/screening/text-matching.js';
 
 const count = new Intl.NumberFormat('en-US');
@@ -81,45 +88,87 @@ function unpublishedProgram(
 }
 
 /**
- * The longer published programs that hold `program` as whole words, which a filter
- * on it does not match. One list's name for a program can be a word of another's:
- * `Russia` is Canada's, `RUSSIA-EO14024` OFAC's. Each count is of every entry with the
- * longer program, one that carries both and is on the page included.
+ * The unmatched published programs that hold `program` as whole words (allowing
+ * adjacent whole words to join without spaces, so `SouthSudan` surfaces UK's
+ * South Sudan title without matching cross-word substrings like `broadcasting ban`),
+ * which a whole-program filter did not match. Excludes only `(source, compact)`
+ * pairs actually matched in `equal`, so duplicate-delimited queries like
+ * `"South Sudan, SouthSudan"` still surface unmatched lists carrying the same
+ * program under `"these other ones"` (keeping `"these longer ones"` when every
+ * surfaced program is strictly longer). One list's name for a program can be a
+ * word of another's: `Russia` is Canada's, `RUSSIA-EO14024` OFAC's. Each count
+ * is of every entry with the surfaced program, one that carries both and is on
+ * the page included.
  */
-function longerPrograms(program: string, { containing, equal }: ProgramReading): string[] {
-  const asked = fold(program);
-  const longer = containing.flatMap(({ programs, source }) => {
-    const held = programs.filter(
-      ({ folded }) => folded !== asked && ` ${folded} `.includes(` ${asked} `),
-    );
+function longerPrograms(program: string, { equal, published }: ProgramReading): string[] {
+  if (equal.length === 0) return [];
+  const matchedPairs = new Set(
+    equal.flatMap(({ programs, source }) =>
+      programs.map(({ folded }) => `${source}\0${compactProgram(folded)}`),
+    ),
+  );
+  const matchedCompacts = new Set(
+    equal.flatMap(({ programs }) => programs.map(({ folded }) => compactProgram(folded))),
+  );
+  let hasSameCompact = false;
+  const other = published.flatMap(({ programs, source }) => {
+    const held = programs.filter(({ folded }) => {
+      const compact = compactProgram(folded);
+      if (matchedPairs.has(`${source}\0${compact}`)) return false;
+      for (const target of matchedCompacts) {
+        if (hasWholeWordCompactSpan(folded, target)) {
+          if (matchedCompacts.has(compact)) hasSameCompact = true;
+          return true;
+        }
+      }
+      return false;
+    });
     return held.length > 0 ? [{ source, programs: held }] : [];
   });
-  if (equal.length === 0 || longer.length === 0) return [];
+  if (other.length === 0) return [];
+  const kind = hasSameCompact ? 'other' : 'longer';
   return [
-    `"${program}" is a program of its own on ${and.format(equal.map(({ source }) => source))}. It does not match these longer ones, each with the stored entries that carry it: ${programsText(longer)}. Pass one of them to list its entries.`,
+    `"${program}" is a program of its own on ${and.format(equal.map(({ source }) => source))}. It does not match these ${kind} ones, each with the stored entries that carry it: ${programsText(other)}. Pass one of them to list its entries.`,
   ];
 }
 
 /** Why no entry matched, and what to check. */
 function emptyNotice(
-  { designated, identifierType, program }: ListDesignationsOptions,
+  { address, designated, identifierType, program }: ListDesignationsOptions,
   reading: ProgramReading | undefined,
 ): string[] {
   if (program !== undefined && reading && reading.equal.length === 0) {
     return unpublishedProgram(program, reading);
   }
+  const addressEmpty = address !== undefined && !fold(address);
+  if (addressEmpty && program === undefined) {
+    return [
+      `The address "${address}" has no letter or digit, so it matches nothing.`,
+      NOT_A_CLEARANCE,
+    ];
+  }
   const others = [
+    ...(address === undefined ? [] : [`address "${address}"`]),
     ...(identifierType === undefined ? [] : [`identifierType "${identifierType}"`]),
     ...(designated ? [windowText(designated)] : []),
-  ].join(' and ');
+  ];
+  const othersText = and.format(others);
   return [
     ...(reading
       ? [
           `The program "${program}" is published on the selected lists: ${programsText(reading.equal)}.`,
-          `None of those entries also matches ${others}.`,
+          `None of those entries also matches ${othersText}.`,
+          ...(addressEmpty
+            ? [`The address "${address}" has no letter or digit, so it matches nothing.`]
+            : []),
         ]
-      : [`No designations found on the selected lists${others && ` matching ${others}`}.`]),
+      : [`No designations found on the selected lists${othersText && ` matching ${othersText}`}.`]),
     NOT_A_CLEARANCE,
+    ...(address !== undefined && !addressEmpty
+      ? [
+          'Only published addresses are searched, and a full address can miss where a list shortens or splits words differently (such as Wan Chai and Wanchai): try a building name or street number and name.',
+        ]
+      : []),
     ...(identifierType === undefined
       ? []
       : ['An identifier published only in free-text remarks or notes is not indexed by category.']),
@@ -131,35 +180,90 @@ function emptyNotice(
   ];
 }
 
+/** One sentence naming each list whose eligible entries were left out for `lead`, or empty when none. */
+function leftOutSentence(
+  lead: string,
+  items: readonly { excluded: number; matching: number; source: string }[],
+  hasOtherFilters: boolean,
+): string[] {
+  const every = hasOtherFilters ? 'every entry the other filters match' : 'every entry';
+  const lists = items
+    .filter(({ excluded }) => excluded > 0)
+    .map(
+      ({ excluded, matching, source }) =>
+        `${count.format(excluded)} on ${source}${excluded === matching ? ` (${every})` : ''}`,
+    );
+  return lists.length > 0 ? [`${lead}, so left out: ${lists.join(', ')}.`] : [];
+}
+
+/** One sentence naming each list whose eligible entries were left out for having no published address. */
+function withoutAddressNotices(
+  withoutAddress: readonly WithoutAddressEntries[],
+  { designated, identifierType, program }: ListDesignationsOptions,
+): string[] {
+  return leftOutSentence(
+    'No published address',
+    withoutAddress.map(({ matching, source, withoutAddress: excluded }) => ({
+      excluded,
+      matching,
+      source,
+    })),
+    designated !== undefined || identifierType !== undefined || program !== undefined,
+  );
+}
+
 /** One sentence per reason entries were left out of a date window, naming each list's count. */
 function unplacedNotices(
   unplaced: readonly UnplacedEntries[],
-  { identifierType, program }: ListDesignationsOptions,
+  { address, identifierType, program }: ListDesignationsOptions,
 ): string[] {
-  const every =
-    identifierType === undefined && program === undefined
-      ? 'every entry'
-      : 'every entry the other filters match';
+  const hasOtherFilters =
+    address !== undefined || identifierType !== undefined || program !== undefined;
   return (
     [
       ['undated', 'No published designation date'],
       ['unreadable', 'Published date text that is not a calendar date'],
     ] as const
-  ).flatMap(([reason, lead]) => {
-    const lists = unplaced
-      .filter((list) => list[reason] > 0)
-      .map(
-        (list) =>
-          `${count.format(list[reason])} on ${list.source}${list[reason] === list.matching ? ` (${every})` : ''}`,
-      );
-    return lists.length > 0 ? [`${lead}, so left out: ${lists.join(', ')}.`] : [];
-  });
+  ).flatMap(([reason, lead]) =>
+    leftOutSentence(
+      lead,
+      unplaced.map((list) => ({
+        excluded: list[reason],
+        matching: list.matching,
+        source: list.source,
+      })),
+      hasOtherFilters,
+    ),
+  );
+}
+
+/** One sentence naming each list whose eligible entries were left out for having neither a published address nor a calendar date. */
+function withoutAddressAndDateNotices(
+  withoutAddressAndDate: readonly WithoutAddressAndDateEntries[],
+  { identifierType, program }: ListDesignationsOptions,
+): string[] {
+  return leftOutSentence(
+    'Neither a published address nor a calendar designation date',
+    withoutAddressAndDate.map(({ matching, source, withoutAddressAndDate: excluded }) => ({
+      excluded,
+      matching,
+      source,
+    })),
+    identifierType !== undefined || program !== undefined,
+  );
 }
 
 /** What the page `result` of the listing `opts` asked for needs said, in order. */
 export function listingNotices(
   opts: ListDesignationsOptions,
-  { designations, program, totalAvailable, unplaced }: ListDesignationsResult,
+  {
+    designations,
+    program,
+    totalAvailable,
+    unplaced,
+    withoutAddress,
+    withoutAddressAndDate,
+  }: ListDesignationsResult,
 ): string[] {
   const pageNotice =
     totalAvailable === 0
@@ -171,5 +275,11 @@ export function listingNotices(
         : [];
   const leftOut =
     opts.program !== undefined && program ? longerPrograms(opts.program, program) : [];
-  return [...pageNotice, ...leftOut, ...unplacedNotices(unplaced, opts)];
+  return [
+    ...pageNotice,
+    ...leftOut,
+    ...withoutAddressNotices(withoutAddress, opts),
+    ...unplacedNotices(unplaced, opts),
+    ...withoutAddressAndDateNotices(withoutAddressAndDate, opts),
+  ];
 }

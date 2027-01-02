@@ -873,8 +873,10 @@ describe('company names on both tool surfaces', () => {
       { matchedName: 'Freedom Star LLC', covered: 3 },
       // Its own alias `Star Company` holds one of the four words, so the full name stands for it.
       { matchedName: full, covered: 6 },
-      { matchedName: 'Joint Stock Company Star', covered: 1 },
+      // Spells 3/4 words with 2 tight distinctive words (`freedom` exact, `genral`~`general` near),
+      // so under #184 it ranks ahead of the 1-word #167 company.
       { matchedName: partial, covered: 3 },
+      { matchedName: 'Joint Stock Company Star', covered: 1 },
     ].map(({ covered, matchedName }) => ({
       matchedName,
       score: 1,
@@ -3080,5 +3082,273 @@ describe('rare-required fullNameWords, broad frequency tier, and one-edit near a
         (h) => h.sourceEntryId === '104',
       ),
     ).toBe(false);
+  });
+
+  it('ranks misspelled multi-word parties typed with a city or extra word above short #167 companies (#184)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      ...fillers('TRD', 'Trading', 201),
+      ...fillers('ST', 'State', 201),
+      ...fillers('IND', 'Industrial', 201),
+      ...fillers('INT', 'International', 201),
+      ...fillers('SRV', 'Services', 201),
+      // Address places: dubai, iraq, syria
+      ...Array.from({ length: 10 }, (_, i) =>
+        record(`un:DUB-${i}`, 'organization', `Unrelated Gulf Firm ${i}`, [
+          `${i + 1} Sheikh Zayed Road, Dubai, UAE`,
+        ]),
+      ),
+      ...Array.from({ length: 10 }, (_, i) =>
+        record(`un:IRQ-${i}`, 'organization', `Unrelated Tigris Firm ${i}`, [
+          `${i + 1} Al Mansour, Baghdad, Iraq`,
+        ]),
+      ),
+      ...Array.from({ length: 10 }, (_, i) =>
+        record(`un:SYR-${i}`, 'organization', `Unrelated Levant Firm ${i}`, [
+          `${i + 1} Mezzeh, Damascus, Syria`,
+        ]),
+      ),
+      // Short #167 competitors sorting ahead by list/ID (`ofac_sdn` before `uk`).
+      record('ofac_sdn:10', 'organization', 'Joint Stock Company Star'),
+      record('ofac_sdn:11', 'organization', 'AL SHAM COMPANY'),
+      record('ofac_sdn:12', 'organization', 'SBIG'),
+      record('ofac_sdn:13', 'organization', 'AL-SHAHID CORPORATION'),
+      record('ofac_sdn:14', 'organization', 'Neft LLC'),
+      // Single-distinctive 4/5 competitor for Meteksim (`ofac_sdn` ahead of `uk`).
+      record('ofac_sdn:15', 'organization', 'Foo International Trading Consulting Services'),
+      // Misspelled targets sorting AFTER competitors by list/ID.
+      record('uk:47579', 'organization', 'Freedom Star General Trading Company LLC'),
+      record('uk:8759', 'organization', 'Islamic State of Iraq and al-Sham'),
+      record('uk:INU0264', 'organization', 'SHAHID BAGHERI INDUSTRIAL GROUP (SBIG)'),
+      record('uk:9001', 'organization', 'Public Joint Stock Company Gazprom Neft'),
+      record('uk:52581', 'organization', 'LIMITED LIABILITY COMPANY METEKSIM'),
+    ]);
+
+    for (const [query, expectedId, expectedName] of [
+      [
+        'Freedom Star Genral Trading Co LLC Dubai',
+        '47579',
+        'Freedom Star General Trading Company LLC',
+      ],
+      ['Islamec State of Iraq and al-Sham Syria', '8759', 'Islamic State of Iraq and al-Sham'],
+      [
+        'SHAHID BAGHERI INDUSTRIAL GRUP (SBIG) Dubai',
+        'INU0264',
+        'SHAHID BAGHERI INDUSTRIAL GROUP (SBIG)',
+      ],
+      ['Gazprm Neft Dubai', '9001', 'Public Joint Stock Company Gazprom Neft'],
+      [
+        'Meteksim International Trading Consulting Services',
+        '52581',
+        'LIMITED LIABILITY COMPANY METEKSIM',
+      ],
+    ] as const) {
+      const res = await runToolContract(screenNameTool, { name: query, limit: 10 });
+      const { hits } = res.structuredContent as {
+        hits: { sourceEntryId: string; matchedName: string }[];
+      };
+      expect(hits[0]?.sourceEntryId, query).toBe(expectedId);
+      expect(textOf(res).indexOf(`### ${expectedName}`), query).toBeGreaterThan(-1);
+      // Rendered markdown puts the top hit first.
+      const headings = [...textOf(res).matchAll(/^### (.+?) — /gm)].map(([, title]) => title);
+      expect(headings[0], query).toBe(expectedName);
+    }
+
+    // Offset past end returns an empty page with no error.
+    const past = await runToolContract(screenNameTool, {
+      name: 'Gazprm Neft Dubai',
+      offset: 99,
+    });
+    expect((past.structuredContent as { hits: unknown[] }).hits).toEqual([]);
+    expect(textOf(past)).toContain('No potential matches found');
+  });
+
+  it('keeps joined short forms as name words so RT-GUARD, MT-SYSTEM, and BI.ZONE do not leak into unrelated queries (#185)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      ...fillers('SYS', 'System', 201),
+      record('ca:202', 'organization', 'System'),
+      record('ofac_sdn:1', 'organization', 'Islamic Revolutionary Guard Corps'),
+      record('ofac_sdn:2', 'organization', 'CYLINDER SYSTEM L.T.D.'),
+      record('ofac_sdn:3', 'organization', 'The Anzali Free Trade Industrial Zone Organisation'),
+      record('ofac_sdn:4', 'organization', 'Alpha System LLC'),
+      record('ofac_sdn:5', 'organization', 'Zongheng Co., Ltd.'),
+      record('ofac_sdn:6', 'organization', 'System LLC'),
+      record('ofac_sdn:7', 'organization', 'Alpha Guard LLC'),
+      // Joined short-form entities on core (`eu`) and secondary (`eu_833`) lists:
+      // MT-SYSTEM LLC lives on `eu_833` (secondary) alongside core-list `uk` MT-SYSTEMS LLC.
+      record('eu:101', 'organization', 'JOINT STOCK COMPANY RT-GUARD'),
+      record('eu_833:102', 'organization', 'MT-SYSTEM LLC'),
+      record('uk:106', 'organization', 'MT-SYSTEMS LLC'),
+      record('eu:103', 'organization', 'BI.ZONE'),
+      record('eu:104', 'organization', 'Ostek-EK'),
+      record('uk:105', 'vessel', 'Mv.Pan Hope'),
+    ]);
+
+    for (const [query, forbiddenId] of [
+      ['Islamic Revolutionary Guard Corps', '101'],
+      ['CYLINDER SYSTEM L.T.D.', '102'],
+      ['The Anzali Free Trade Industrial Zone Organisation', '103'],
+    ] as const) {
+      for (const matchMode of ['strict', 'fuzzy'] as const) {
+        const res = await runToolContract(screenNameTool, { name: query, matchMode, limit: 100 });
+        const { hits } = res.structuredContent as { hits: { sourceEntryId: string }[] };
+        expect(
+          hits.map((h) => h.sourceEntryId),
+          `${query} (${matchMode})`,
+        ).not.toContain(forbiddenId);
+      }
+    }
+
+    // Query-side on secondary-list MT-SYSTEM LLC (`eu_833`): hits `eu_833` #1 (`strong`),
+    // promotes core-list `uk` MT-SYSTEMS LLC #2 ahead of 1-word core `SYSTEM` hits, and drops
+    // secondary-list `ca` `SYSTEM` hits (`eu_833` settles secondary lists only, never core lists).
+    const mt = await runToolContract(screenNameTool, { name: 'MT-SYSTEM', limit: 100 });
+    const mtHits = (
+      mt.structuredContent as {
+        hits: { source: string; sourceEntryId: string; matchType: string }[];
+      }
+    ).hits;
+    expect(mtHits.slice(0, 2)).toMatchObject([
+      { source: 'eu_833', sourceEntryId: '102', matchType: 'strong' },
+      { source: 'uk', sourceEntryId: '106', matchType: 'approximate' },
+    ]);
+    expect(mtHits.map((h) => h.sourceEntryId).indexOf('106')).toBeLessThan(
+      mtHits.map((h) => h.sourceEntryId).indexOf('6'),
+    );
+    expect(mtHits.some((h) => h.source === 'ca')).toBe(false);
+    expect(textOf(mt)).toContain('### MT-SYSTEM LLC — strong');
+    expect(textOf(mt)).toContain('### MT-SYSTEMS LLC — approximate');
+
+    // Query-side on core-list joined short forms (`eu`): settles core lists and drops unrelated core hits completely.
+    const bi = await runToolContract(screenNameTool, { name: 'BI.ZONE', limit: 100 });
+    const biHits = (
+      bi.structuredContent as { hits: { sourceEntryId: string; matchType: string }[] }
+    ).hits;
+    expect(biHits.map((h) => h.sourceEntryId)).toEqual(['103']);
+    expect(biHits[0]?.matchType).toBe('exact');
+    expect(textOf(bi)).toContain('### BI.ZONE — exact');
+
+    const rt = await runToolContract(screenNameTool, { name: 'RT-GUARD', limit: 100 });
+    const rtHits = (
+      rt.structuredContent as { hits: { sourceEntryId: string; matchType: string }[] }
+    ).hits;
+    expect(rtHits.map((h) => h.sourceEntryId)).toEqual(['101']);
+    expect(rtHits[0]?.matchType).toBe('strong');
+    expect(textOf(rt)).toContain('### JOINT STOCK COMPANY RT-GUARD — strong');
+
+    // Preserved vessel match: M/V Pan Hope still strict-matches Mv.Pan Hope.
+    const ship = await runToolContract(screenNameTool, { name: 'M/V Pan Hope', limit: 10 });
+    expect(ship.structuredContent).toMatchObject({
+      hits: [{ sourceEntryId: '105', matchedName: 'Mv.Pan Hope', matchType: 'strong' }],
+    });
+    expect(textOf(ship)).toContain('### Mv.Pan Hope — strong');
+  });
+
+  it('matches spacing-only variants strictly across lists, cross-references them, and keeps person initials and GLEIF unchanged (#182)', async () => {
+    harness = await seededGlobalService();
+    await harness.service.ingestDesignations([
+      {
+        id: 'ca_terror:694393',
+        source: 'ca_terror',
+        sourceEntryId: '694393',
+        entityType: 'unknown',
+        primaryName: 'Hizballah',
+        payload: {
+          aliases: [
+            {
+              name: 'Ansar al-Allah (Followers of God/Partisans of God/God’s Helpers)',
+              nameType: 'aka',
+            },
+          ],
+          identifiers: [],
+          addresses: [],
+          datesOfBirth: [],
+          nationalities: [],
+        },
+      },
+      record('ca_terror:1497778', 'unknown', 'Ansarallah'),
+      record('ofac_sdn:47664', 'organization', 'Ansar Allah'),
+      record('uk:RUS-NE', 'organization', 'GAZPROMNEFT NORDEAST'),
+      record('uk:RUS2383', 'organization', 'GAZPROM NEFT'),
+      record('eu_833:annex-xliv-5', 'organization', 'OJSC Sber Bank (Belarus)'),
+      record('eu_833:annex-iii-1', 'organization', 'SBERBANK'),
+      record('ofac_sdn:55505', 'person', '陈 志'),
+      record('uk:GHR0179', 'person', '陈志'),
+      record('eu:INIT-P', 'person', 'V. V. Kozlov'),
+      record('eu:JOIN-P', 'person', 'VV Kozlov'),
+    ]);
+    await harness.service.ingestLeiEntities([
+      {
+        lei: '549300ANSARALLAH0002',
+        legalName: 'Ansarallah',
+        otherNames: [],
+        status: 'ISSUED',
+      },
+    ]);
+    await harness.service.indexLeiFuzzyNames();
+
+    const ansar = await runToolContract(screenNameTool, {
+      name: 'Ansar Allah',
+      sources: ['ca_terror'],
+    });
+    expect(ansar.structuredContent).toMatchObject({
+      hits: [
+        { sourceEntryId: '694393', matchType: 'strong' },
+        { sourceEntryId: '1497778', matchedName: 'Ansarallah', matchType: 'strong' },
+      ],
+    });
+    expect(textOf(ansar)).toContain('### Ansarallah — strong');
+
+    for (const [name, sources, expectedId] of [
+      ['Gazpromneft', ['uk'], 'RUS2383'],
+      ['Sber Bank', ['eu_833'], 'annex-iii-1'],
+      ['陈 志', ['uk'], 'GHR0179'],
+      ['陈志', ['ofac_sdn'], '55505'],
+    ] as const) {
+      const res = await runToolContract(screenNameTool, { name, sources: [...sources] });
+      const hits = (
+        res.structuredContent as { hits: { matchType: string; sourceEntryId: string }[] }
+      ).hits;
+      expect(hits, name).toContainEqual(
+        expect.objectContaining({ sourceEntryId: expectedId, matchType: 'strong' }),
+      );
+    }
+
+    // Person initials stay separated in strict mode.
+    const vvInit = await runToolContract(screenNameTool, { name: 'V. V. Kozlov', sources: ['eu'] });
+    expect(
+      (vvInit.structuredContent as { hits: { sourceEntryId: string; matchType: string }[] }).hits,
+    ).toMatchObject([{ sourceEntryId: 'INIT-P', matchType: 'exact' }]);
+
+    // GLEIF cross-reference inherits space-collapsed strong matching automatically.
+    const entity = await runToolContract(getEntityTool, { lei: '549300ANSARALLAH0002' });
+    expect(entity.isError).toBeFalsy();
+    const xrefs = (
+      entity.structuredContent as {
+        sanctionsHits?: { matchType?: string; source: string; sourceEntryId: string }[];
+      }
+    ).sanctionsHits;
+    expect(xrefs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          source: 'ca_terror',
+          sourceEntryId: '1497778',
+          matchType: 'exact',
+        }),
+        expect.objectContaining({
+          source: 'ofac_sdn',
+          sourceEntryId: '47664',
+          matchType: 'strong',
+        }),
+      ]),
+    );
+
+    // GLEIF resolve_entity stays unchanged (strict mode does not collapse spacing).
+    const gleif = await runToolContract(resolveEntityTool, {
+      name: 'Ansar Allah',
+      matchMode: 'strict',
+    });
+    expect(gleif.structuredContent).toMatchObject({ matchModeUsed: 'fuzzy' });
   });
 });

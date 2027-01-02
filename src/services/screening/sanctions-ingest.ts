@@ -260,6 +260,8 @@ export function dedupe<T>(items: readonly T[]): T[] {
 /** An identity document as the UK and UN lists print one, in an element of its own. */
 interface PublishedDocument {
   country?: string | undefined;
+  expirationDate?: string | undefined;
+  issueDate?: string | undefined;
   /** The free text printed beside the number, or without one; empty when there is none. */
   note: string;
   numbers: readonly string[];
@@ -268,18 +270,25 @@ interface PublishedDocument {
 }
 
 /**
- * The identifiers of published documents, each number with the note printed beside
- * it, and a feature for a note printed without a number, under the label the
- * identifier would have had. A note stays free text: a number or a date in one is
- * not read out, so it is no identifier and no lookup matches it.
+ * The identifiers of published documents, each number with the dates and note
+ * printed beside it, and a feature for a note printed without a number, under the
+ * label the identifier would have had. A note stays free text: a number or a date
+ * in one is not read out, so it is no identifier and no lookup matches it.
  */
 function documentDetails(documents: readonly PublishedDocument[]): {
   features: FeatureRecord[];
   identifiers: IdentifierRecord[];
 } {
   return {
-    identifiers: documents.flatMap(({ country, note, numbers, type }) =>
-      numbers.map((value) => ({ type, value, ...opt('country', country), ...opt('note', note) })),
+    identifiers: documents.flatMap(({ country, expirationDate, issueDate, note, numbers, type }) =>
+      numbers.map((value) => ({
+        type,
+        value,
+        ...opt('country', country),
+        ...opt('issueDate', issueDate),
+        ...opt('expirationDate', expirationDate),
+        ...opt('note', note),
+      })),
     ),
     features: documents.flatMap(({ note, numbers, type }) =>
       note && numbers.length === 0 ? [{ type, value: note }] : [],
@@ -774,6 +783,8 @@ interface OfacReferenceSets {
   detailReference: Map<string, string>;
   /** FeatureType ID → label (8 = Birthdate, 9 = Place of Birth, 25 = Location, …). */
   featureType: Map<string, string>;
+  /** IDRegDocDateType ID → label (1480 = Issue Date, 1481 = Expiration Date). */
+  idRegDocDateType: Map<string, string>;
   /** IDRegDocType ID → label (1570 = Cedula No., …). */
   idRegDocType: Map<string, string>;
   /**
@@ -803,6 +814,7 @@ function emptyOfacReferenceSets(): OfacReferenceSets {
     country: new Map(),
     detailReference: new Map(),
     featureType: new Map(),
+    idRegDocDateType: new Map(),
     idRegDocType: new Map(),
     legalBasis: new Map(),
     list: new Map(),
@@ -890,10 +902,12 @@ function foldOfacLocation(
 /**
  * Fold one `<IDRegDocument>` into the cross-reference index under the
  * `IdentityID` it belongs to: its type label, `IDRegistrationNo`, issuing
- * country name, {@link ofacValidity} mark, and `Comment`, which can say `Expired`
- * of a document the file marks `Valid`. A document whose type ID resolves
- * to no label is a dangling reference and is dropped, like a dangling location.
- * Shared by the buffered {@link parseOfac} and the streaming scan.
+ * country name, published `Issue Date` / `Expiration Date` periods,
+ * {@link ofacValidity} mark, and `Comment`, which can say `Expired` of a document
+ * the file marks `Valid`. A document whose type ID resolves to no label is a
+ * dangling reference and is dropped, like a dangling location; an unknown
+ * `IDRegDocDateTypeID` is ignored. Shared by the buffered {@link parseOfac} and
+ * the streaming scan.
  */
 function foldOfacIdRegDocument(
   document: Record<string, unknown>,
@@ -905,11 +919,28 @@ function foldOfacIdRegDocument(
   const value = componentText(document.IDRegistrationNo);
   if (!identityId || !type || !value) return;
   const country = refs.country.get(asText(document['@_IssuedBy-CountryID']) ?? '');
+  let issueDate: BirthDate | undefined;
+  let expirationDate: BirthDate | undefined;
+  for (const raw of asArray(document.DocumentDate as unknown)) {
+    const docDate = raw as Record<string, unknown>;
+    const label = refs.idRegDocDateType
+      .get(asText(docDate['@_IDRegDocDateTypeID']) ?? '')
+      ?.toLowerCase();
+    if (label !== 'issue date' && label !== 'expiration date') continue;
+    const parsed = ofacPeriodDate(elementsAt(docDate, 'DatePeriod')[0]);
+    if (!parsed) continue;
+    if (label === 'issue date') issueDate ??= parsed;
+    else expirationDate ??= parsed;
+  }
   const documents = index.documents.get(identityId) ?? [];
   documents.push({
     type,
     value,
     ...opt('country', country),
+    ...opt('issueDate', issueDate?.date),
+    ...(issueDate?.circa ? { issueDateCirca: true as const } : {}),
+    ...opt('expirationDate', expirationDate?.date),
+    ...(expirationDate?.circa ? { expirationDateCirca: true as const } : {}),
     ...opt('validity', ofacValidity(asText(document['@_ValidityID']), refs)),
     ...opt('note', componentText(document.Comment)),
   });
@@ -960,6 +991,7 @@ function buildOfacReferenceSets(sets: Record<string, unknown>): OfacReferenceSet
     country,
     detailReference: ofacLabels(sets, 'DetailReferenceValues', 'DetailReference'),
     featureType: ofacLabels(sets, 'FeatureTypeValues', 'FeatureType'),
+    idRegDocDateType: ofacLabels(sets, 'IDRegDocDateTypeValues', 'IDRegDocDateType'),
     idRegDocType: ofacLabels(sets, 'IDRegDocTypeValues', 'IDRegDocType'),
     legalBasis,
     list: ofacLabels(sets, 'ListValues', 'List'),
@@ -1259,9 +1291,22 @@ function parseOfacStandard(
       const i = id as Record<string, unknown>;
       const type = asText(i.idType);
       const value = componentText(i.idNumber);
-      return type && value && isOfacStandardIdentifier(type)
-        ? [{ type, value, ...opt('country', componentText(i.idCountry)) }]
-        : [];
+      if (!type || !value || !isOfacStandardIdentifier(type)) return [];
+      const issueText = componentText(i.issueDate);
+      const expirationText = componentText(i.expirationDate);
+      const issue = issueText ? ofacDisplayDate(issueText) : undefined;
+      const expiration = expirationText ? ofacDisplayDate(expirationText) : undefined;
+      return [
+        {
+          type,
+          value,
+          ...opt('country', componentText(i.idCountry)),
+          ...opt('issueDate', issue?.date),
+          ...(issue?.circa ? { issueDateCirca: true as const } : {}),
+          ...opt('expirationDate', expiration?.date),
+          ...(expiration?.circa ? { expirationDateCirca: true as const } : {}),
+        },
+      ];
     }),
     ...textsAt(e, 'vesselInfo', 'callSign').map((value) => ({ type: 'Vessel Call Sign', value })),
   ]);
@@ -1914,10 +1959,11 @@ function euText(element: unknown, attribute: string): string | undefined {
 const EU_VALIDITY_FLAGS = ['knownExpired', 'knownFalse', 'reportedLost', 'revokedByIssuer'];
 
 /**
- * An EU `<identification>`: its type description, number, issuing country, and
- * the name of each {@link EU_VALIDITY_FLAGS} flag set on it. A `validTo` date in
- * the past is not a mark: the list says so itself when it knows a document
- * expired.
+ * An EU `<identification>`: its type description, number, issuing country,
+ * published dates (`issueDate`, `validFrom`, and `validTo` as `expirationDate`),
+ * and the name of each {@link EU_VALIDITY_FLAGS} flag set on it. A `validTo`
+ * date in the past is not a mark: the list says so itself when it knows a
+ * document expired.
  */
 function euIdentifier(element: unknown): IdentifierRecord[] {
   const type = euText(element, 'identificationTypeDescription');
@@ -1929,6 +1975,9 @@ function euIdentifier(element: unknown): IdentifierRecord[] {
       type,
       value,
       ...opt('country', euText(element, 'countryDescription')),
+      ...opt('issueDate', euText(element, 'issueDate')),
+      ...opt('validFrom', euText(element, 'validFrom')),
+      ...opt('expirationDate', euText(element, 'validTo')),
       ...opt('validity', marks.join('; ')),
     },
   ];
@@ -2399,6 +2448,8 @@ function parseUnEntry(
         type: asText(dd.TYPE_OF_DOCUMENT) ?? 'Document',
         numbers: textsAt(dd, 'NUMBER'),
         country: componentText(dd.ISSUING_COUNTRY) ?? componentText(dd.COUNTRY_OF_ISSUE),
+        issueDate: unDate(componentText(dd.DATE_OF_ISSUE)),
+        expirationDate: unDate(componentText(dd.DATE_OF_EXPIRY)),
         note: textsAt(dd, 'NOTE').join('\n'),
       };
     }),

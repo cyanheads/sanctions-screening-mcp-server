@@ -10,12 +10,13 @@ import type { SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FUZZY_POOL_BUDGET } from '@/services/screening/candidate-pool.js';
+import { hasSeparateInitials } from '@/services/screening/name-reading.js';
 import { parseOfac } from '@/services/screening/sanctions-ingest.js';
 import {
   buildScreeningService,
   type ScreeningService,
 } from '@/services/screening/screening-service.js';
-import { doubleMetaphone } from '@/services/screening/text-matching.js';
+import { doubleMetaphone, fold } from '@/services/screening/text-matching.js';
 import {
   type NormalizedDesignation,
   type NormalizedLeiEntity,
@@ -25,7 +26,9 @@ import {
   type SourceCode,
 } from '@/services/screening/types.js';
 import { parseXml } from '@/services/screening/xml.js';
+import { removedEntity, storeRemovals } from './_change-files.js';
 import { freshService, type SeededService, seededService } from './_helpers.js';
+import { expectLinearTime } from './_linear-time.js';
 
 let seeded: SeededService;
 let svc: ScreeningService;
@@ -1591,18 +1594,29 @@ describe('screenName — whole-string prefix-inflation gate (issue #8)', () => {
     expect(res.hits.find((h) => h.sourceEntryId === 'FX-9009')).toBeUndefined();
   });
 
-  it('still admits a spacing/concatenation variant via the whole-string arm', async () => {
-    // FX-1010 ("Van Der Berg Shipping") queried as its space-stripped concatenation
-    // "vanderbergshipping": whole-string JW is 0.9667 but the best token pair is only
-    // 0.806, so the token arm cannot admit it — ONLY the whole-string arm can. The
-    // length ratio (0.857) clears the guard, so this concatenation recall survives.
-    const res = await svc.screenName(
-      { ...screenDefaults, query: 'vanderbergshipping', matchMode: 'fuzzy' },
+  it('matches an exact space-stripped concatenation strictly as strong and keeps the fuzzy whole-string arm for a typo (#182)', async () => {
+    // FX-1010 ("Van Der Berg Shipping") queried as its exact space-stripped
+    // concatenation "vanderbergshipping" now matches strictly as `strong`.
+    for (const matchMode of ['strict', 'fuzzy'] as const) {
+      const res = await svc.screenName(
+        { ...screenDefaults, query: 'vanderbergshipping', matchMode },
+        ctx,
+      );
+      const hit = res.hits.find((h) => h.sourceEntryId === 'FX-1010');
+      expect(hit, matchMode).toBeDefined();
+      expect(hit?.matchType, matchMode).toBe('strong');
+    }
+    // Dropping one letter ("vanderbergshiping") leaves compact equality off:
+    // whole-string JW is ~0.95 while the best token pair is ~0.79, so ONLY the
+    // fuzzy whole-string arm can admit it.
+    const typo = await svc.screenName(
+      { ...screenDefaults, query: 'vanderbergshiping', matchMode: 'fuzzy' },
       ctx,
     );
-    const hit = res.hits.find((h) => h.sourceEntryId === 'FX-1010');
-    expect(hit).toBeDefined();
-    expect(hit?.matchType).toBe('approximate');
+    const fuzzyHit = typo.hits.find((h) => h.sourceEntryId === 'FX-1010');
+    expect(fuzzyHit).toBeDefined();
+    expect(fuzzyHit?.matchType).toBe('approximate');
+    expect(fuzzyHit?.score).toBeGreaterThanOrEqual(0.85);
   });
 });
 
@@ -2096,6 +2110,8 @@ describe('screenIdentifier — IMO company numbers', () => {
     ['v1:', 'in_progress'],
     ['v2:', 'complete'],
     ['v2:', 'in_progress'],
+    ['v3:', 'complete'],
+    ['v3:', 'in_progress'],
   ] as const)(
     'rebuilds an identifier index stamped %j on reopen while sync is %s',
     async (version, status) => {
@@ -2125,7 +2141,7 @@ describe('screenIdentifier — IMO company numbers', () => {
           reopenedHandle
             .prepare('SELECT stamp FROM designation_identifier_stamp WHERE id = 1')
             .get(),
-        ).toEqual({ stamp: `v3:${state.startedAt ?? ''}|${state.completedAt ?? ''}` });
+        ).toEqual({ stamp: `v4:${state.startedAt ?? ''}|${state.completedAt ?? ''}` });
       } finally {
         await reopened.close();
       }
@@ -4946,4 +4962,254 @@ describe('fuzzy and romanized coverage is one-to-one, forms aside, with a sound 
     expect(ids(res.hits)).toEqual(['eu:ROM-STRICT', 'eu:ROM-LATIN']);
     expect(coverageOf(res.hits, 'eu:ROM-LATIN')).toEqual({ covered: 2, total: 3 });
   });
+});
+
+describe('screenName — space-collapsed strict matching (issue #182)', () => {
+  const screen = (
+    query: string,
+    extra: Partial<Parameters<ScreeningService['screenName']>[0]> = {},
+  ) => svc.screenName({ ...screenDefaults, limit: 100, query, ...extra }, ctx);
+  const summary = (hits: readonly ScreeningHit[]) =>
+    hits.map((hit) => `${hit.designationId} ${hit.matchType} ${hit.matchedName}`);
+
+  it('finds Ansarallah as strong on ca_terror even when Hizballah settles the list', async () => {
+    await svc.ingestDesignations([
+      withAliases(
+        'ca_terror',
+        '694393',
+        'Hizballah',
+        ['Ansar al-Allah (Followers of God/Partisans of God/God’s Helpers)'],
+        'unknown',
+      ),
+      listed('ca_terror', '1497778', 'Ansarallah', 'unknown'),
+      withAliases('ofac_sdn', '47664', 'Ansarallah', ['Ansar Allah'], 'organization'),
+    ]);
+
+    const onCaTerror = await screen('Ansar Allah', { sources: ['ca_terror'] });
+    expect(summary(onCaTerror.hits)).toEqual([
+      'ca_terror:694393 strong Ansar al-Allah (Followers of God/Partisans of God/God’s Helpers)',
+      'ca_terror:1497778 strong Ansarallah',
+    ]);
+    expect(onCaTerror.fuzzySources).toBeUndefined();
+    expect(onCaTerror.modeUsed).toBe('strict');
+
+    const acrossAll = await screen('Ansar Allah');
+    expect(summary(acrossAll.hits)).toEqual(
+      expect.arrayContaining([
+        'ofac_sdn:47664 exact Ansar Allah',
+        'ca_terror:1497778 strong Ansarallah',
+        'ca_terror:694393 strong Ansar al-Allah (Followers of God/Partisans of God/God’s Helpers)',
+      ]),
+    );
+    // Exact alias on ofac_sdn:47664 must stay exact, never downgraded to strong.
+    expect(acrossAll.hits.find((hit) => hit.designationId === 'ofac_sdn:47664')?.matchType).toBe(
+      'exact',
+    );
+    expect(acrossAll.fuzzySources ?? []).not.toContain('ca_terror');
+  });
+
+  it('matches both directions, shifted spacing, apostrophes, Korean syllables, and 2–3 char Han pairs as strong (never exact)', async () => {
+    await svc.ingestDesignations([
+      listed('ofac_sdn', '47664', 'Ansar Allah', 'organization'),
+      listed('eu_833', 'annex-xliv-5', 'OJSC Sber Bank (Belarus)', 'organization'),
+      listed('eu_833', 'annex-iii-1', 'SBERBANK', 'organization'),
+      listed('uk', 'RUS-NE', 'GAZPROMNEFT NORDEAST', 'organization'),
+      listed('uk', 'RUS2383', 'GAZPROM NEFT', 'organization'),
+      listed('ca_terror', '694384', "Al-Qa'ida in the Arabian Peninsula", 'unknown'),
+      listed('ca_terror', '694383', 'Al Qaida', 'unknown'),
+      listed('bis_dpl', 'NASER-1', 'ALNASER AIRLINES', 'unknown'),
+      listed('bis_dpl', 'NASER-2', 'AL NASER AIRLINES', 'unknown'),
+      listed('ofac_sdn', '55505', '陈 志', 'person'),
+      listed('uk', 'GHR0179', '陈志', 'person'),
+      listed('ofac_sdn', '29219', '朱 海仑', 'person'),
+      listed('eu', '128226', '朱海仑', 'person'),
+      listed('ofac_sdn', '15775', "MUN Cho'ng-Ch'o'l", 'person'),
+    ]);
+
+    const cases: [string, SourceCode[], string][] = [
+      ['Ansarallah', ['ofac_sdn'], 'ofac_sdn:47664 strong Ansar Allah'],
+      ['Sber Bank', ['eu_833'], 'eu_833:annex-iii-1 strong SBERBANK'],
+      ['Gazpromneft', ['uk'], 'uk:RUS2383 strong GAZPROM NEFT'],
+      ["Al-Qa'ida", ['ca_terror'], 'ca_terror:694383 strong Al Qaida'],
+      ['AL NASER AIRLINES', ['bis_dpl'], 'bis_dpl:NASER-1 strong ALNASER AIRLINES'],
+      ['ALNASER AIRLINES', ['bis_dpl'], 'bis_dpl:NASER-2 strong AL NASER AIRLINES'],
+      ['陈 志', ['uk'], 'uk:GHR0179 strong 陈志'],
+      ['陈志', ['ofac_sdn'], 'ofac_sdn:55505 strong 陈 志'],
+      ['朱 海仑', ['eu'], 'eu:128226 strong 朱海仑'],
+      ['朱海仑', ['ofac_sdn'], 'ofac_sdn:29219 strong 朱 海仑'],
+      ['Mun Chong-Chol', ['ofac_sdn'], "ofac_sdn:15775 strong MUN Cho'ng-Ch'o'l"],
+    ];
+
+    for (const [query, sources, expected] of cases) {
+      const res = await screen(query, { sources, autoFallback: false });
+      expect(summary(res.hits), query).toContain(expected);
+    }
+  });
+
+  it('never collapses separate single-letter person initials in either direction', async () => {
+    await svc.ingestDesignations([
+      listed('eu', 'P-VV-INIT', 'V. V. Kozlov', 'person'),
+      listed('eu', 'P-VV-JOIN', 'VV Kozlov', 'person'),
+      listed('eu', 'P-AS-JOIN', 'As Rustom', 'person'),
+      listed('eu', 'P-AS-INIT', 'A.S. Rustom', 'person'),
+      listed('eu', 'P-SA-JOIN', 'Hassan SA', 'person'),
+      listed('eu', 'P-SA-INIT', 'S.A. Lebedev', 'person'),
+      listed('eu', 'P-SA-WORD', 'SA Lebedev', 'person'),
+      listed('eu', 'P-JFK-JOIN', 'JFK Smith', 'person'),
+      listed('eu', 'P-JFK-INIT', 'J.F.K. Smith', 'person'),
+    ]);
+
+    const strictIds = async (query: string) =>
+      (await screen(query, { sources: ['eu'], autoFallback: false })).hits.map(
+        (hit) => `${hit.designationId}:${hit.matchType}`,
+      );
+
+    expect(await strictIds('V. V. Kozlov')).toEqual(['eu:P-VV-INIT:exact']);
+    expect(await strictIds('VV Kozlov')).toEqual(['eu:P-VV-JOIN:exact']);
+    expect(await strictIds('A.S. Rustom')).toEqual(['eu:P-AS-INIT:exact']);
+    expect(await strictIds('As Rustom')).toEqual(['eu:P-AS-JOIN:exact']);
+    expect(await strictIds('Hassan S.A.')).toEqual([]);
+    expect(await strictIds('S.A. Lebedev')).toEqual(['eu:P-SA-INIT:exact']);
+    expect(await strictIds('SA Lebedev')).toEqual(['eu:P-SA-WORD:exact']);
+    expect(await strictIds('J.F.K. Smith')).toEqual(['eu:P-JFK-INIT:exact']);
+    expect(await strictIds('JFK Smith')).toEqual(['eu:P-JFK-JOIN:exact']);
+  });
+
+  it('keeps dotted legal forms and 2-letter org initials unsettled on both organization and unknown records', async () => {
+    await svc.ingestDesignations([
+      listed('eu', 'TUP-AS', 'Tupolev, a. s.', 'unknown'),
+      listed('ofac_sdn', 'TUP-PJSC', 'Tupolev Public Joint Stock Company', 'organization'),
+      listed('eu', 'VOE-SRO', 'VOICE OF EUROPE S.R.O.', 'unknown'),
+      listed('eu', 'VOE-PLAIN', 'Voice of Europe', 'organization'),
+      listed('eu', 'LEB-ORG', 'S.A. Lebedev', 'organization'),
+      listed('eu', 'LEB-PER', 'Sergei Anatolyevich LEBEDEV', 'person'),
+      listed('ofac_sdn', 'TIK-ORG', 'V.V. Tikhomirova', 'organization'),
+      listed('ofac_sdn', 'TIK-PER', 'Vladimir Vladimirovich TIKHOMIROV', 'person'),
+    ]);
+
+    for (const [query, strictId, approxId] of [
+      ['Tupolev AS', 'eu:TUP-AS', 'ofac_sdn:TUP-PJSC'],
+      ['Voice of Europe SRO', 'eu:VOE-SRO', 'eu:VOE-PLAIN'],
+      ['SA LEBEDEV', 'eu:LEB-ORG', 'eu:LEB-PER'],
+      ['VV Tikhomirova', 'ofac_sdn:TIK-ORG', 'ofac_sdn:TIK-PER'],
+    ] as const) {
+      const res = await screen(query);
+      expect(res, query).toMatchObject({ modeUsed: 'fuzzy', fuzzyFallbackTriggered: true });
+      expect(
+        res.hits.map((hit) => `${hit.designationId}:${hit.matchType}`),
+        query,
+      ).toEqual(expect.arrayContaining([`${strictId}:strong`, `${approxId}:approximate`]));
+    }
+  });
+
+  it('matches space-collapsed OFAC removals as strong while keeping exact and person-initials guards', async () => {
+    await storeRemovals(svc, 950, '2025-05-01', [
+      removedEntity({ id: '48244', name: 'MOSHES FARM', type: 'Entity' }),
+      removedEntity({ id: '48245', name: "Zvi's Farm", type: 'Entity' }),
+      removedEntity({ id: '48246', name: 'V. V. Kozlov', type: 'Individual' }),
+    ]);
+
+    const apostrophe = await svc.screenRemovedName({
+      query: "Moshe's Farm",
+      entityType: 'any',
+      sources: ['ofac_sdn'],
+      limit: 25,
+    });
+    expect(apostrophe.matches).toMatchObject([
+      { sourceEntryId: '48244', matchedName: 'MOSHES FARM', matchType: 'strong' },
+    ]);
+
+    const reverse = await svc.screenRemovedName({
+      query: 'Zvis Farm',
+      entityType: 'any',
+      sources: ['ofac_sdn'],
+      limit: 25,
+    });
+    expect(reverse.matches).toMatchObject([
+      { sourceEntryId: '48245', matchedName: "Zvi's Farm", matchType: 'strong' },
+    ]);
+
+    const exact = await svc.screenRemovedName({
+      query: 'MOSHES FARM',
+      entityType: 'any',
+      sources: ['ofac_sdn'],
+      limit: 25,
+    });
+    expect(exact.matches).toMatchObject([{ sourceEntryId: '48244', matchType: 'exact' }]);
+
+    const personInitials = await svc.screenRemovedName({
+      query: 'VV Kozlov',
+      entityType: 'any',
+      sources: ['ofac_sdn'],
+      limit: 25,
+    });
+    expect(personInitials.matches).toEqual([]);
+  });
+
+  it('uses idx_name_compact and idx_ofac_removal_name_compact without changing single-column name_fts', async () => {
+    const handle = await svc.designations.raw();
+    const namePlan = handle
+      .prepare<{ detail: string }>(
+        `EXPLAIN QUERY PLAN
+         SELECT n.designation_id FROM name n JOIN designation d ON d.id = n.designation_id
+         WHERE REPLACE(n.normalized, ' ', '') = ? AND d.source IN ('ca_terror')
+         ORDER BY n.rowid`,
+      )
+      .all('ansarallah')
+      .map((row) => row.detail);
+    expect(namePlan.join('\n')).toContain('USING INDEX idx_name_compact');
+    expect(namePlan.join('\n')).not.toContain('USE TEMP B-TREE');
+
+    const removalPlan = handle
+      .prepare<{ detail: string }>(
+        `EXPLAIN QUERY PLAN
+         SELECT n.designation_id FROM ofac_removal_name n JOIN ofac_removal d ON d.id = n.designation_id
+         WHERE REPLACE(n.normalized, ' ', '') = ?
+         ORDER BY n.rowid`,
+      )
+      .all('moshesfarm')
+      .map((row) => row.detail);
+    expect(removalPlan.join('\n')).toContain('USING INDEX idx_ofac_removal_name_compact');
+    expect(removalPlan.join('\n')).not.toContain('USE TEMP B-TREE');
+
+    const ftsColumns = handle
+      .prepare<{ name: string }>("SELECT name FROM pragma_table_info('name_fts')")
+      .all()
+      .map((row) => row.name);
+    expect(ftsColumns).toEqual(['normalized']);
+  });
+
+  it('leaves GLEIF strict resolution unchanged for spacing-only variants', async () => {
+    await svc.ingestLeiEntities([
+      {
+        lei: '549300ANSARALLAH0001',
+        legalName: 'Ansarallah',
+        otherNames: [],
+        status: 'ISSUED',
+      },
+    ]);
+    await svc.indexLeiFuzzyNames();
+    const res = await svc.resolveEntity(
+      { query: 'Ansar Allah', matchMode: 'strict', status: 'issued', limit: 10 },
+      ctx,
+    );
+    expect(res.modeUsed).toBe('fuzzy');
+    expect(res.matches.filter((match) => match.matchType !== 'approximate')).toEqual([]);
+  });
+
+  it('scans hasSeparateInitials in linear time across worst-case punctuation and line-break shapes', async () => {
+    const shapes: [string, (n: number) => string][] = [
+      ['repeated dotted initials', (n) => `${'A.'.repeat(Math.max(1, Math.floor(n / 2)))}X`],
+      [
+        'spaced initials without closer',
+        (n) => `${'A. B. '.repeat(Math.max(1, Math.floor(n / 6)))}`,
+      ],
+      ['ampersand-broken singles', (n) => 'A & '.repeat(Math.max(1, Math.floor(n / 4)))],
+      ['section line breaks', (n) => `${'§1 x'.repeat(Math.max(1, Math.floor(n / 4)))}\ny`],
+      ['CRLF whitespace runs', (n) => '  \r\n'.repeat(Math.max(1, Math.floor(n / 4)))],
+    ];
+    for (const [, build] of shapes) {
+      await expectLinearTime((text) => hasSeparateInitials(text, fold(text)), build, 40_000, 250);
+    }
+  }, 0);
 });

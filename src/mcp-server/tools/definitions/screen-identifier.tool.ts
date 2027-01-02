@@ -82,7 +82,7 @@ const HitSchema = z
     matchedIdentifiers: z
       .array(MatchedIdentifierSchema)
       .describe(
-        'Every identifier this designation publishes that matched, as published — several when the list prints one number more than one way, or when several values matched. A number the list marks fraudulent, expired, or revoked matches like any other, since the designated party may present it: read validity and note.',
+        'Every identifier this designation publishes that matched, as published — several when the list prints one number more than one way, or when several values matched. A number the list marks fraudulent, expired, or revoked, or gives a past expirationDate, matches like any other, since the designated party may present it: read validity, dates, and note.',
       ),
   })
   .describe('One designation that publishes a matching identifier — a candidate to verify.');

@@ -90,6 +90,29 @@ describe('mergeCrossReferenceHits', () => {
     expect(merged.map((hit) => hit.matchedIdentifiers)).toEqual([[clean, marked]]);
   });
 
+  it('keeps a number with two different issue dates as two identifiers across inputs and OFAC records (#194)', () => {
+    const earlier = {
+      type: 'Registration Number',
+      value: LEI,
+      country: 'Russia',
+      issueDate: '2001-11-01',
+    };
+    const later = {
+      type: 'Registration Number',
+      value: LEI,
+      country: 'Russia',
+      issueDate: '2002-09-20',
+    };
+    const merged = mergeCrossReferenceHits([
+      { input: leiInput, identifierHits: [identifierHit('ofac_sdn', '9', [earlier])] },
+      {
+        input: registration,
+        identifierHits: [identifierHit('ofac_consolidated', '9', [earlier, later])],
+      },
+    ]);
+    expect(merged.map((hit) => hit.matchedIdentifiers)).toEqual([[earlier, later]]);
+  });
+
   it('keeps the first strongest name match and every producer, in input order', () => {
     const [merged] = mergeCrossReferenceHits([
       { input: legal, nameHits: [nameHit('uk', '5', 'strong', 'LEGAL NAME PJSC')] },

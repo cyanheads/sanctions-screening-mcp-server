@@ -3,9 +3,10 @@
  * published text divides into programs, which entries a caller's text asks for,
  * and every program a list carries, for a caller whose text matched none.
  *
- * Programs compare through {@link fold}, so letter case, accents, and which
- * punctuation stands between two words never decide a match. A program is
- * compared whole: one that only holds the caller's text is named, never matched.
+ * Programs compare through {@link fold} without spaces, so letter case, accents,
+ * spacing, and which punctuation stands between two words never decide a match.
+ * A program is compared whole: one that only holds the caller's text is named,
+ * never matched.
  * @module services/screening/program-values
  */
 
@@ -24,34 +25,119 @@ function programDelimiter(source: SourceCode): string | undefined {
   return SEMICOLON_SOURCES.has(source) ? '; ' : undefined;
 }
 
+/** Folded program text with word-separating spaces removed, for space-insensitive comparison. */
+export function compactProgram(folded: string): string {
+  return folded.replaceAll(' ', '');
+}
+
 /**
- * The programs `text` names on `source`, as written, by their folded form. A part
- * with no letter or digit folds to nothing and names no program.
+ * True when any contiguous run of whole words in `words` joins without spaces
+ * to equal `target`, in linear time in the combined length of `words` and
+ * `target` (KMP over the joined words checked against precomputed word-boundary
+ * offsets). Keeps word boundaries so `gb` never crosses `broadcasting ban` and
+ * `ssd` never crosses `cross debarment`, while `southsudan` matches `south sudan`.
  */
-function programsIn(source: SourceCode, text: string): Map<string, string> {
+function hasWholeWordCompactSpanWords(words: readonly string[], target: string): boolean {
+  const targetLen = target.length;
+  if (targetLen === 0) return false;
+  let joinedLen = 0;
+  for (const word of words) joinedLen += word.length;
+  if (joinedLen < targetLen) return false;
+
+  const isBoundary = new Uint8Array(joinedLen + 1);
+  isBoundary[0] = 1;
+  let pos = 0;
+  for (const word of words) {
+    if (word.length === 0) continue;
+    pos += word.length;
+    isBoundary[pos] = 1;
+  }
+  const joined = words.join('');
+
+  const lps = new Int32Array(targetLen);
+  for (let i = 1, len = 0; i < targetLen; ) {
+    if (target.charCodeAt(i) === target.charCodeAt(len)) {
+      len += 1;
+      lps[i] = len;
+      i += 1;
+    } else if (len > 0) {
+      len = lps[len - 1] ?? 0;
+    } else {
+      lps[i] = 0;
+      i += 1;
+    }
+  }
+
+  for (let i = 0, j = 0; i < joinedLen; i += 1) {
+    const ch = joined.charCodeAt(i);
+    while (j > 0 && ch !== target.charCodeAt(j)) {
+      j = lps[j - 1] ?? 0;
+    }
+    if (ch === target.charCodeAt(j)) {
+      j += 1;
+      if (j === targetLen) {
+        const end = i + 1;
+        if (isBoundary[end - targetLen] === 1 && isBoundary[end] === 1) return true;
+        j = lps[j - 1] ?? 0;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * True when any contiguous run of whole words in `folded` joins without spaces
+ * to equal `compactTarget`. Returns false in O(1) when `compactTarget` is longer
+ * than `folded` or empty.
+ */
+export function hasWholeWordCompactSpan(folded: string, compactTarget: string): boolean {
+  if (compactTarget.length === 0 || compactTarget.length > folded.length) return false;
+  return hasWholeWordCompactSpanWords(folded.split(' '), compactTarget);
+}
+
+/**
+ * The programs `text` names on `source`, as written and folded, keyed by their
+ * space-stripped {@link compactProgram} form. A part with no letter or digit folds
+ * to nothing and names no program.
+ */
+function programsIn(
+  source: SourceCode,
+  text: string,
+): Map<string, { folded: string; value: string }> {
   const delimiter = programDelimiter(source);
-  const programs = new Map<string, string>();
+  const programs = new Map<string, { folded: string; value: string }>();
   for (const part of delimiter ? text.split(delimiter) : [text]) {
     const folded = fold(part);
-    if (folded && !programs.has(folded)) programs.set(folded, part.trim());
+    if (!folded) continue;
+    const compact = compactProgram(folded);
+    if (!programs.has(compact)) programs.set(compact, { folded, value: part.trim() });
   }
   return programs;
 }
 
-/** The programs a caller's text names on a list, folded. */
-type AskedPrograms = (source: SourceCode) => readonly string[];
+/** One distinct program a caller's text names on a list, folded and space-stripped. */
+interface AskedProgram {
+  compact: string;
+  folded: string;
+}
+
+/** The programs a caller's text names on a list, folded and space-stripped. */
+type AskedPrograms = (source: SourceCode) => readonly AskedProgram[];
 
 /**
  * Read a caller's text as each list writes programs. The text is as long as the
  * caller made it, so it is folded once per delimiter and not once per list.
  */
 export function askedPrograms(text: string): AskedPrograms {
-  const byDelimiter = new Map<string | undefined, readonly string[]>();
+  const byDelimiter = new Map<string | undefined, readonly AskedProgram[]>();
   return (source) => {
     const delimiter = programDelimiter(source);
     const held = byDelimiter.get(delimiter);
     if (held) return held;
-    const asked = [...programsIn(source, text).keys()];
+    const asked = [...programsIn(source, text).entries()].map(([compact, { folded }]) => ({
+      compact,
+      folded,
+    }));
     byDelimiter.set(delimiter, asked);
     return asked;
   };
@@ -71,7 +157,7 @@ export function programFilter(asked: AskedPrograms): (source: SourceCode, cell: 
     if (held !== undefined) return held;
     const [program, ...others] = asked(source);
     const matches =
-      program !== undefined && others.length === 0 && programsIn(source, cell).has(program);
+      program !== undefined && others.length === 0 && programsIn(source, cell).has(program.compact);
     read.set(key, matches);
     return matches;
   };
@@ -111,10 +197,10 @@ export function readListPrograms(handle: SqliteHandle, sourceFilter: string): Li
       programs = new Map();
       lists.set(source, programs);
     }
-    for (const [folded, value] of programsIn(source, program ?? '')) {
-      const held = programs.get(folded);
+    for (const [compact, { folded, value }] of programsIn(source, program ?? '')) {
+      const held = programs.get(compact);
       if (held) held.entries += entries;
-      else programs.set(folded, { entries, folded, value });
+      else programs.set(compact, { entries, folded, value });
     }
   }
   return SOURCE_CODES.flatMap((source) => {
@@ -145,17 +231,39 @@ export interface ProgramReading {
 /** Compare a caller's text with the programs `published` holds. */
 export function compareProgram(asked: AskedPrograms, published: ListPrograms[]): ProgramReading {
   const withPrograms = published.filter(({ programs }) => programs.length > 0);
-  const matching = (test: (program: string, asked: readonly string[]) => boolean) =>
-    withPrograms.flatMap(({ source, programs }) => {
-      const found = programs.filter(({ folded }) => test(folded, asked(source)));
+  const prepared = withPrograms.map(({ source, programs }) => ({
+    source,
+    asked: asked(source),
+    programs: programs.map((program) => ({
+      compact: compactProgram(program.folded),
+      program,
+      words: program.folded.split(' ').filter(Boolean),
+    })),
+  }));
+  const matching = (
+    test: (
+      item: { compact: string; program: PublishedProgram; words: string[] },
+      parts: readonly AskedProgram[],
+    ) => boolean,
+  ) =>
+    prepared.flatMap(({ source, asked: parts, programs }) => {
+      const found = programs.filter((item) => test(item, parts)).map(({ program }) => program);
       return found.length > 0 ? { source, programs: found } : [];
     });
   return {
-    equal: matching((program, [only, ...others]) => others.length === 0 && program === only),
-    containing: matching((program, parts) => parts.some((part) => program.includes(part))),
+    equal: matching(
+      (item, [only, ...others]) =>
+        others.length === 0 && only !== undefined && item.compact === only.compact,
+    ),
+    containing: matching((item, parts) =>
+      parts.some(
+        (part) =>
+          item.program.folded.includes(part.folded) ||
+          (part.compact.length <= item.compact.length &&
+            hasWholeWordCompactSpanWords(item.words, part.compact)),
+      ),
+    ),
     published,
-    severalOn: withPrograms
-      .map(({ source }) => source)
-      .filter((source) => asked(source).length > 1),
+    severalOn: prepared.filter(({ asked: parts }) => parts.length > 1).map(({ source }) => source),
   };
 }

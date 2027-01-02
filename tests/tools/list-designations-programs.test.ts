@@ -145,22 +145,130 @@ describe('sanctions_list_designations program filter', () => {
     );
   });
 
-  it('compares through letter case, accents, and punctuation, so a retyped value reaches it', async () => {
+  it('compares through letter case, accents, spacing, and punctuation, so a retyped value reaches it', async () => {
     for (const program of [
       CAATSA,
       "Countering America's Adversaries Through Sanctions Act (CAATSA) Section 231",
       'COUNTERING AMERICA’S ADVERSARIES THROUGH SANCTIONS ACT, CAATSA, SECTION 231',
+      'Countering Americas Adversaries Through Sanctions Act (CAATSA) Section 231',
     ]) {
       expect((await list({ program })).ids, program).toEqual(['state_acn:C1']);
     }
-    // Dropping the apostrophe makes another word.
-    const { notice } = await list({
+    // Dropping the apostrophe in a partial query still suggests CAATSA via whole-word compact span.
+    const partial = await list({
       sources: ['state_acn'],
       program: 'Countering Americas Adversaries',
+    });
+    expect(partial.notice).toContain(`Published values containing it: state_acn: "${CAATSA}" (1).`);
+    // A genuinely different word still lists every published value.
+    const { notice } = await list({
+      sources: ['state_acn'],
+      program: 'Countering American Adversaries',
     });
     expect(notice).toContain(
       `Every published value on the selected lists: state_acn: "Chemical Act" (1), "${CAATSA}" (1).`,
     );
+  });
+
+  it('matches South Sudan and SouthSudan across lists and surfaces UK longer-program notices without cross-word collisions (#196)', async () => {
+    const UK_SOUTH_SUDAN = 'The South Sudan (Sanctions) (EU Exit) Regulations 2019';
+    await seeded.service.ingestDesignations([
+      entry('ofac_sdn', 'SS-1', 'SOUTH SUDAN', '2018-01-01'),
+      entry('un', 'SS-2', 'SouthSudan', '2018-02-01'),
+      entry('ca', 'SS-3', 'South Sudan', '2018-03-01'),
+      entry('uk', 'SS-4', UK_SOUTH_SUDAN, '2019-04-01'),
+      entry('ofac_sdn', 'D-1', 'DPRK', '2016-01-01'),
+      entry('ofac_sdn', 'D-2', 'DPRK3', '2017-01-01'),
+      entry('ofac_sdn', 'D-3', 'DPRK-NKSPEA', '2017-02-01'),
+      entry('un', 'GB-1', 'GB', '2015-01-01'),
+      entry('eu_833', 'BB-1', 'Annex XV: broadcasting ban', '2022-03-01'),
+      entry('eu', 'SSD-1', 'SSD', '2015-02-01'),
+      entry('mdb_debarred', 'CD-1', 'World Bank cross debarment', '2020-01-01'),
+    ]);
+
+    for (const query of ['South Sudan', 'South-Sudan', 'SouthSudan']) {
+      const res = await list({ program: query });
+      expect(res.ids, query).toEqual(['ofac_sdn:SS-1', 'un:SS-2', 'ca:SS-3']);
+      expect(res.notice, query).toContain(
+        `It does not match these longer ones, each with the stored entries that carry it: uk: "${UK_SOUTH_SUDAN}" (1).`,
+      );
+    }
+
+    // Under ["uk", "un"] alone, SouthSudan still surfaces the UK longer program.
+    const ukUn = await list({ sources: ['uk', 'un'], program: 'SouthSudan' });
+    expect(ukUn.ids).toEqual(['un:SS-2']);
+    expect(ukUn.notice).toContain(`uk: "${UK_SOUTH_SUDAN}" (1)`);
+
+    // Under ["uk"] alone, SouthSudan suggests only the UK South Sudan title (not Russia or Belarus).
+    const ukOnly = await list({ sources: ['uk'], program: 'SouthSudan' });
+    expect(ukOnly.ids).toEqual([]);
+    expect(ukOnly.notice).toContain(`Published values containing it: uk: "${UK_SOUTH_SUDAN}" (1).`);
+    expect(ukOnly.notice).not.toContain('Belarus');
+    expect(ukOnly.notice).not.toContain(RUSSIA);
+
+    // Duplicate-spelling collapse on OFAC delimiter.
+    const dup = await list({ sources: ['ofac_sdn'], program: 'South Sudan, SouthSudan' });
+    expect(dup.ids).toEqual(['ofac_sdn:SS-1']);
+
+    // Across lists, duplicate-delimited input matches OFAC alone and surfaces unmatched same-compact
+    // lists alongside longer ones using "these other ones".
+    const dupAll = await list({
+      sources: ['ofac_sdn', 'uk', 'un', 'ca'],
+      program: 'South Sudan, SouthSudan',
+    });
+    expect(dupAll.ids).toEqual(['ofac_sdn:SS-1']);
+    expect(dupAll.notice).toBe(
+      `"South Sudan, SouthSudan" is a program of its own on ofac_sdn. It does not match these other ones, each with the stored entries that carry it: uk: "${UK_SOUTH_SUDAN}" (1); un: "SouthSudan" (1); ca: "South Sudan" (1). Pass one of them to list its entries.`,
+    );
+
+    // When only strictly longer programs remain unmatched, phrasing stays "these longer ones".
+    const dupLongerOnly = await list({
+      sources: ['ofac_sdn', 'uk'],
+      program: 'South Sudan, SouthSudan',
+    });
+    expect(dupLongerOnly.ids).toEqual(['ofac_sdn:SS-1']);
+    expect(dupLongerOnly.notice).toBe(
+      `"South Sudan, SouthSudan" is a program of its own on ofac_sdn. It does not match these longer ones, each with the stored entries that carry it: uk: "${UK_SOUTH_SUDAN}" (1). Pass one of them to list its entries.`,
+    );
+
+    // Same for duplicate-delimited Belarus across OFAC and Canada.
+    await seeded.service.ingestDesignations([
+      entry('ofac_sdn', 'BY-1', 'BELARUS', '2020-01-01'),
+      entry('ca', 'BY-2', 'Belarus', '2020-02-01'),
+    ]);
+    const dupBelarus = await list({ sources: ['ofac_sdn', 'ca'], program: 'Belarus, Belarus' });
+    expect(dupBelarus.ids).toEqual(['ofac_sdn:BY-1']);
+    expect(dupBelarus.notice).toBe(
+      '"Belarus, Belarus" is a program of its own on ofac_sdn. It does not match these other ones, each with the stored entries that carry it: ca: "Belarus" (1). Pass one of them to list its entries.',
+    );
+    expect((await list({ sources: ['ofac_sdn', 'ca'], program: 'Belarus' })).ids).toEqual([
+      'ofac_sdn:BY-1',
+      'ca:BY-2',
+    ]);
+    expect(
+      (await list({ sources: ['ofac_sdn', 'ca'], program: 'Belarus' })).notice,
+    ).toBeUndefined();
+
+    // DPRK3 and DPRK-3 match identically; DPRK names only DPRK-NKSPEA (never DPRK3).
+    expect((await list({ program: 'DPRK3' })).ids).toEqual(['ofac_sdn:D-2']);
+    expect((await list({ program: 'DPRK-3' })).ids).toEqual(['ofac_sdn:D-2']);
+    const dprk = await list({ sources: ['ofac_sdn'], program: 'DPRK' });
+    expect(dprk.ids).toEqual(['ofac_sdn:D-1']);
+    expect(dprk.notice).toContain('ofac_sdn: "DPRK-NKSPEA" (1).');
+    expect(dprk.notice).not.toContain('DPRK3');
+
+    // GB never collides with "broadcasting ban"; SSD never collides with "cross debarment".
+    const gb = await list({ program: 'GB' });
+    expect(gb.ids).toEqual(['un:GB-1']);
+    expect(gb.notice ?? '').not.toContain('broadcasting ban');
+    const gbMiss = await list({ sources: ['eu_833'], program: 'GB' });
+    expect(gbMiss.notice).toContain('No published value contains it.');
+
+    const ssd = await list({ program: 'SSD' });
+    expect(ssd.ids).toEqual(['eu:SSD-1']);
+    expect(ssd.notice ?? '').not.toContain('cross debarment');
+    const ssdMiss = await list({ sources: ['mdb_debarred'], program: 'SSD' });
+    expect(ssdMiss.notice).toContain('No published value contains it.');
   });
 
   it('reads a cell copied off a row as the programs it joins', async () => {

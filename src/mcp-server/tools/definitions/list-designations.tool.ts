@@ -26,8 +26,10 @@ import {
 import { SOURCE_CODES, SOURCE_LABELS } from '@/services/screening/types.js';
 import { listingNotices } from './_listing-notices.js';
 import {
+  AddressSchema,
   alsoListedText,
   ENTRY_ID_TEXT,
+  formatAddress,
   HARVEST_NOTICE_TEXT,
   HitSourcesSchema,
   IdentifierSchema,
@@ -89,7 +91,13 @@ const DesignationRowSchema = z
       .array(IdentifierSchema)
       .optional()
       .describe(
-        'All of those identifiers, as published: as many as matchingIdentifierCount says. A number the list marks fraudulent, expired, or revoked is among them: read validity and note. Present only when includeIdentifiers was true.',
+        'All of those identifiers, as published: as many as matchingIdentifierCount says. A number the list marks fraudulent, expired, or revoked is among them: read validity, dates, and note. Present only when includeIdentifiers was true.',
+      ),
+    matchingAddresses: z
+      .array(AddressSchema)
+      .optional()
+      .describe(
+        'Published addresses of the entry that matched the address filter, from every list in sources and each once (ofac_sdn first). Present only when address was supplied.',
       ),
   })
   .describe(
@@ -98,7 +106,7 @@ const DesignationRowSchema = z
 
 export const listDesignationsTool = tool('sanctions_list_designations', {
   title: 'sanctions-screening-mcp-server: list designations',
-  description: `Browse the loaded lists (${LISTS_TEXT}) by list, program, identifier category, or designation date, when there is no name or number to search. program matches one whole published program, never part of one; when none matches, the notice lists the published ones to choose from. A date window covers designation dates, which are not the day a list published the entry, and the notice counts entries left out for having no date. Rows are summaries: open one with sanctions_get_designation, or set identifierType and includeIdentifiers for the numbers themselves, such as every listed wallet address or IMO number. They come in list and entry ID order, or newest designation first when a date is set, and are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: an empty result never means cleared.`,
+  description: `Browse the loaded lists (${LISTS_TEXT}) by list, program, address, identifier category, or designation date, when there is no name or number to search. program matches one whole published program, never part of one; when none matches, the notice lists the published ones to choose from. address matches entries whose published address holds every query word in any order (pass a building name, or a street number and name, rather than a full address); the notice counts entries left out for having no published address, and an address match never establishes identity nor does an empty result clear an address. A date window covers designation dates, which are not the day a list published the entry, and the notice counts entries left out for having no date. Rows are summaries: open one with sanctions_get_designation, or set identifierType and includeIdentifiers for the numbers themselves, such as every listed wallet address or IMO number. They come in list and entry ID order, or newest designation first when a date is set, and are paged: pass nextOffset as offset while hasMore is true. Check sanctions_list_sources for coverage before reading an empty result; a list with no records is not searched. This is a screening aid, not a compliance determination: an empty result never means cleared.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   inputAliases: { source: 'sources' },
   input: z.object({
@@ -111,6 +119,12 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .optional()
       .describe(
         'Filter by program: one whole program, regime, or measure as a list publishes it, such as DPRK3 (OFAC), UKR (EU), Russia (Canada), or Annex XIV: transaction ban (eu_833). Part of a program never matches, but letter case, accents, spacing, and punctuation do not matter. A row can join several programs, with ", " on OFAC and "; " on the BIS, State Department, and UFLPA lists: pass one of them. When nothing matches, notice names the published programs that contain the text, or all of them; when one matches, it names the longer programs left out (Russia is one on ca, RUSSIA-EO14024 on ofac_sdn). bis_el, bis_dpl, bis_uvl, bis_meu, and state_dtc publish no program. An empty string means no filter; whitespace alone is an error.',
+      ),
+    address: z
+      .string()
+      .optional()
+      .describe(
+        'Filter by published address: matches entries with at least one published address (including country when published) holding every folded word of the query in any order, treating Road/Rd, Street/St, Avenue/Ave, Building/Bldg, Room/Rm, Centre/Center/Ctr, and Boulevard/Blvd as equivalent. Pass a building name, or a street number and name, rather than a full address — words written split or joined differently (such as Wan Chai and Wanchai, or Fa Yuen and Fayuen) still miss, and St also matches St. in place names (such as St. Petersburg). Matching rows include matchingAddresses. Notice counts entries left out for having no published address (state_dtc, state_acn, ca, ca_terror, dhs_uflpa, dod_1260h, fincen_sm, and mdb_debarred publish none). An address match never establishes identity, and an empty result never clears an address. An empty string means no filter; whitespace alone is an error.',
       ),
     identifierType: z
       .enum(IDENTIFIER_TYPES)
@@ -178,7 +192,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       .string()
       .optional()
       .describe(
-        `Says what to do when no designation matched (never a clearance), when offset is past the end, or when limit was lowered to the maximum. For a program that matched nothing, it says whether the selected lists publish it and names published programs by list, each with how many stored entries carry it, other filters aside. With a date bound set, it counts on every page the entries each list left out for having no calendar date. ${HARVEST_NOTICE_TEXT} On a page that shows identifiers, a list last harvested by an earlier version of this server is named with the fields they may be missing.`,
+        `Says what to do when no designation matched (never a clearance), when offset is past the end, or when limit was lowered to the maximum. For a program that matched nothing, it says whether the selected lists publish it and names published programs by list, each with how many stored entries carry it, other filters aside. With address set, it counts on every page the entries each list left out for having no published address. With a date bound set, it counts on every page the entries each list left out for having no calendar date. ${HARVEST_NOTICE_TEXT} On a page that shows identifiers, a list last harvested by an earlier version of this server is named with the fields they may be missing.`,
       ),
   },
   enrichmentTrailer: { notice: { render: renderNotice } },
@@ -189,6 +203,13 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
       when: 'The program filter is whitespace-only.',
       recovery:
         'Pass a program name (for example "DPRK3"), or omit program or leave it an empty string to list without a program filter.',
+    },
+    {
+      reason: 'address_not_searchable',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'The address filter is whitespace-only.',
+      recovery:
+        'Pass a building name or street number and name (for example "One Capital Place" or "18 Luard Road"), or omit address or leave it an empty string to list without an address filter.',
     },
     {
       reason: 'invalid_date_filter',
@@ -218,6 +239,10 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
     const program = input.program ? input.program.trim() : undefined;
     if (program === '') {
       throw ctx.fail('program_not_searchable', 'Program filter cannot be whitespace-only.');
+    }
+    const address = input.address ? input.address.trim() : undefined;
+    if (address === '') {
+      throw ctx.fail('address_not_searchable', 'Address filter cannot be whitespace-only.');
     }
     const readDate = (field: 'designatedFrom' | 'designatedTo'): string | undefined => {
       const value = input[field];
@@ -262,6 +287,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
     const query: ListDesignationsOptions = {
       sources,
       ...(program !== undefined ? { program } : {}),
+      ...(address !== undefined ? { address } : {}),
       ...(input.identifierType !== undefined ? { identifierType: input.identifierType } : {}),
       ...(from || to ? { designated: { ...(from && { from }), ...(to && { to }) } } : {}),
       includeIdentifiers: input.includeIdentifiers,
@@ -303,6 +329,7 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
           ? { matchingIdentifierCount: d.matchingIdentifierCount }
           : {}),
         ...(d.matchingIdentifiers ? { matchingIdentifiers: d.matchingIdentifiers } : {}),
+        ...(d.matchingAddresses ? { matchingAddresses: d.matchingAddresses } : {}),
       })),
       caveat: SCREENING_CAVEAT,
     };
@@ -337,6 +364,13 @@ export const listDesignationsTool = tool('sanctions_list_designations', {
         }
         for (const i of d.matchingIdentifiers ?? []) {
           lines.push(`- **${esc(i.type)}:** ${esc(identifierValueText(i))}`);
+        }
+        if (d.matchingAddresses && d.matchingAddresses.length > 0) {
+          if (d.matchingIdentifiers && d.matchingIdentifiers.length > 0) lines.push('');
+          lines.push('**Matching addresses:**');
+          for (const a of d.matchingAddresses) {
+            lines.push(`- ${formatAddress(a)}`);
+          }
         }
         lines.push('');
       }
