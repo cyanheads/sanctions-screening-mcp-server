@@ -409,9 +409,17 @@ describe('common words', () => {
 
   it.each([
     // It accounts for half the query, so it is a name in full like any other.
+    // Under #184, `Freedom General Trading Port` spells 3/4 words with 2 tight distinctive words
+    // (`freedom` exact, `genral`~`general` near) and ranks above `Star LLC`.
     [
       'Freedom Star Genral Trading',
-      ['Freedom Star', 'Freedom Star General Trading', 'Star LLC', 'Freedom General Trading Port'],
+      ['Freedom Star', 'Freedom Star General Trading', 'Freedom General Trading Port', 'Star LLC'],
+    ],
+    // With only one distinctive word (`freedom` exact; `general` and `trading` common),
+    // the 3/4 partial match stays below the #167 company (`Star LLC`).
+    [
+      'Freedom Star General Trading',
+      ['Freedom Star General Trading', 'Freedom Star', 'Star LLC', 'Freedom General Trading Port'],
     ],
     // A word the query repeats counts once.
     ['Mohamed Omar Mohamed Khalid', ['Mohamed Omar Khalid', 'Khalid LLC', 'Mohamed Mohamed Saad']],
@@ -421,7 +429,7 @@ describe('common words', () => {
     ['B. Zelvan Rostok Marine', ['Zelvan Rostock Marine', 'Rostok LLC', 'Zelvan Marine Port']],
   ])('ranks a name only the company rule admits below every word of %j', (query, ranked) => {
     const options = {
-      common: ['trading', 'mohamed', 'marine'],
+      common: ['general', 'trading', 'mohamed', 'marine'],
       screening: 'company',
     } satisfies Options;
     const found = ranked.map((name) => ({ name, match: match(query, name, options) }));
@@ -1122,6 +1130,227 @@ describe('rare-required fullNameWords and one-edit near admission (issues #161, 
       exactDistinctiveWords: 0,
       rareWords: 1,
       exactRareWords: 0,
+    });
+  });
+});
+
+describe('distinctive-majority ranking above short company names (#184)', () => {
+  const rank = (query: string, names: readonly string[], options: Options) => {
+    const found = names.map((name) => {
+      const m = match(query, name, options);
+      if (!m) throw new Error(`${name} did not match ${query}`);
+      return { name, match: m };
+    });
+    return found
+      .toReversed()
+      .sort((a, b) => compareNameMatch(a.match, b.match))
+      .map(({ name }) => name);
+  };
+
+  it('ranks 2-word and 3+-word misspelled parties with an extra city or business word above short #167 companies', () => {
+    // 2-word misspelled company + city (spelledWords = 2 > 3/2, edw + ndw = 2).
+    expect(
+      rank('Gazprm Neft Dubai', ['Gazprom Neft Dubai Corp', 'Gazprom Neft', 'Neft LLC'], {
+        places: ['dubai'],
+        screening: 'company',
+      }),
+    ).toEqual(['Gazprom Neft Dubai Corp', 'Gazprom Neft', 'Neft LLC']);
+
+    // 3+-word misspelled companies + city/country, preserving spelledWords order within the band (5/6 before 4/6).
+    expect(
+      rank(
+        'Freedom Star Genral Trading Co LLC Dubai',
+        ['Freedom Star General Trading Co LLC', 'Joint Stock Company Star'],
+        { common: ['trading'], places: ['dubai'], screening: 'company' },
+      ),
+    ).toEqual(['Freedom Star General Trading Co LLC', 'Joint Stock Company Star']);
+
+    expect(
+      rank(
+        'Islamec State of Iraq and al-Sham Syria',
+        ['Islamic State of Iraq and al-Sham', 'AL SHAM COMPANY'],
+        { common: ['state'], places: ['iraq', 'syria'], screening: 'company' },
+      ),
+    ).toEqual(['Islamic State of Iraq and al-Sham', 'AL SHAM COMPANY']);
+
+    expect(
+      rank(
+        'SHAHID BAGHERI INDUSTRIAL GRUP (SBIG) Dubai',
+        [
+          'SHAHID BAGHERI INDUSTRIAL GROUP (SBIG)',
+          'SHAHID BAGHERI INDUSTRIAL GROUP',
+          'SBIG',
+          'AL-SHAHID CORPORATION',
+        ],
+        { common: ['industrial'], places: ['dubai'], screening: 'company' },
+      ),
+    ).toEqual([
+      'SHAHID BAGHERI INDUSTRIAL GROUP (SBIG)',
+      'SHAHID BAGHERI INDUSTRIAL GROUP',
+      'SBIG',
+      'AL-SHAHID CORPORATION',
+    ]);
+  });
+
+  it('keeps Meteksim ahead of loose-only and single-distinctive competitors', () => {
+    const options = {
+      common: ['international', 'trading', 'services'],
+      screening: 'company',
+    } satisfies Options;
+    const query = 'Meteksim International Trading Consulting Services';
+    // Loose-only distinctive matches (`construction`/`consultancy` ~ `consulting`, edw + ndw = 0)
+    // and exact single-distinctive 4/5 competitor (`Foo International Trading Consulting Services`, edw = 1)
+    // all stay below `Meteksim` (`wholeCompanyNameAlone`).
+    expect(
+      rank(
+        query,
+        [
+          'LIMITED LIABILITY COMPANY METEKSIM',
+          'Foo International Trading Consulting Services',
+          'International Epirotic Construction and Trading S.A.',
+          'National Engineering Service Trading and Consultancy Company',
+        ],
+        options,
+      ),
+    ).toEqual([
+      'LIMITED LIABILITY COMPANY METEKSIM',
+      'Foo International Trading Consulting Services',
+      'International Epirotic Construction and Trading S.A.',
+      'National Engineering Service Trading and Consultancy Company',
+    ]);
+  });
+
+  it('computes distinctiveMajority on sanctions only and leaves GLEIF ranking invariant', () => {
+    const places = ['dubai'];
+    const common = ['trading'];
+    const sanctions = match(
+      'Freedom Star Genral Trading Co LLC Dubai',
+      'Freedom Star General Trading Co LLC',
+      { common, places, screening: 'company' },
+    );
+    expect(sanctions).toMatchObject({
+      distinctiveMajority: 4,
+      exactDistinctiveWords: 2,
+      nearDistinctiveWords: 1,
+      spelledPairs: 4,
+    });
+    const gleif = match(
+      'Freedom Star Genral Trading Co LLC Dubai',
+      'Freedom Star General Trading Co LLC',
+      { common, places },
+    );
+    expect(gleif).toMatchObject({ distinctiveMajority: 0 });
+
+    // GLEIF (screening === undefined) pairwise ordering matches pure spelledPairs (no distinctiveMajority boost).
+    const gleifNames = [
+      'Freedom Star General Trading Co LLC Dubai',
+      'Freedom Star General Trading Co LLC',
+      'Freedom Star General Trading',
+      'Freedom General Trading Port',
+      'Freedom Star',
+      'Star LLC',
+      'Dubai Trading Group',
+    ];
+    const query = 'Freedom Star Genral Trading Co LLC Dubai';
+    const gleifMatches = gleifNames.flatMap((name) => {
+      const m = match(query, name, { common, places });
+      return m ? [{ name, m }] : [];
+    });
+    for (const { m } of gleifMatches) {
+      expect(m.distinctiveMajority).toBe(0);
+      expect(m.wholeCompanyNameAlone).toBe(false);
+    }
+    // Every pair on GLEIF must rank identically to a baseline spelledRank = match.spelledPairs.
+    for (const a of gleifMatches) {
+      for (const b of gleifMatches) {
+        const cmp = compareNameMatch(a.m, b.m);
+        if (a.m.fullNameWords === b.m.fullNameWords && a.m.spelledPairs !== b.m.spelledPairs) {
+          expect(Math.sign(cmp)).toBe(Math.sign(b.m.spelledPairs - a.m.spelledPairs));
+        }
+      }
+    }
+  });
+
+  it('maintains strict weak ordering across all spelledRank bands without cycles', () => {
+    const options = {
+      common: ['trading', 'group', 'services', 'industrial'],
+      broad: ['marine'],
+      places: ['dubai', 'singapore'],
+      screening: 'company',
+    } satisfies Options;
+    const names = [
+      'Freedom Star General Trading Dubai',
+      'Freedom Star General Trading',
+      'Freedom Star Trading',
+      'Freedom General Trading Port',
+      'Freedom Star',
+      'Star LLC',
+      'Freedom LLC',
+      'Dubai Trading Group',
+      'Trading Services Group',
+      'Gazprom Neft Dubai',
+      'Gazprom Neft',
+      'Neft LLC',
+      'Gazprom LLC',
+      'Meteksim',
+      'Foo International Trading Consulting Services',
+      'International Trading Services Bureau',
+    ];
+    for (const query of [
+      'Freedom Star Genral Trading Dubai',
+      'Gazprm Neft Dubai',
+      'Meteksim International Trading Consulting Services',
+    ]) {
+      const matches = names.flatMap((name) => match(query, name, options) ?? []);
+      const ranked = matches.toSorted(compareNameMatch);
+      for (const [i, a] of ranked.entries()) {
+        expect(compareNameMatch(a, a)).toBe(0);
+        for (const [j, b] of ranked.entries()) {
+          if (i < j) {
+            expect(compareNameMatch(a, b)).toBeLessThanOrEqual(0);
+            expect(compareNameMatch(b, a)).toBeGreaterThanOrEqual(0);
+          }
+        }
+      }
+      if (query !== 'Meteksim International Trading Consulting Services') {
+        expect(
+          matches.some((m) => m.distinctiveMajority > 0),
+          query,
+        ).toBe(true);
+        expect(
+          matches.some((m) => m.wholeCompanyNameAlone),
+          query,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it('drops joined short-form false wholeCompanyName hits after #185', () => {
+    const common = ['islamic', 'corps', 'system', 'free', 'trade', 'industrial', 'organisation'];
+    expect(
+      match('Islamic Revolutionary Guard Corps', 'JOINT STOCK COMPANY RT-GUARD', {
+        common,
+        screening: 'company',
+      }),
+    ).toBeUndefined();
+    expect(
+      match('CYLINDER SYSTEM L.T.D.', 'MT-SYSTEM LLC', { common, screening: 'company' }),
+    ).toBeUndefined();
+    expect(
+      match('The Anzali Free Trade Industrial Zone Organisation', 'BI.ZONE', {
+        common,
+        screening: 'company',
+      }),
+    ).toBeUndefined();
+    expect(match('MT-SYSTEM', 'Alpha System LLC', { common, screening: 'company' })).toMatchObject({
+      complete: false,
+      queryWords: 2,
+      wholeCompanyName: false,
+    });
+    expect(match('BI.ZONE', 'Zongheng Co., Ltd.', { common, screening: 'company' })).toMatchObject({
+      complete: false,
+      queryWords: 2,
+      wholeCompanyName: false,
     });
   });
 });

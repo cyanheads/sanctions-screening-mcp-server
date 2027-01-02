@@ -96,6 +96,12 @@ export interface NameMatch {
   /** Words of the query, as typed, that the name accounts for. */
   readonly covered: number;
   /**
+   * On sanctions screens, `spelledWords` when the name spells more than half the
+   * query's distinct own words (at least one exact) and pairs at least two
+   * distinctive words by exact or near spelling; zero otherwise (including GLEIF).
+   */
+  readonly distinctiveMajority: number;
+  /**
    * Of the query's distinctive words (non-common, non-place, non-broad), how many
    * this name holds. Zero unless the query mixes tiers.
    */
@@ -541,6 +547,12 @@ export function matchName(
       distinctOf([...covered, ...own.filter(cutArticle)]) === distinct &&
       (openingForm === undefined || holdsOpening || holdsNoOther),
     covered: tokenCount(covered) + tokenCount(beside),
+    distinctiveMajority:
+      screening !== undefined &&
+      spelledWords > queryWords / 2 &&
+      exactDistinctiveWords + nearDistinctiveWords >= 2
+        ? spelledWords
+        : 0,
     distinctiveWords,
     exactDistinctiveWords,
     exactRareWords,
@@ -583,15 +595,22 @@ const fullNameRank = ({ fullNameWords, wholeCompanyNameAlone }: NameMatch): numb
   wholeCompanyNameAlone ? 0 : fullNameWords;
 
 /**
- * The words a name spells. In a query that mixes tiers, a name only the company rule
- * admits stands directly below those that spell every word of the query: for
- * `Rosneft Marine Consulting Group`, `Rosneft` comes after `Rosneff Marine Consulting
- * Group` and before `Marine Consulting Group Europe`.
+ * The words a name spells, mapped to a single scalar per match so {@link compareNameMatch}
+ * stays a strict weak ordering:
+ * - Every distinct own word spelled (`spelledPairs === queryWords`, >= 3): `queryWords * 2`.
+ * - On sanctions, more than half the query's words spelled (at least one exact) with at
+ *   least two exact or near distinctive words (`distinctiveMajority > 0`): `queryWords + distinctiveMajority`.
+ * - A name only the company rule admits (`wholeCompanyNameAlone && fullNameWords > 0`): `queryWords - 0.5`.
+ * - Any other match with three or more spelled pairs: `spelledPairs`.
  */
-const spelledRank = (match: NameMatch): number =>
-  match.wholeCompanyNameAlone && match.fullNameWords > 0
-    ? match.queryWords - 0.5
-    : match.spelledPairs;
+const spelledRank = (match: NameMatch): number => {
+  if (match.wholeCompanyNameAlone && match.fullNameWords > 0) return match.queryWords - 0.5;
+  if (match.spelledPairs > 0 && match.spelledPairs === match.queryWords) {
+    return match.queryWords * 2;
+  }
+  if (match.distinctiveMajority > 0) return match.queryWords + match.distinctiveMajority;
+  return match.spelledPairs;
+};
 
 /**
  * Ranks two names that match one query, the better first. Every key is a number of one

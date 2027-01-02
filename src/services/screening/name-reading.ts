@@ -160,8 +160,21 @@ export function readName(raw: string, owner: NameOwner, normalized?: string): Na
   let hasWord = false;
   for (let at = 0; at < units.length; ) {
     const unit = units[at] as Unit;
-    const form = formAt(units, at);
-    const short = form?.words.length === 1 && SHORT.has(unit.text);
+    let form = formAt(units, at);
+    let short = form?.words.length === 1 && SHORT.has(unit.text);
+    // A short form attached without whitespace by a hyphen, period, or apostrophe
+    // is part of a compound name (`RT-GUARD`, `BI.ZONE`, `Ostek-EK`, `SHA'BI`),
+    // not a standalone legal form. Trailing joins stay restricted to single-token
+    // units so dotted forms like `SAN.TİC.A.Ş.` remain forms; clearing both `form`
+    // and `short` keeps single-token words as `word` while `M.V.Frunze` stays `letter`.
+    if (
+      short &&
+      (units[at + 1]?.tokens[0]?.joinedBefore ||
+        (unit.tokens.length === 1 && unit.tokens[0]?.joinedBefore))
+    ) {
+      form = undefined;
+      short = false;
+    }
     const twoLetters = form?.words.length === 1 && unit.tokens.length === 2;
     if (form && !(owner === 'person' && (twoLetters || (short && unit.tokens.length === 1)))) {
       const taken = units.slice(at, at + form.words.length);
@@ -311,4 +324,33 @@ export function romanizedFtsMatch({ parts }: NameReading): string {
       parts.filter(({ latin }) => latin !== '').map((part) => partClause(part, part.latin)),
     ),
   ].join(' AND ');
+}
+
+/**
+ * True when `raw` holds a standalone run of two or more single-letter person
+ * initials (`V. V. Kozlov`, `A.S. Rustom`, `S.A. Lebedev`, `J.F.K. Smith`), as
+ * opposed to apostrophe-split syllables inside a word (`Kim Mun-ch'o'l`,
+ * `RI U'n-so'ng`) or Han characters (`陈 志`). Linear in `raw`.
+ */
+export function hasSeparateInitials(raw: string, normalized: string): boolean {
+  const tokens = foldedTokens(raw, normalized);
+  for (let i = 0; i < tokens.length; ) {
+    const start = tokens[i];
+    if (!start?.afterSpace || !INITIAL.test(start.text)) {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < tokens.length) {
+      const cur = tokens[j];
+      const prev = tokens[j - 1];
+      if (!cur || !prev || !INITIAL.test(cur.text) || cur.afterAmpersand) break;
+      if (cur.afterSpace && !(prev.alone && cur.alone)) break;
+      j++;
+    }
+    const after = tokens[j];
+    if (j - i >= 2 && (!after || after.afterSpace)) return true;
+    i = j;
+  }
+  return false;
 }

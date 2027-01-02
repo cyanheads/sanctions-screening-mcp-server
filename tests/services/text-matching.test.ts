@@ -54,6 +54,94 @@ describe('fuzzy comparison forms and deletion signatures', () => {
     expect(tokens.map((token) => token.latin)).toEqual(latin);
   });
 
+  it.each([
+    // Whitespace-free hyphen, dash, period, and apostrophe joins set joinedBefore on the following token (#185).
+    ['RT-GUARD', [false, true]],
+    ['RT–GUARD', [false, true]],
+    ['RT—GUARD', [false, true]],
+    ['RT‐GUARD', [false, true]],
+    ['RT‑GUARD', [false, true]],
+    ['BI.ZONE', [false, true]],
+    ['BI．ZONE', [false, true]],
+    ["SHA'BI", [false, true]],
+    ['Wa’ad', [false, true]],
+    ['Saʼad', [false, true]],
+    ['Al-jamāʻah', [false, true, true]],
+    ['M.V.Frunze', [false, true, true]],
+    ['SAN.TİC.A.Ş.', [false, true, true, true]],
+    ['RT-Techpriemka Rt.', [false, true, false]],
+    ['NOVE-AD-HOLDING AD', [false, true, true, false]],
+    ['НОВЕ-АД-ХОЛДИНГ - АД', [false, true, true, false]],
+    // Whitespace, slash, comma, ampersand, and bracket separators do not join.
+    ['M/V Acme', [false, false, false]],
+    ['M.V. Acme', [false, true, false]],
+    ['Co.,Ltd.', [false, false]],
+    ['Acme,AD', [false, false]],
+    ['S&C Trade', [false, false, false]],
+    ['Acme (RT)', [false, false]],
+    ['Acme(RT)', [false, false]],
+    ['Tupolev, a. s.', [false, false, false]],
+    ['---RT-GUARD---', [false, true]],
+  ])('tracks whitespace-free separator joins for %j (#185)', (raw, expected) => {
+    const tokens = foldedTokens(raw);
+    expect(tokens.map((token) => token.joinedBefore)).toEqual(expected);
+  });
+
+  it('preserves spacing flags on adjacent letters alongside join tracking', () => {
+    expect(
+      foldedTokens('I B.V.').map(({ text, afterAmpersand, afterSpace, alone }) => ({
+        text,
+        afterAmpersand,
+        afterSpace,
+        alone,
+      })),
+    ).toEqual([
+      { text: 'i', afterAmpersand: false, afterSpace: true, alone: true },
+      { text: 'b', afterAmpersand: false, afterSpace: true, alone: false },
+      { text: 'v', afterAmpersand: false, afterSpace: false, alone: false },
+    ]);
+    expect(
+      foldedTokens('S & A').map(({ text, afterAmpersand, afterSpace, alone }) => ({
+        text,
+        afterAmpersand,
+        afterSpace,
+        alone,
+      })),
+    ).toEqual([
+      { text: 's', afterAmpersand: false, afterSpace: true, alone: true },
+      { text: 'a', afterAmpersand: true, afterSpace: true, alone: true },
+    ]);
+    expect(
+      foldedTokens('a. s.').map(({ text, afterAmpersand, afterSpace, alone }) => ({
+        text,
+        afterAmpersand,
+        afterSpace,
+        alone,
+      })),
+    ).toEqual([
+      { text: 'a', afterAmpersand: false, afterSpace: true, alone: true },
+      { text: 's', afterAmpersand: false, afterSpace: true, alone: true },
+    ]);
+  });
+
+  const foldedTokensLinearCases: [label: string, make: (n: number) => string][] = [
+    ['repeated hyphens', (n) => `${'rt-'.repeat(Math.ceil(n / 3))}x`],
+    ['repeated periods', (n) => `${'a.'.repeat(Math.ceil(n / 2))}x`],
+    ['repeated apostrophes', (n) => `${"a'".repeat(Math.ceil(n / 2))}x`],
+    ['long hyphen run', (n) => `a${'-'.repeat(n)}b`],
+    ['line ending in newline', (n) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`],
+    ['repeated CRLF breaks', (n) => '  \r\n'.repeat(Math.ceil(n / 4))],
+    ['non-ASCII combining marks with hyphens', (n) => `${'a\u0301-'.repeat(Math.ceil(n / 3))}b`],
+  ];
+
+  it.each(foldedTokensLinearCases)(
+    'foldedTokens stays linear in input length on %s (#185)',
+    async (_label, make) => {
+      await expectLinearTime((text) => foldedTokens(text), make, 80_000, 250);
+    },
+    0,
+  );
+
   it('keeps useful two-point signatures and whole supplementary-plane letters', () => {
     expect(deletionSignatures(['a', 'ab', 'abc', 'abc'])).toEqual(['ab', 'abc', 'bc', 'ac']);
     expect(deletionSignatures(['𠀀𠀁𠀂𠀃x'])).toEqual([

@@ -76,8 +76,8 @@ export function fold(raw: string): string {
     .normalize('NFKD')
     .replace(COMBINING_MARKS, '')
     .toLowerCase()
-    .replace(/ς/g, 'σ')
-    .replace(/ـ/g, '')
+    .replaceAll('ς', 'σ')
+    .replaceAll('ـ', '')
     .replace(SEPARATOR_RUNS, ' ')
     .trim();
 }
@@ -148,46 +148,103 @@ export interface FoldedToken {
   readonly afterSpace: boolean;
   /** No other word is written in one piece with it: the `s` of `a. s.`, not of `S.A.`. */
   readonly alone: boolean;
+  /** A hyphen, dash, period, or apostrophe joins it to the previous token with no whitespace. */
+  readonly joinedBefore: boolean;
   /** Its romanization when it is Russian, else `text`. Empty when it is `ъ` or `ь` alone. */
   readonly latin: string;
   readonly text: string;
 }
 
-/** An ampersand of any width; the fold drops each like other punctuation. */
-const AMPERSAND = /[&＆﹠]/u;
+/** Capturing form of {@link SEPARATOR_RUNS}, so splitting keeps every gap between folded tokens. */
+const SEPARATOR_CAPTURE = /((?:[^\p{L}\p{N}]|[ʰ-˿])+)/u;
+
+/** Whitespace or an NFKD-folded ampersand — ends a contiguous piece of writing. */
+const PIECE_BREAK = /[\s&]/u;
+
+/**
+ * A gap made solely of join punctuation (hyphen/dash, period, or apostrophe)
+ * with no whitespace or clause delimiter, tested after NFKD normalization.
+ */
+const JOIN_SEPARATOR_RUN = /^[\p{Pd}.'’‘`ʼʻʽʾˈʹ′]+$/u;
+
+/** Pre-NFKD gate matching any character that can normalize into {@link JOIN_SEPARATOR_RUN}. */
+const HAS_JOIN_SEPARATOR = /[\p{Pd}.'’‘`ʼʻʽʾˈʹ′．﹒＇ʹ`․‥…″‴⁗︙︰｀]/u;
+
+/** True when `s` holds any character above ASCII, which may need NFKD or tatweel stripping. */
+function hasNonAscii(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+type TokenBoundaries = Pick<
+  FoldedToken,
+  'afterAmpersand' | 'afterSpace' | 'alone' | 'joinedBefore'
+>;
+
+const DEFAULT_BOUNDARIES: TokenBoundaries = {
+  afterAmpersand: false,
+  afterSpace: true,
+  alone: false,
+  joinedBefore: false,
+};
 
 /**
  * The {@link tokenize} tokens of a name with what the fold drops: how each was
- * spaced, and its romanization. `normalized` is `fold(raw)`, for a caller that
- * has it.
+ * spaced, whether join punctuation attaches it to the previous token without
+ * whitespace, and its romanization. `normalized` is `fold(raw)`, for a caller
+ * that has it.
  */
 export function foldedTokens(raw: string, normalized = fold(raw)): FoldedToken[] {
   const tokens = tokenize(normalized);
   const latin = romanizedTokens(raw, tokens);
-  const spacing = tokens.some((t, i) => t.length === 1 && tokens[i + 1]?.length === 1)
-    ? spacingOf(raw)
-    : [];
-  // Only letters side by side are read by their spacing. Where a piece folds apart from its name, there is none to read.
+  const needsBoundaries =
+    tokens.length > 1 &&
+    (tokens.some((t, i) => t.length === 1 && tokens[i + 1]?.length === 1) ||
+      HAS_JOIN_SEPARATOR.test(raw));
+  const spacing = needsBoundaries ? boundariesOf(raw) : [];
+  // Where a piece folds apart from its name, there is no boundary alignment to read.
   const spaced = spacing.length === tokens.length;
   return tokens.map((text, i) => ({
     text,
     latin: latin[i] ?? text,
-    ...((spaced && spacing[i]) || { afterAmpersand: false, afterSpace: true, alone: false }),
+    ...((spaced && spacing[i]) || DEFAULT_BOUNDARIES),
   }));
 }
 
-/** How each word of `raw` is written, in order. */
-function spacingOf(raw: string): Pick<FoldedToken, 'afterAmpersand' | 'afterSpace' | 'alone'>[] {
-  let ampersand = false;
-  return raw.split(/(\s+|[&＆﹠])/u).flatMap((piece) => {
-    ampersand ||= AMPERSAND.test(piece);
-    const words = tokenize(fold(piece));
-    return words.map((_, i) => {
-      const afterAmpersand = i === 0 && ampersand;
-      ampersand = false;
-      return { afterAmpersand, afterSpace: i === 0, alone: words.length === 1 };
-    });
-  });
+/**
+ * Spacing and separator-join flags for each folded token of `raw`, in one linear
+ * pass aligned with {@link fold}.
+ */
+function boundariesOf(raw: string): TokenBoundaries[] {
+  const prepared = hasNonAscii(raw)
+    ? raw
+        .replace(COMBINING_MARKS, '')
+        .normalize('NFKD')
+        .replace(COMBINING_MARKS, '')
+        .replaceAll('ـ', '')
+    : raw;
+  const parts = prepared.split(SEPARATOR_CAPTURE);
+  const result: { -readonly [K in keyof TokenBoundaries]: TokenBoundaries[K] }[] = [];
+  let pendingSep = '';
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i] ?? '';
+    if (i % 2 === 1) {
+      pendingSep += part;
+      continue;
+    }
+    if (part.length === 0) continue;
+    const isFirst = result.length === 0;
+    const afterAmpersand = pendingSep.includes('&');
+    const afterSpace = isFirst || PIECE_BREAK.test(pendingSep);
+    const joinedBefore = !isFirst && JOIN_SEPARATOR_RUN.test(pendingSep);
+    const prev = result.at(-1);
+    if (!afterSpace && prev) prev.alone = false;
+    result.push({ afterAmpersand, afterSpace, alone: afterSpace, joinedBefore });
+    pendingSep = '';
+  }
+  return result;
 }
 
 /**

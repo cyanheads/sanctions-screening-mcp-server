@@ -381,6 +381,89 @@ describe('strict matching over parts', () => {
   });
 });
 
+describe('short forms joined without whitespace stay name parts (#185)', () => {
+  it.each([
+    // Leading hyphen/dash/period joins (single-token and dotted).
+    ['RT-GUARD', 'rt guard', 'rt guard'],
+    ['JOINT STOCK COMPANY RT-GUARD', 'form:jsc rt guard', undefined],
+    ['MT-SYSTEM LLC', 'mt system form:llc', undefined],
+    ['BI.ZONE', 'bi zone', 'bi zone'],
+    ['MS-13', 'ms 13', undefined],
+    ['RT–GUARD', 'rt guard', undefined],
+    ['RT—GUARD', 'rt guard', undefined],
+    ['M.V.Frunze', 'letter:mv frunze', 'letter:m letter:v frunze'],
+    ['Mv.Pan Hope', 'mv pan hope', undefined],
+    // Leading joined short form beside trailing space-separated short form.
+    ['RT-Techpriemka Rt.', 'rt techpriemka form:rt', undefined],
+    ['NOVE-AD-HOLDING AD', 'nove ad holding form:ad', undefined],
+    ['НОВЕ-АД-ХОЛДИНГ - АД', 'нове ад холдинг form:ад', undefined],
+    // Trailing single-token hyphen/period/apostrophe joins.
+    ['Ostek-EK', 'ostek ek', undefined],
+    ['Joint Stock Company Radiant-EK', 'form:jsc radiant ek', undefined],
+    ['Agidel-As LLP', 'agidel as form:llp', undefined],
+    ['EP-LDA', 'ep lda', undefined],
+    ['P.AD Ltd.', 'letter:p ad form:ltd', undefined],
+    ["SHA'BI", 'sha bi', 'sha bi'],
+    ["WA'AD AS SADIQ", 'particle:wa ad form:as sadiq', undefined],
+    ['Wa’ad Allah Brigades', 'particle:wa ad allah brigades', undefined],
+    // Person names with joined short tokens keep them as words, not letters.
+    ["Sa'ad", 'form:sa ad', 'form:sa ad'],
+    ["al-Ka'bi", 'particle:al ka bi', 'particle:al ka bi'],
+    ["As'ad", 'as ad', 'as ad'],
+    ['Ab-Bilal', 'ab bilal', 'ab bilal'],
+  ])('keeps joined short token in %j as name part (%j / person: %j)', (raw, entity, person) => {
+    expect(read(raw, 'entity')).toBe(entity);
+    if (person) expect(read(raw, 'person')).toBe(person);
+  });
+
+  it('gives joined single-token short forms kind word with no form or openingForm', () => {
+    for (const [raw, words] of [
+      ['RT-GUARD', ['rt', 'guard']],
+      ['MT-SYSTEM', ['mt', 'system']],
+      ['BI.ZONE', ['bi', 'zone']],
+      ['Ostek-EK', ['ostek', 'ek']],
+      ["SHA'BI", ['sha', 'bi']],
+    ] as const) {
+      const reading = readName(raw, 'entity');
+      expect(reading.forms.size, raw).toBe(0);
+      expect(reading.openingForm, raw).toBeUndefined();
+      expect(
+        reading.own.map(({ kind, text }) => `${kind}:${text}`),
+        raw,
+      ).toEqual(words.map((w) => `word:${w}`));
+    }
+  });
+
+  it.each([
+    // Dotted trailing short forms stay forms.
+    ['BERGAMA SAN.TİC.A.Ş.', 'bergama san tic form:as'],
+    ['ÇETİN SAN.A.Ş.', 'cetin san form:as'],
+    // Non-short joined forms stay forms.
+    ['Joint-Stock Company Acme', 'form:jsc acme'],
+    ['Acme LLC-FZ', 'acme form:llc form:fz'],
+    ['Acme FZ-LLC', 'acme form:fz form:llc'],
+    ['Acme Co.Ltd', 'acme form:co form:ltd'],
+    ['Acme Co.,Ltd.', 'acme form:co form:ltd'],
+    ['Acme PTE.LTD', 'acme form:pte form:ltd'],
+    ['Acme S.A.', 'acme form:sa'],
+    ['Acme L.L.C.', 'acme form:llc'],
+    ['Acme O.O.O.', 'acme form:llc'],
+    // Space-separated short forms and ship prefixes stay forms.
+    ['M/V Acme', 'form:mv acme'],
+    ['M.V. Acme', 'form:mv acme'],
+    ['SC Johnson Company', 'form:sc johnson form:co'],
+    ['Tupolev, a. s.', 'tupolev form:as'],
+    ['A.S. Rustom', 'form:as rustom'],
+  ])('preserves %j as %j', (raw, expected) => {
+    expect(read(raw, 'entity')).toBe(expected);
+  });
+
+  it('keeps M/V Pan Hope strict-matching Mv.Pan Hope through partTexts', () => {
+    const held = partTexts(readName('Mv.Pan Hope', 'entity'));
+    expect(readName('M/V Pan Hope', 'entity').parts.every(({ text }) => held.has(text))).toBe(true);
+  });
+});
+
 describe('cost', () => {
   it.each([
     { label: 'one run of letters', make: (n: number) => `${'s '.repeat(n / 2)}acme` },
