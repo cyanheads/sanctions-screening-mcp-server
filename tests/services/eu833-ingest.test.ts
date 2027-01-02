@@ -74,6 +74,17 @@ function harvestText(text: string) {
 const withAnnexes = (over: Readonly<Record<string, string>>) =>
   euText(Object.values({ ...REQUIRED_ANNEXES, ...over }));
 
+/** A whole text with extra enacting-article HTML inserted before the first annex. */
+const withArticles = (articles: string, over: Readonly<Record<string, string>> = {}) =>
+  withAnnexes(over).replace(
+    '<p class="title-article-norm">Article 5h</p>',
+    `<p class="title-article-norm">Article 5h</p>\n${articles}`,
+  );
+
+/** Remove one `ANNEX <N>` title paragraph, leaving its heading and body to merge into the annex before it. */
+const withoutAnnexTitle = (text: string, number: string) =>
+  text.replace(`<p class="title-annex-1" id="id-${number}">ANNEX ${number}</p>`, '');
+
 /** The entries a text yields, by entry ID. */
 async function entriesOf(over: Readonly<Record<string, string>>) {
   const { entries, error } = await harvestText(withAnnexes(over));
@@ -1181,6 +1192,318 @@ it('reads a cell of any size in time linear in it', async () => {
   };
   await expectLinearTime(read, text, 20_000, 500);
 }, 0);
+
+it('scans enacting-article annex references in time linear in input size', async () => {
+  const text = (length: number) => {
+    const slice = Math.max(8, Math.floor(length / 7));
+    const openers = 'Annex '.repeat(Math.floor(slice / 6));
+    const pluralPrefixes = 'Annexes IV, '.repeat(Math.floor(slice / 12));
+    const longRoman = `Annex ${'I'.repeat(slice)}a`;
+    const longTitle = `ANNEX ${'I'.repeat(slice)}a`;
+    const externalModifiers = `Annex XIV to ${'Council '.repeat(Math.floor(slice / 8))}x`;
+    const sectionLines = `${'§1 x'.repeat(Math.floor(slice / 4))}\ny`;
+    const blankLines = '  \r\n'.repeat(Math.floor(slice / 4));
+    return withArticles(
+      [
+        `<p class="norm">${openers}</p>`,
+        `<p class="norm">${pluralPrefixes}</p>`,
+        `<p class="norm">${longRoman}</p>`,
+        `<p class="norm">${longTitle}</p>`,
+        `<p class="norm">${externalModifiers}</p>`,
+        `<p class="norm">${sectionLines}</p>`,
+        `<p class="norm">${blankLines}</p>`,
+      ].join('\n'),
+    );
+  };
+  const read = async (document: string) => {
+    const { error } = await harvestText(document);
+    if (error) throw error;
+  };
+  await expectLinearTime(read, text, 20_000, 500);
+}, 0);
+
+describe('referenced annexes in enacting articles', () => {
+  const nonParty = (number: string, heading: string, ...items: readonly string[]) =>
+    annex(number, heading, ...items.map(line));
+  const plainParty = (number: string, article: string, ...items: readonly string[]) =>
+    annex(number, `${LEGAL_PERSONS} ${article}`, ...items.map(line));
+
+  const deletedTitleCases: readonly [string, string, string][] = [
+    [
+      'silent party annex III after non-party II',
+      'III',
+      withArticles('<p class="norm">Prohibited with entities listed in Annex III.</p>', {
+        II: nonParty('II', 'List of oil goods as referred to in Article 3', 'CN 7304'),
+        III: plainParty('III', 'Article 5(1)(a)', '1. SBERBANK'),
+      }),
+    ],
+    [
+      'silent party annex VI after plain-list party V',
+      'VI',
+      withArticles('<p class="norm">Applies to entities listed in Annex V and Annex VI.</p>', {
+        V: plainParty('V', 'Article 5(2)(a)', '1. OPK OBORONPROM'),
+        VI: plainParty('VI', 'Article 5(2)(b)', '1. ROSNEFT'),
+      }),
+    ],
+    [
+      'silent party annex XII after non-party XI',
+      'XII',
+      withArticles('<p class="norm">Prohibited with entities listed in Annex XII.</p>', {
+        XI: nonParty('XI', 'List of aviation goods as referred to in Article 3c', 'CN 8802'),
+        XII: plainParty('XII', 'Article 5(3)', 'Alfa Bank;'),
+      }),
+    ],
+    [
+      'silent party annex XIII after plain-list party XII',
+      'XIII',
+      withArticles('<p class="norm">Applies to Annex XII and Annex XIII.</p>', {
+        XII: plainParty('XII', 'Article 5(3)', 'Alfa Bank;'),
+        XIII: plainParty('XIII', 'Article 5(4)', 'Almaz-Antey;'),
+      }),
+    ],
+    [
+      'silent party annex XIX after non-party XVIII',
+      'XIX',
+      withArticles('<p class="norm">Prohibited with entities listed in Annex XIX.</p>', {
+        XVIII: nonParty('XVIII', 'List of luxury goods as referred to in Article 3h', 'Caviar'),
+        XIX: plainParty('XIX', 'Article 5aa', '1. ROSTEC'),
+      }),
+    ],
+    [
+      'silent party annex XLVII after empty party XLVI',
+      'XLVII',
+      withArticles('<p class="norm">Prohibited with ports listed in Annex XLVII.</p>', {
+        XLVI: annex('XLVI', `${LEGAL_PERSONS} Article 3d`, '<p class="norm">[…]</p>'),
+        XLVII: annex(
+          'XLVII',
+          'List of ports and locks as referred to in Article 5ae',
+          table(row('', 'Name', 'Date of application'), row('1.', 'Astrakhan', '25.2.2025')),
+        ),
+      }),
+    ],
+    [
+      'non-party spillover annex XVI after plain-list party XV',
+      'XVI',
+      withArticles('<p class="norm">Applies to Annex XV and goods in Annex XVI.</p>', {
+        XV: plainParty('XV', 'Article 2f', 'RT- Russia Today English'),
+        XVI: nonParty(
+          'XVI',
+          'List of maritime navigation goods as referred to in Article 3f',
+          'Navigation radar',
+        ),
+      }),
+    ],
+    [
+      'non-party spillover annex LI after empty plain-list party L',
+      'LI',
+      withArticles('<p class="norm">Applies to Annex L and partner countries in Annex LI.</p>', {
+        L: annex('L', `${LEGAL_PERSONS} Article 5ag`, '<p class="norm"/>'),
+        LI: nonParty('LI', 'List of partner countries as referred to in Article 3g', 'Norway'),
+      }),
+    ],
+    ...(
+      [
+        ['XLIII', 'Article 5ab'],
+        ['XLVI', 'Article 3d'],
+        ['L', 'Article 5ag'],
+        ['LV', 'Article 5aj'],
+        ['LVI', 'Article 5ak'],
+      ] as const
+    ).map(([number, article]): [string, string, string] => [
+      `empty party annex ${number}`,
+      number,
+      withArticles(`<p class="norm">Applies to entities listed in Annex ${number}.</p>`, {
+        XVIII: nonParty('XVIII', 'List of luxury goods as referred to in Article 3h', 'Caviar'),
+        [number]: annex(number, `${LEGAL_PERSONS} ${article}`, '<p class="norm">[…]</p>'),
+      }),
+    ]),
+  ];
+
+  it.each(deletedTitleCases)(
+    'loads intact and fails layout_changed with zero entries when %s loses its title',
+    async (_label, number, intact) => {
+      const ok = await harvestText(intact);
+      expect(ok.error).toBeUndefined();
+
+      const { entries, error, report } = await harvestText(withoutAnnexTitle(intact, number));
+      expect(entries).toEqual([]);
+      expect(error).toMatchObject({
+        message: expect.stringMatching(
+          new RegExp(`Annex ${number} is referenced in the articles but has no title`),
+        ),
+        data: { source: 'eu_833', reason: 'layout_changed' },
+      });
+      expect(report.accepted).toBe(0);
+      expect(report).not.toHaveProperty('publishedAt');
+    },
+  );
+
+  it.each<[string, string, Readonly<Record<string, string>>, RegExp]>([
+    [
+      'plural list missing first item',
+      '<p class="norm">Goods listed in Annexes II, VII, XVI and XXIII to this Regulation.</p>',
+      {
+        VII: nonParty('VII', 'Goods VII', 'Item'),
+        XVI: nonParty('XVI', 'Goods XVI', 'Item'),
+        XXIII: nonParty('XXIII', 'Goods XXIII', 'Item'),
+      },
+      /Annex II is referenced in the articles but has no title/,
+    ],
+    [
+      'plural list missing middle item',
+      '<p class="norm">Goods listed in Annexes II, VII, XVI and XXIII to this Regulation.</p>',
+      {
+        II: nonParty('II', 'Goods II', 'Item'),
+        VII: nonParty('VII', 'Goods VII', 'Item'),
+        XXIII: nonParty('XXIII', 'Goods XXIII', 'Item'),
+      },
+      /Annex XVI is referenced in the articles but has no title/,
+    ],
+    [
+      'plural list missing final item after `and`',
+      '<p class="norm">Goods listed in Annexes II, VII, XVI and XXIII to this Regulation.</p>',
+      {
+        II: nonParty('II', 'Goods II', 'Item'),
+        VII: nonParty('VII', 'Goods VII', 'Item'),
+        XVI: nonParty('XVI', 'Goods XVI', 'Item'),
+      },
+      /Annex XXIII is referenced in the articles but has no title/,
+    ],
+    [
+      'plural list with `or` conjunction',
+      '<p class="norm">Entities listed in Annexes III, VI or XII.</p>',
+      {
+        III: plainParty('III', 'Article 5(1)', '1. SBERBANK'),
+        VI: plainParty('VI', 'Article 5(2)', '1. ROSNEFT'),
+      },
+      /Annex XII is referenced in the articles but has no title/,
+    ],
+    [
+      'plural list with Oxford comma',
+      '<p class="norm">Entities listed in Annexes III, VI, and XII.</p>',
+      {
+        III: plainParty('III', 'Article 5(1)', '1. SBERBANK'),
+        VI: plainParty('VI', 'Article 5(2)', '1. ROSNEFT'),
+      },
+      /Annex XII is referenced in the articles but has no title/,
+    ],
+    [
+      'multiple missing titles reported together',
+      '<p class="norm">Applies to Annex III and Annex XIX.</p>',
+      {},
+      /Annexes III, XIX are referenced in the articles but have no title/,
+    ],
+    [
+      'own annex cited with `by Council Regulation`',
+      '<p class="norm">Entities added to Annex XIX by Council Regulation (EU) 2025/2033.</p>',
+      {},
+      /Annex XIX is referenced in the articles but has no title/,
+    ],
+    [
+      'own annex followed by comma and Part',
+      '<p class="norm">Natural or legal persons as listed in Annex LV, Part A.</p>',
+      {},
+      /Annex LV is referenced in the articles but has no title/,
+    ],
+    [
+      'own annex separated by an inline amendment mark',
+      `<p class="norm">Entities listed in Annex ${corrected('XIX')}.</p>`,
+      {},
+      /Annex XIX is referenced in the articles but has no title/,
+    ],
+    [
+      'own annex followed by `to the Council` (institution, not external act)',
+      '<p class="norm">Member States shall transmit Annex XIX to the Council.</p>',
+      {},
+      /Annex XIX is referenced in the articles but has no title/,
+    ],
+    [
+      'external act and missing own annex on the same line',
+      '<p class="norm">Items in Annex XXII to Regulation (EU) 2021/821 and entities in Annex XIX to this Regulation.</p>',
+      {},
+      /Annex XIX is referenced in the articles but has no title/,
+    ],
+    [
+      'own annex cited with `of this Regulation`',
+      '<p class="norm">Entities in Annex XCIX of this Regulation.</p>',
+      {},
+      /Annex XCIX is referenced in the articles but has no title/,
+    ],
+    [
+      'own suffixed annex `XXXVIIIC` missing its title',
+      '<p class="norm">Items in Annex XXXVIIIC to this Regulation.</p>',
+      {},
+      /Annex XXXVIIIC is referenced in the articles but has no title/,
+    ],
+    [
+      'own annex `L` missing its title',
+      '<p class="norm">Entities listed in Annex L to this Regulation.</p>',
+      {},
+      /Annex L is referenced in the articles but has no title/,
+    ],
+  ])('fails layout_changed for %s', async (_label, articles, extraAnnexes, expectedMessage) => {
+    const { entries, error, report } = await harvestText(withArticles(articles, extraAnnexes));
+    expect(entries).toEqual([]);
+    expect(error).toMatchObject({
+      message: expect.stringMatching(expectedMessage),
+      data: { source: 'eu_833', reason: 'layout_changed' },
+    });
+    expect(report.accepted).toBe(0);
+    expect(report).not.toHaveProperty('publishedAt');
+  });
+
+  it('ignores external-act references, footnotes, annex bodies, unreferenced titles, and non-numeral prose', async () => {
+    const articles = [
+      '<p class="norm">Items listed in Annex XXII to Regulation (EU) 2021/821 and Annex XXXIV to Regulation (EU) No 258/2012.</p>',
+      '<p class="norm">Persons listed in Annex XXII to Regulation (EU) No 269/2014 and Annex XXXIV to Decision 2014/512/CFSP.</p>',
+      '<p class="norm">Also Annex LXXX of Council Regulation (EU) No 269/2014, Annex LXXXI to Commission Implementing Regulation (EU) 2021/123, Annex LXXXII to Directive (EU) 2015/849, Annex LXXXIII to the Agreement on Trade, Annex LXXXIV, Part A, to Regulation (EU) 2021/821, and Annexes LXXXV and LXXXVI to Regulation (EU) 2021/821.</p>',
+      '<p class="norm">Also Annex XCVIII to this Decision, Annex XCVII of this Decision, Annex XCVI to this Directive, Annex XCV of this Directive, Annex XCIV to UN Security Council Resolution 2231, Annex XCIII of United Nations Security Council Resolution 1718, and Annex XCII to the UN Security Council Resolution 2231.</p>',
+      '<p class="norm">Goods in Annexes IV and XIV to this Regulation and in Annex XXII to Regulation (EU) 2021/821, and Annexes IV and XIV and the provision of services.</p>',
+      '<p class="norm">Also Annexes to this Regulation, Annex of Regulation (EU) No 909/2014, Annex on or after 1 January 2027, Annex XIV, intended for export, Annex XIV, in Russia, Annex XIV, CN code 7108, and Annexes IV and XIV, CN code 7108.</p>',
+      '<p class="norm">Non-Roman words and invalid numerals: Annex LIST, Annex CHAPTER, Annex INTO, Annex ITEM, Annex IIII, Annex VV, Annex VX; ALL-CAPS heading ANNEX IN FORCE and ANNEX XIX; lowercase prose the annex XIX.</p>',
+      '<p class="footnote">(1) Ref. Annex XCV.</p>',
+    ].join('\n');
+    const { entries, error } = await harvestText(
+      withArticles(articles, {
+        // Titled but never referenced in enacting articles (like ANNEX XXIIIH in the live text),
+        // and its body cites an annex number that has no title.
+        XXIIIH: nonParty(
+          'XXIIIH',
+          'List of goods as referred to in Article 3k(3al)',
+          'See Annex XCV and Annexes XCVI and XCVII.',
+        ),
+        XXXVIIIA: nonParty('XXXVIIIA', 'List of goods A', 'Item A'),
+        XXXVIIIB: nonParty('XXXVIIIB', 'List of goods B', 'Item B'),
+      }),
+    );
+    expect(error).toBeUndefined();
+    expect(entries).toHaveLength(5);
+  });
+
+  it.each([
+    'ANNEX LIST',
+    'ANNEX CHAPTER',
+    'ANNEX INTO',
+    'ANNEX ITEM',
+    'ANNEX IIII',
+    'ANNEX VV',
+    'ANNEX VX',
+  ])(
+    'does not treat malformed %s line in enacting articles as the start of the annexes',
+    async (heading) => {
+      const { entries, error } = await harvestText(
+        withArticles(
+          `<p class="norm">${heading}</p><p class="norm">Entities in Annex XIX to this Regulation.</p>`,
+        ),
+      );
+      expect(entries).toEqual([]);
+      expect(error).toMatchObject({
+        message: expect.stringMatching(/Annex XIX is referenced in the articles but has no title/),
+        data: { source: 'eu_833', reason: 'layout_changed' },
+      });
+    },
+  );
+});
 
 describe('the list once it is stored', () => {
   let seeded: SeededService;

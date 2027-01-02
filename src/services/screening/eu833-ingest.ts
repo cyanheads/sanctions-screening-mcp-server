@@ -259,7 +259,10 @@ interface Entry {
   part?: string;
 }
 
-const ANNEX_TITLE = /^ANNEX ([IVXLC]+[A-Z]*)$/u;
+/** Valid uppercase Roman numeral (1–399) with an optional single suffix letter excluding `I`/`V`/`X`/`L` (matches `XXIIIH`, `XXXVIIIA`, `XXXVIIIB`, `XXXVIIIC` and rejects `IIII`, `VV`, `VX`). */
+const ROMAN_ANNEX =
+  '(?:C{1,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})|(?:XC|XL|LX{0,3}|X{1,3})(?:IX|IV|V?I{0,3})|IX|IV|V?I{1,3}|V)[A-HJ-KN-UWYZ]?';
+const ANNEX_TITLE = new RegExp(`^ANNEX (${ROMAN_ANNEX})$`, 'u');
 /** The text names its act, language, and date: `02014R0833 — EN — 27.11.2026 — 036.001`. */
 const REFERENCE = /^02014R0833 — EN — (\d{1,2})\.(\d{1,2})\.(\d{4}) — /u;
 /** Says that an annex lists parties. The annexes on goods, countries, and prices have no such line. */
@@ -277,6 +280,7 @@ function readRegulation(html: string): ListDocument {
   }
   const entries = partyAnnexes(blocks).flatMap((annex) => [...entriesOf(annex)]);
   requireTables(entries);
+  requireReferencedAnnexes(blocks);
   requireImoNumbers(entries);
 
   const usable = entries.filter(({ names }) => isUsableName(names.name));
@@ -460,6 +464,104 @@ function requireTables(entries: readonly Entry[]): void {
     const missing = titles.find((title) => held.some((entry) => !cellUnder(entry, title)));
     if (missing) throw layoutChanged(SOURCE, `Annex ${number} has no column "${missing}".`);
   }
+}
+
+const ANNEX_KEYWORD = /\bAnnex(es)?\b/gu;
+const ANNEX_SPACE = /\s+/uy;
+const ANNEX_NUMERAL = new RegExp(ROMAN_ANNEX, 'uy');
+const ANNEX_WORD_CHAR = /[\p{L}\p{N}_]/uy;
+const ANNEX_COMMA = /,\s+/uy;
+const ANNEX_CONJUNCTION = /,?\s+(?:and|or)\s+/uy;
+/**
+ * What follows `Annex <N>` (or `Annexes …`) when the citation belongs to another legal act
+ * (`to Regulation (EU) 2021/821`, `to Decision 2014/512/CFSP`, `of Council Directive …`,
+ * `to this Decision`, `to UN Security Council Resolution …`),
+ * never `to this Regulation` or `by Regulation (EU) 2025/2033`.
+ */
+const EXTERNAL_ACT_FOLLOW =
+  /(?:,\s+(?:Part|Section)\s+[A-Z0-9]{1,8},?)?\s+(?:to|of)\s+(?:(?:(?:Council|Commission|Implementing|Delegated|Framework|that)\s+){0,3}(?:Regulation|Decision|Directive)|this\s+(?:Decision|Directive)|the\s+(?:(?:Council|Commission)\s+(?:(?:Implementing|Delegated|Framework)\s+){0,2}(?:Regulation|Decision|Directive)|Agreement|Convention|Protocol|Treaty)|(?:Council\s+)?(?:Common\s+Position|Joint\s+Action)|(?:the\s+)?(?:UN|United\s+Nations)\s+Security\s+Council\s+Resolutions?)\b/iuy;
+
+/** Match a sticky pattern at `at`, returning the end index on a hit. */
+function matchAt(pattern: RegExp, line: string, at: number): number | undefined {
+  pattern.lastIndex = at;
+  const match = pattern.exec(line);
+  return match ? at + match[0].length : undefined;
+}
+
+/** Read one uppercase Roman-numeral annex identifier at `at`, bounded away from following word characters. */
+function readAnnexNumeral(line: string, at: number): [string, number] | undefined {
+  ANNEX_NUMERAL.lastIndex = at;
+  const match = ANNEX_NUMERAL.exec(line);
+  if (!match) return undefined;
+  const end = at + match[0].length;
+  if (matchAt(ANNEX_WORD_CHAR, line, end) !== undefined) return undefined;
+  return [match[0], end];
+}
+
+/**
+ * Collect own-regulation annex numbers cited in one enacting-article line: singular
+ * (`Annex XIX`) and plural (`Annexes II, VII and XXIII`), skipping citations to
+ * another act (`Annex I to Regulation (EU) 2021/821`).
+ */
+function collectAnnexReferences(line: string, out: Set<string>): void {
+  ANNEX_KEYWORD.lastIndex = 0;
+  for (;;) {
+    const keyword = ANNEX_KEYWORD.exec(line);
+    if (!keyword) return;
+    const afterSpace = matchAt(ANNEX_SPACE, line, keyword.index + keyword[0].length);
+    if (afterSpace === undefined) continue;
+    const first = readAnnexNumeral(line, afterSpace);
+    if (!first) continue;
+
+    const numbers = [first[0]];
+    let pos = first[1];
+    if (keyword[1]) {
+      for (;;) {
+        const afterComma = matchAt(ANNEX_COMMA, line, pos);
+        if (afterComma === undefined) break;
+        const next = readAnnexNumeral(line, afterComma);
+        if (!next) break;
+        numbers.push(next[0]);
+        pos = next[1];
+      }
+      const afterConjunction = matchAt(ANNEX_CONJUNCTION, line, pos);
+      if (afterConjunction !== undefined) {
+        const last = readAnnexNumeral(line, afterConjunction);
+        if (last) {
+          numbers.push(last[0]);
+          pos = last[1];
+        }
+      }
+    }
+
+    ANNEX_KEYWORD.lastIndex = pos;
+    if (matchAt(EXTERNAL_ACT_FOLLOW, line, pos) !== undefined) continue;
+    for (const number of numbers) out.add(number);
+  }
+}
+
+/**
+ * Throws when any own-regulation annex cited in the enacting articles before the
+ * first `ANNEX <N>` title has no `ANNEX <N>` title line. A dropped title merges that
+ * annex into the one before it, silently losing or misattributing entries.
+ */
+function requireReferencedAnnexes(blocks: readonly Block[]): void {
+  const referenced = new Set<string>();
+  const titled = new Set<string>();
+  for (const block of blocks) {
+    if (!isLine(block)) continue;
+    const title = ANNEX_TITLE.exec(block)?.[1];
+    if (title) titled.add(title);
+    else if (titled.size === 0) collectAnnexReferences(block, referenced);
+  }
+  const missing = [...referenced.difference(titled)];
+  const [only] = missing;
+  if (only === undefined) return;
+  const detail =
+    missing.length === 1
+      ? `Annex ${only} is referenced in the articles but has no title.`
+      : `Annexes ${missing.join(', ')} are referenced in the articles but have no title.`;
+  throw layoutChanged(SOURCE, detail);
 }
 
 function requireImoNumbers(entries: readonly Entry[]): void {
