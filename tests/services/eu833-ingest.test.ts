@@ -1436,6 +1436,12 @@ describe('referenced annexes in enacting articles', () => {
       /Annex XXXVIIIC is referenced in the articles but has no title/,
     ],
     [
+      'own `-M` suffixed annex `XXIIIM` missing its title',
+      '<p class="norm">Items in Annex XXIIIM to this Regulation.</p>',
+      {},
+      /Annex XXIIIM is referenced in the articles but has no title/,
+    ],
+    [
       'own annex `L` missing its title',
       '<p class="norm">Entities listed in Annex L to this Regulation.</p>',
       {},
@@ -1478,6 +1484,19 @@ describe('referenced annexes in enacting articles', () => {
     );
     expect(error).toBeUndefined();
     expect(entries).toHaveLength(5);
+  });
+
+  it('recognizes `-M` suffixed annexes in both enacting-article citations and annex titles', async () => {
+    const { entries, error } = await harvestText(
+      withArticles('<p class="norm">Entities listed in Annex XXIIIM to this Regulation.</p>', {
+        XXIIIM: plainParty('XXIIIM', 'Article 5zz', '1. Example M-Suffix Corp'),
+      }),
+    );
+    expect(error).toBeUndefined();
+    expect(entries.find((entry) => entry.sourceEntryId === 'annex-xxiiim-1')).toMatchObject({
+      primaryName: 'Example M-Suffix Corp',
+      program: 'Annex XXIIIM',
+    });
   });
 
   it.each([

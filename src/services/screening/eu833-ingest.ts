@@ -261,7 +261,7 @@ interface Entry {
 
 /** Valid uppercase Roman numeral (1–399) with an optional single suffix letter excluding `I`/`V`/`X`/`L` (matches `XXIIIH`, `XXXVIIIA`, `XXXVIIIB`, `XXXVIIIC` and rejects `IIII`, `VV`, `VX`). */
 const ROMAN_ANNEX =
-  '(?:C{1,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})|(?:XC|XL|LX{0,3}|X{1,3})(?:IX|IV|V?I{0,3})|IX|IV|V?I{1,3}|V)[A-HJ-KN-UWYZ]?';
+  '(?:C{1,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})|(?:XC|XL|LX{0,3}|X{1,3})(?:IX|IV|V?I{0,3})|IX|IV|V?I{1,3}|V)[A-HJ-KM-UWYZ]?';
 const ANNEX_TITLE = new RegExp(`^ANNEX (${ROMAN_ANNEX})$`, 'u');
 /** The text names its act, language, and date: `02014R0833 — EN — 27.11.2026 — 036.001`. */
 const REFERENCE = /^02014R0833 — EN — (\d{1,2})\.(\d{1,2})\.(\d{4}) — /u;
