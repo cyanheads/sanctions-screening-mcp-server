@@ -110,13 +110,13 @@ Folding decomposes a name (NFKD), drops accents and other combining marks, lower
 |:--|:--|
 | Entry ID, primary name | `DistinctParty/@FixedRef`; the alias marked `Primary` |
 | Program, legal basis, designation date | `SanctionsEntry`: the measures' comments; the `LegalBasisShortRef` of each event; the earliest event date. Date and basis come only from entries on the source's own lists: the SDN List for `ofac_sdn`, every other list for `ofac_consolidated` |
-| Identifiers | `IDRegDocument` with its issuing country and `ValidityID`, then text features that identify a party: SWIFT/BIC, contact details, call signs, tail and serial numbers, D-U-N-S, ISIN, and every `Digital Currency Address - <code>`. The `Comment` on a document, or on such a feature's version, is the identifier's `note`. OFAC marks a passport of `ofac_sdn` 11355 `Valid` and comments `Expired`: it has the note and no `validity` |
+| Identifiers | `IDRegDocument` with its issuing country, `DocumentDate` periods typed through `IDRegDocDateTypeValues` (`Issue Date` → `issueDate`/`issueDateCirca`, `Expiration Date` → `expirationDate`/`expirationDateCirca`, via `ofacPeriodDate`; unknown date-type IDs are ignored), and `ValidityID`, then text features that identify a party: SWIFT/BIC, contact details, call signs, tail and serial numbers, D-U-N-S, ISIN, and every `Digital Currency Address - <code>`. The `Comment` on a document, or on such a feature's version, is the identifier's `note`. OFAC marks a passport of `ofac_sdn` 11355 `Valid` and comments `Expired`: it has the note and no `validity` |
 | Remarks | `DistinctParty/Comment`, the comment on the party |
 | Addresses, nationalities | `Location` features; `Nationality Country` and `Citizenship Country` features |
 | Births | `Birthdate` and `Place of Birth` features |
 | Features | Every other feature, typed by its label: vessel flag and tonnage, aircraft model, title, gender, sanctions notes |
 
-**OFAC standard** (only through a URL override): `idList` and `vesselInfo/callSign` for identifiers, `addressList`, `dateOfBirthList` and `placeOfBirthList`, `nationalityList` and `citizenshipList`, and `remarks`.
+**OFAC standard** (only through a URL override): `idList` (including `<issueDate>` and `<expirationDate>` via `ofacDisplayDate`, with `*Circa` on `circa`-prefixed values) and `vesselInfo/callSign` for identifiers, `addressList`, `dateOfBirthList` and `placeOfBirthList`, `nationalityList` and `citizenshipList`, and `remarks`.
 
 **EU**
 
@@ -124,7 +124,7 @@ Folding decomposes a name (NFKD), drops accents and other combining marks, lower
 |:--|:--|
 | Entry ID | `sanctionEntity/@logicalId` |
 | Program, legal basis, designation date | The entity's own `regulation` (`programme`, `numberTitle`) and `@designationDate` |
-| Identifiers | `identification`, its true flags among `knownExpired`, `knownFalse`, `reportedLost`, and `revokedByIssuer` as `validity`; then `contactInfo`, relabelled `Website`, `Phone Number`, `Email Address`, or `Fax Number` |
+| Identifiers | `identification`, its `issueDate`, `validFrom`, and `validTo` (stored as `expirationDate`), and its true flags among `knownExpired`, `knownFalse`, `reportedLost`, and `revokedByIssuer` as `validity`; then `contactInfo`, relabelled `Website`, `Phone Number`, `Email Address`, or `Fax Number` |
 | Addresses, nationalities, births | `address`; `citizenship`; `birthdate`, which holds date and place together |
 | Features, remarks | Each distinct `nameAlias/@function`; the entity's `remark`, then each distinct remark on its names |
 
@@ -148,7 +148,7 @@ Folding decomposes a name (NFKD), drops accents and other combining marks, lower
 | Entry ID | `DATAID` |
 | Program, designation date | `UN_LIST_TYPE`; `LISTED_ON` without its UTC offset |
 | Aliases | `INDIVIDUAL_ALIAS` or `ENTITY_ALIAS`, then `NAME_ORIGINAL_SCRIPT` typed `primary` |
-| Identifiers | `INDIVIDUAL_DOCUMENT` with `ISSUING_COUNTRY`, else `COUNTRY_OF_ISSUE`; its `NOTE` is the identifier's `note` |
+| Identifiers | `INDIVIDUAL_DOCUMENT` with `ISSUING_COUNTRY`, else `COUNTRY_OF_ISSUE`, `DATE_OF_ISSUE` (`issueDate`), and `DATE_OF_EXPIRY` (`expirationDate`, stripping UTC offsets from calendar dates); its `NOTE` is the identifier's `note` |
 | Addresses, nationalities, births | The address, `NATIONALITY`, date-of-birth, and place-of-birth elements |
 | Features, last update, remarks | `TITLE`, then `DESIGNATION` (a role or office), then notes on documents without a number, under the document type; the latest `LAST_DAY_UPDATED`; `COMMENTS1` |
 
@@ -178,7 +178,7 @@ An annex is read when the first line under its title says it lists legal persons
 
 Measures by annex: III, V, VI, XII, and XIII restrict capital-market access and lending; IV bans exports of dual-use and Annex VII goods and technology; XV is a broadcasting ban; XLII a port access and services ban; XLVI a landing and overflight ban; XIV, XIX, XLIII to XLV, XLVII, XLIX, L, and LIV to LVI are transaction bans.
 
-The list fails when the text is cut or is another act or language, when a known party annex has no blocks or heading, when Annex IV, XIV, XLII, XLIV, or XLV has no table or lacks a column the reader needs, when a tabular annex has a line beside its table that is neither a `Part`, a heading, nor `[…]`, when a row does not fit its columns, or when over 1% of vessels have no seven-digit IMO number.
+The list fails when the text is cut or is another act or language, when a known party annex has no blocks or heading, when Annex IV, XIV, XLII, XLIV, or XLV has no table or lacks a column the reader needs, when a tabular annex has a line beside its table that is neither a `Part`, a heading, nor `[…]`, when a row does not fit its columns, or when over 1% of vessels have no seven-digit IMO number. It also fails with `layout_changed` (before yielding any entry) when any own-regulation annex referenced in the enacting articles before the first `ANNEX <N>` title — singular `Annex <N>` or plural `Annexes …` lists, excluding citations to other legal acts (such as `to Regulation (EU) 2021/821` or `to Decision 2014/512/CFSP`), footnotes, amendment marks, and annex bodies — lacks an `ANNEX <N>` title line, since a dropped title would merge that annex into the one before it.
 
 A text can print a table in the annex before its own. In an annex of parties, a table with no name column is left out when one of its titles is, word for word, the heading of an annex that lists no party (white space folded, letter case ignored); any other table without a name column fails the list. An annex that does not say it lists parties fails the list when it has a table with a name column for legal persons or vessels. Footnotes are never entries: they all stand after the last annex.
 
@@ -278,7 +278,7 @@ Rows equal in every column but `_id` are one entry. An entry whose end date has 
 
 ### Identifier marks are reported, never acted on
 
-`validity` holds the list's own words for a document it knows to be bad, such as `Fraudulent`. A lookup still matches a marked number, because the listed party may present it. No mark never means valid. An EU `validTo` date in the past is not a mark, since the EU sets `knownExpired` itself. `note` is separate: the list's free text about an identifier, never read for anything. A UK or UN document that is cancelled has only a note. One number printed with two notes is two identifiers.
+`validity` holds the list's own words for a document it knows to be bad, such as `Fraudulent`. Published document dates are stored separately as five optional flat fields on `IdentifierRecord`: `issueDate`, `issueDateCirca`, `validFrom` (EU only, distinct from `issueDate`), `expirationDate`, and `expirationDateCirca`, in ISO 8601 at published precision (or as published when non-ISO). A lookup still matches a marked or expired number, because the listed party may present it. No mark or date never means valid, and `validity` is never inferred from a past `expirationDate` (on the EU list, `validTo` is stored independently of `knownExpired`). `note` is separate: the list's free text about an identifier, never read for anything — UK document dates stay in `note` only, a UK or UN document that is cancelled has only a note, and dates printed only in `note` are never moved into the date fields. `sameIdentifier` treats one number printed with two notes or different dates as two identifiers.
 
 ### Descriptive values are one group, typed by the list's label
 
@@ -313,11 +313,13 @@ One row per name and alias.
 
 `name_fts` stays on one column because an earlier release searches all of its columns. With phonetic keys in it, a rolled-back release returns strong hits it should not: `al` reached 3,790 designations instead of 2,345.
 
+Two expression indexes — `idx_name_compact` on `name(REPLACE(normalized, ' ', ''))` and `idx_ofac_removal_name_compact` on `ofac_removal_name(REPLACE(normalized, ' ', ''))` — back space-collapsed strict matches. Both are added in place on open via `designationAuxSchemaIncomplete` without bumping `NAME_STAMP_VERSION` (`v3:`) or changing single-column `name_fts`, and SQLite maintains them automatically across rollbacks.
+
 A companion `address_place` table counts distinct designations per standalone or trailing alphabetic address segment and is rebuilt with the name index (`NAME_STAMP_VERSION` `v3:`).
 
 ### `designation_identifier`
 
-One row per published identifier: `designation_id`, `category`, `key`, `number_key`, and the published `type`, `value`, `country`, `validity`, and `note`. `ofac_removal_identifier` carries the same columns, one stamp (`v3:`) covers both, and a rebuild drops and recreates both.
+One row per published identifier: `designation_id`, `category`, `key`, `number_key`, the published `type`, `value`, `country`, `validity`, and `note`, and the five nullable document-date columns (`issue_date`, `issue_date_circa`, `valid_from`, `expiration_date`, `expiration_date_circa`). `ofac_removal_identifier` carries the same columns, one stamp (`v4:`) covers both, and a rebuild drops and recreates both.
 
 | Category | Labels |
 |:--|:--|
@@ -340,6 +342,14 @@ Two values match when their keys are equal. Every key is in NFKC form with space
 
 Lists print `INN: 7831000122` where a caller types `7831000122`, and the reverse. A value holding one label and one number is therefore indexed whole in `key` and as the bare number in `number_key`, and a caller's value is split the same way. When a caller's label names IMO or SWIFT/BIC, the bare number is looked up in that category alone. Contact values are never split, since a phone field can hold several numbers, and a wallet address gets no second key. Replaying 39,710 published values lost no hit, gained 954, and gave a result to 376 values that had none.
 
+### `designation_address`
+
+One row per distinct `{ full, country }` address a designation publishes, in document order: `designation_id`, `source`, `normalized`, `full`, and `country`, indexed by `idx_address_designation` on `(designation_id)` and `idx_address_source` on `(source, designation_id)`, with external-content FTS5 table `designation_address_fts` over `normalized` (`unicode61 remove_diacritics 2`) and stamp table `designation_address_stamp` (`ADDRESS_STAMP_VERSION` `v1:`). `normalized` holds the folded, canonicalized words of `full` followed by any canonicalized words of `country` not already in `full`.
+
+Seven street-word equivalences are folded onto one canonical token each: `Road`/`Rd`, `Street`/`St`, `Avenue`/`Ave`, `Building`/`Bldg`, `Room`/`Rm`, `Centre`/`Center`/`Ctr`, and `Boulevard`/`Blvd`. Broader abbreviations (`fl`, `dr`, `ste`, `str`, `pl`, `ct`, `no`) are excluded because they collide with non-street corpus terms (Florida, Doctor, Sainte, Russian *stroenie*, Poland/Ploshchad, Catalonia, Norway). Folding `St` onto `street` also overlaps with `St.` in place names such as `St. Petersburg`, and words written split or joined differently (`Wan Chai`/`Wanchai`, `Fa Yuen`/`Fayuen`) stay distinct.
+
+Queries fold and canonicalize the caller's text, deduplicate tokens, pass up to 32 double-quoted literal tokens joined with `AND` into `designation_address_fts` (preventing FTS5 operator injection and expression-tree limits), and verify the full canonical token set in JavaScript. Like the identifier index, `designation_address` is projected from `designation.payload` and rebuilt in place on open when missing or stale, with no download; earlier releases ignore it on rollback.
+
 ### `designation_relationship`
 
 OFAC's links between profiles: `source`, `relationship_id`, `from_entry_id`, `to_entry_id`, `relation_type`, and `former`. OFAC's relationship IDs are unique within one file only, so the key includes the source. In a result, `from` means the entry is the subject of the relation and `to` means the linked entry is. A link whose other end is not stored is left out.
@@ -357,7 +367,7 @@ OFAC's links between profiles: `source`, `relationship_id`, `from_entry_id`, `to
 
 ### Indexes record which run and rules built them
 
-The name, address-place, and identifier indexes are copies of what `payload` holds, so they are rebuilt and never altered in place. Each carries a stamp with its rules version and the sync run it was built for (`NAME_STAMP_VERSION` `v3:` for `name` and `address_place`). A stamp that does not match the stored data triggers a rebuild before the next read, which needs no download. An index from before a rollback would otherwise answer from missing rows, and a missing hit reads as a clearance.
+The name, address-place, address, and identifier indexes are copies of what `payload` holds, so they are rebuilt and never altered in place. Each carries a stamp with its rules version and the sync run it was built for (`NAME_STAMP_VERSION` `v3:` for `name` and `address_place`, `IDENTIFIER_STAMP_VERSION` `v4:` for `designation_identifier` and `ofac_removal_identifier`, and `ADDRESS_STAMP_VERSION` `v1:` for `designation_address`). A stamp that does not match the stored data triggers a rebuild before the next read, which needs no download. An index from before a rollback would otherwise answer from missing rows, and a missing hit reads as a clearance.
 
 The check runs again whenever another process has written to the file, which SQLite's `PRAGMA data_version` reports in about 3 µs. A check at startup alone misses an older release that opens the same file and rebuilds the index in its own shape. In that case `7831000122` fell from three matches to two with no error.
 
@@ -443,7 +453,7 @@ The lists say nothing of an entry once it is gone. OFAC's change files do: `acti
 
 ### Removed entries have their own tables
 
-Every release reads a row in `designation` or `name` as a current listing, including one the mirror is rolled back to. Removals are therefore stored in `ofac_removal`, `ofac_removal_name` (with its full-text index), and `ofac_removal_identifier`, with `ofac_change_file` and `ofac_change_check` as the load's ledger. No address, birth date, or nationality of a removed party is stored; the change file has them. An entry ID that is on an OFAC list is left out of every read, so the order of the two loads does not matter.
+Every release reads a row in `designation` or `name` as a current listing, including one the mirror is rolled back to. Removals are therefore stored in `ofac_removal`, `ofac_removal_name` (with its full-text and compact-name indexes), and `ofac_removal_identifier`, with `ofac_change_file` and `ofac_change_check` as the load's ledger. No address, birth date, or nationality of a removed party is stored; the change file has them. An entry ID that is on an OFAC list is left out of every read, so the order of the two loads does not matter.
 
 ### GLEIF is refreshed from a checkpoint
 
@@ -487,7 +497,7 @@ Both screens return entries OFAC has removed since 26 September 2022 in `ofacRem
 
 ### An OFAC party on both files is one hit
 
-OFAC publishes some parties in both files under one entry ID, 93 of them on the 2026-10-03 lists. As two hits they fill pages with copies: 10 pairs on the first page for `Sberbank`. The hit shows one record's fields, the SDN record on a tie, so every field belongs to its `source`, and `sources` names both lists. The records are not merged, because 77 of the 93 carry a different date in each file. The exceptions are fields that say what matched, which cover both records, as `matchingIdentifierCount` and `matchingIdentifiers` on `sanctions_list_designations` do. Grouping happens when results are read, so each record can still be opened under its own list. Entries of different regimes are never grouped, since each is a separate designation.
+OFAC publishes some parties in both files under one entry ID, 93 of them on the 2026-10-03 lists. As two hits they fill pages with copies: 10 pairs on the first page for `Sberbank`. The hit shows one record's fields, the SDN record on a tie, so every field belongs to its `source`, and `sources` names both lists. The records are not merged, because 77 of the 93 carry a different date in each file. The exceptions are fields that say what matched, which cover both records, as `matchingIdentifierCount`, `matchingIdentifiers`, and `matchingAddresses` (`ofac_sdn` first, deduplicated by `{ full, country }`) on `sanctions_list_designations` do. Grouping happens when results are read, so each record can still be opened under its own list. Entries of different regimes are never grouped, since each is a separate designation.
 
 ### Tied results are in list and ID order
 
@@ -499,7 +509,15 @@ Notices cite UN and EU entries by reference number (`QDe.004`, `EU.27.28`), not 
 
 ### A program filter matches whole programs
 
-Program names are long published strings, and `Russia` is part of several. Case, accents, and punctuation are ignored, but part of a name never matches. When nothing matches, the notice lists the published programs that contain the text, or every program if none does, because the next call needs the exact name. When the text is one list's whole program and a word of others', the notice lists the longer ones: `Russia` is Canada's program, and without that a browse of it would read as if no other list had one.
+Program names are long published strings, and `Russia` is part of several. After per-list delimiter splitting (`, ` on OFAC, `; ` on CSL and `dhs_uflpa`), whole programs compare with spaces removed (`compactProgram`), so case, accents, spacing, and punctuation are ignored (`South Sudan`, `South-Sudan`, and `SouthSudan` match across lists, and `DPRK-3` matches `DPRK3`), while part of a name never matches. When nothing matches, the notice lists the published programs that contain the text (by folded substring or contiguous whole-word compact span), or every program if none does, because the next call needs the exact name. When the text is one list's whole program and a contiguous whole-word compact span of others', `longerPrograms` lists the longer ones: `Russia` is Canada's program and names `RUSSIA-EO14024`, and `SouthSudan` surfaces the UK's South Sudan title under any source subset while preserving word boundaries so short codes never cross adjacent words (`GB` never matches `broadcasting ban`, and `SSD` never matches `cross debarment`).
+
+### An address filter searches published addresses and counts what has none
+
+`address` on `sanctions_list_designations` matches entries with at least one published address (including country) holding every canonical query word in any order, returning the matched addresses on each row in `matchingAddresses`. OFAC records are filtered before `groupOfacCopies` collapses SDN and Consolidated copies, and `matchingAddresses` then merges matching addresses across every list in `entry.sources` (`ofac_sdn` first, deduplicated by `{ full, country }`).
+
+Lists with entries that pass every other filter (`sources`, `program`, `identifierType`, and `designated`) yet publish no address are counted per list in `withoutAddress` and reported on every page in `notice` (`state_dtc`, `state_acn`, `ca`, `ca_terror`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` publish none). When both `address` and a date window are set, entries passing `sources`, `program`, and `identifierType` are partitioned into three disjoint left-out buckets with zero double-counting: `withoutAddress` (dated inside the window, no published address), `unplaced` (matched `address`, no calendar designation date), and `withoutAddressAndDate` (neither a published address nor a calendar designation date, reported as `Neither a published address nor a calendar designation date, so left out: …`). Entries whose designation date is a valid calendar date outside the window belong in none of the three buckets.
+
+An empty string omits `address`, whitespace alone fails as `address_not_searchable`, and punctuation-only input (no letter or digit after folding) returns no matches with a notice explaining why plus the non-clearance caveat, skipping the no-address count queries since no addresses were searched. Callers are advised to pass a building name or street number and name rather than a full address, since word-split differences (`Wan Chai`/`Wanchai`, `Fa Yuen`/`Fayuen`) still miss. An address match never establishes identity, and an empty result never clears an address.
 
 ### A date window counts what it cannot place
 
@@ -515,7 +533,7 @@ Callers send `query` for a name and `sourceEntryId` for `entryId`. These are dec
 
 ### An empty string leaves an optional input out
 
-Form-based clients send `""` for every field left empty, so every optional input reads it as omitted: the default applies, or the filter is off. The framework does this wherever a field's own schema refuses `""`, because every tool here is read-only. `program`, `designatedFrom`, `designatedTo`, `jurisdiction`, and `cursor` accept `""`, and their handlers read it the same way. Whitespace alone is still an error, except as a `cursor`, since a filter of spaces is more likely a mistake than an empty field. An empty string inside `values` is a value with nothing to compare, not one left out. None of this depends on `SANCTIONS_NORMALIZE_INPUTS`, which covers LEI case and page limits.
+Form-based clients send `""` for every field left empty, so every optional input reads it as omitted: the default applies, or the filter is off. The framework does this wherever a field's own schema refuses `""`, because every tool here is read-only. `program`, `address`, `designatedFrom`, `designatedTo`, `jurisdiction`, and `cursor` accept `""`, and their handlers read it the same way. Whitespace alone is still an error, except as a `cursor`, since a filter of spaces is more likely a mistake than an empty field. An empty string inside `values` is a value with nothing to compare, not one left out. None of this depends on `SANCTIONS_NORMALIZE_INPUTS`, which covers LEI case and page limits.
 
 ### Published text is escaped only in `content[]`
 
@@ -533,7 +551,7 @@ A hit carries its match type, the name that matched, and, when approximate, two 
 
 ### Strict by default
 
-`exact` is an equal folded name. `strong` is a name that holds every word of the query, in any order. A fuzzy pass runs when the caller asks for one, or to complete a strict screen as described below, and its hits are `approximate`.
+`exact` is an equal folded name. `strong` is a name that holds every word of the query, in any order (with spellings of one legal form equal), or matches the same letters once spaces are removed (`REPLACE(normalized, ' ', '')`), in either direction or with shifted spacing (`Ansar Allah` and `Ansarallah`, `Gazpromneft` and `Gazprom Neft`, `Sber Bank` and `SBERBANK`, `陈 志` and `陈志`). Space-collapsed matching runs after literal FTS and legal-form widening so an earlier `exact` or `strong` hit stays intact, has no minimum character floor (preserving 2–3 character Han names), and is inherited by `ofacRemovals` and `crossReferenceEntity`. On `person` rows it is skipped whenever either side carries standalone runs of two or more single-letter Latin, Cyrillic, or Greek initials (`hasSeparateInitials`), leaving `V. V. Kozlov` and `A.S. Rustom` uncollapsed while preserving apostrophe-split Korean syllables (`Kim Mun-ch'o'l`, `RI U'n-so'ng`). A space-collapsed hit settles its list only when both sides satisfy `inWords` under the `'entity'` reading, so dotted forms and separate initials (`Tupolev, a. s.`, `VOICE OF EUROPE S.R.O.`, `SA Lebedev`, `VV Tikhomirova`) stay unsettled. GLEIF `sanctions_resolve_entity` is unchanged. A fuzzy pass runs when the caller asks for one, or to complete a strict screen as described below, and its hits are `approximate`.
 
 ### A name is read into parts, the query and the listed name alike
 
@@ -549,6 +567,8 @@ A hit carries its match type, the name that matched, and, when approximate, two 
 A name that holds nothing but forms, letters, and articles is compared by those.
 
 Forms are set apart because they are the most common words on the lists and say nothing about which company is meant. Compared like other words, they made `Sovcomflot Ltd` match fifty unrelated `Ltd` companies, and a form written in full outweighed the name beside it: with `Открытое акционерное общество` in front, 25 of 80 listed companies came first. Read as one part, 71 do.
+
+Short forms (`SHORT_FORMS`) joined without whitespace by a hyphen/dash, period, or apostrophe (`FoldedToken.joinedBefore`) stay part of the name rather than being stripped as legal forms or ship prefixes. Leading joins apply to both single-token and dotted units (`RT-GUARD`, `MT-SYSTEM`, `BI.ZONE`, `MS-13`, and `M.V.Frunze`, where clearing the ship prefix lets `isLetters` keep `M.V.` as a `letter` rather than stripping it); trailing joins apply only to single-token units (`Ostek-EK`, `Radiant-EK`, `Agidel-As LLP`, `EP-LDA`, `P.AD Ltd.`, `SHA'BI`, `WA'AD`) so dotted trailing forms (`SAN.TİC.A.Ş.`) remain forms. Non-short joined forms (`Joint-Stock`, `LLC-FZ`, `Co.,Ltd.`) and space-separated forms (`RT-Techpriemka Rt.`, `NOVE-AD-HOLDING AD`, `M/V Acme`, `M.V. Acme`, `SC Johnson Company`) remain forms.
 
 ### A legal form matches in any spelling
 
@@ -655,7 +675,11 @@ Place words are derived from the mirror's own published addresses rather than a 
 For a mixed-tier query, `compareNameMatch()` (`name-scoring.ts`) applies the following preferences before comparing scores. Both the choice of alias for a party and the order of the parties use the same comparison; in a completion, `compareCompletedName()` first puts the names that account for the whole query ahead.
 
 1. **`fullNameWords`** counts a listed name's own words when they all pair exactly, more words first. If the query has distinctive words, the name must include an exact distinctive match. Otherwise, if the query has broad words, the name must include an exact broad match. With only place and common words, an exact place word, a shared legal form, or at least two words together in order qualify. This keeps `Alrosa` ahead of `International Trading` in `Alrosa International Trading` and `PJSC Gazprom` ahead of place-only matches in `Gazprom PAO Singapore`. A single common word like `Général` in `General Shoigu` gets no preference. Neither a place with a common word (`Hong Kong Group`) nor a common phrase (`Design Bureau`) earns this first preference beside a rarer word. A name that only the whole-company-name rule admits, which covers under half the query and misses one of its distinctive words, does not count here.
-2. **`spelledPairs`** counts three or more own words paired by spelling at `minScore` or above, at least one of them exact. More pairs rank higher. `Research Production Association Shanghai` finds the association listed with one more word of its own ahead of names that share only the place. A name that only the whole-company-name rule admits, and that would otherwise count in `fullNameWords`, stands here, directly below the names that spell every distinct own word of the query and above those that spell only some.
+2. **`spelledPairs`** (`spelledRank`) maps spelling coverage on mixed-tier queries (at least one exact word) onto four disjoint scalar bands so `compareNameMatch()` stays a strict weak ordering:
+   - Every distinct own word of the query spelled (three or more words, `spelledPairs === queryWords`): `2 * queryWords`.
+   - On sanctions (`screening !== undefined`), more than half of distinct query words spelled with at least two exact or near distinctive words (`distinctiveMajority > 0`): `queryWords + distinctiveMajority`, more pairs first. This covers both 2-of-3 queries such as `Gazprm Neft Dubai` and 3+-word parties typed beside a city or business phrase, keeping the misspelled party ahead of shorter whole-company-name hits and generic matches.
+   - A name that only the whole-company-name rule admits (`wholeCompanyNameAlone && fullNameWords > 0`): `queryWords - 0.5`.
+   - Any remaining match with three or more own words paired by spelling (`spelledPairs >= 3`), more pairs first. `Research Production Association Shanghai` finds the association listed with one more word of its own ahead of names that share only the place. GLEIF (`screening === undefined`) leaves `distinctiveMajority` at zero and is unchanged.
 3. **`orderedCommonName`** favors a sanctions listing when its own words are all common or broad, at least two in number, and occur together in the query in exact order. Address places do not count. `Marine Industries` in `Marine Industries Consulting` qualifies. `Abu Ali` in `Abu Maryam Ali` does not. GLEIF skips this preference because it would put `TRADING GROUP S.R.L.` ahead of Maersk for `Maersc Trading Group`.
 4. **`distinctiveWords`**, then **`exactDistinctiveWords`**, then **`nearDistinctiveWords`** favor more distinctive words matched by spelling or sound, then more exact pairs, then more near pairs. The last comparison separates `Malachite` from `Machine` for `Malchite Design Bureau` even when a shared word gives both names a score of 1.
 5. **`rareWords`**, **`exactRareWords`** and **`nearRareWords`** apply the same three comparisons to distinctive and broad words together. GLEIF has no broad tier.
@@ -759,7 +783,7 @@ A boundary names a branch the walk did not follow, and the direction to continue
 ## Known gaps
 
 - **Text fields are not searched for facts.** Dates and document numbers that appear only in remarks or notes are not extracted. UK identifiers have no issuing country for this reason; the note that prints it is returned.
-- **Some published fields are not read**: document issue and expiry dates; EU remarks on documents, addresses, births, and citizenships, and an alias's gender and title; UN `GENDER` and `LAST_REVIEWED_ON`, notes on addresses, births, and aliases, an alias's birth details, `TYPE_OF_DOCUMENT2`, the city of issue, and the country of a document without a number; UK `Genders`; OFAC's `IssuingAuthority` and its comments on descriptive features, relationships, and the script of an address part; and the descriptive `idList` and `vesselInfo` fields of the OFAC standard files. A document without a mark can still have expired.
+- **Some published fields are not read**: OFAC change-file `<identityDocument>` dates; EU remarks on documents, addresses, births, and citizenships, and an alias's gender and title; UN `GENDER` and `LAST_REVIEWED_ON`, notes on addresses, births, and aliases, an alias's birth details, `TYPE_OF_DOCUMENT2`, the city of issue, and the country of a document without a number; UK `Genders`; OFAC's `IssuingAuthority` and its comments on descriptive features, relationships, and the script of an address part; and the descriptive `idList` and `vesselInfo` fields of the OFAC standard files. A document without a mark or expiration date can still have expired.
 - **Labels are not mapped between lists**, contact details excepted. OFAC writes `SWIFT/BIC` and the EU `SWIFT BIC`, and a UK tonnage carries no unit.
 - **Only the Russian alphabet is romanized.** Arabic, Chinese, and other scripts match through the transliterations the lists publish. Letters such as `ł`, `ø`, and `ß` do not fold to a plain letter.
 - **A name published in two scripts at once is indexed whole**, so its Latin part alone is `strong` and not `exact`.

@@ -59,7 +59,7 @@ The six BIS and State lists come from trade.gov's keyless Consolidated Screening
 | `sanctions_screen_name` | Screen a person, company, vessel, or aircraft name against every loaded watchlist at once |
 | `sanctions_screen_identifier` | Look up IMO numbers, SWIFT/BIC codes, wallet addresses, or passport or national ID numbers exactly across every loaded watchlist, one or up to 500 in a call |
 | `sanctions_get_designation` | Fetch the full record for one designation by source list and entry ID, published reference number, or (UK and EU) the UN reference number it implements |
-| `sanctions_list_designations` | Browse designations by source list, sanctioning program or regime, published identifier category, and/or designation date without needing a name or identifier value, optionally with the listed identifiers of a category |
+| `sanctions_list_designations` | Browse designations by source list, sanctioning program or regime, published address, published identifier category, and/or designation date without needing a name or identifier value, optionally with the listed identifiers of a category |
 | `sanctions_resolve_entity` | Resolve a company name, optionally within a jurisdiction, to ranked GLEIF LEI candidates |
 | `sanctions_get_entity` | Fetch the GLEIF Level 1 record for an LEI, with its entity status and successors and a sanctions cross-reference of its names, LEI, and registration number |
 | `sanctions_trace_ownership` | Trace an LEI's parents and children, optionally cross-referencing every entity in the graph |
@@ -86,7 +86,7 @@ All three are also reachable through the tools, for clients that don't surface r
 ### `sanctions_screen_name` <sub>tool</sub>
 
 - One `name` in any script, up to 64 words and 1,024 characters. `sources` and `entityType` narrow the search; an entry whose list gives no type is always included. `entityType` also decides whether two separate letters are an acronym or a person's initials: set `organization` for a company typed as `B.P. Kwinana`. Up to 100 hits per page
-- `matchMode: "strict"` (the default) finds the exact name, then names holding every word, with spellings of one legal form treated as equal (`Ltd` and `Limited`). It also returns approximate matches from lists where it finds nothing. When it finds a company, those can include an organization listed by a shorter name inside the query (`Sberbank` for `Sberbank of Russia`). `"fuzzy"` looks for approximate matches on every list
+- `matchMode: "strict"` (the default) finds the exact name, then names holding every word or matching the same letters with different spacing (`Ansar Allah` and `Ansarallah`, `Gazpromneft` and `Gazprom Neft`), with spellings of one legal form treated as equal (`Ltd` and `Limited`). It also returns approximate matches from lists where it finds nothing. When it finds a company, those can include an organization listed by a shorter name inside the query (`Sberbank` for `Sberbank of Russia`). `"fuzzy"` looks for approximate matches on every list
 - Each hit names its list, program, designation date, the listed name that matched, and a `matchType` of `exact`, `strong`, or `approximate`. Approximate hits add the raw similarity `score` (0–1) and `queryTokenCoverage`, how many words of the query the match explains. `totalAvailableBasis: "lower_bound"` means more matches may exist
 - `ofacRemovals` holds entries OFAC has removed since 26 September 2022 that match `exact` or `strong`, never approximately, apart from `hits`: at most `limit`, on the first page, with `ofacRemovalsTotal`. A removal is not a clearance
 
@@ -96,7 +96,7 @@ All three are also reachable through the tools, for clients that don't surface r
 
 - One `value` as you hold it, or up to 500 in `values`, or both: an IMO number, SWIFT/BIC code, wallet address, passport, national ID, or any other number a list publishes. A label beside it is fine (`INN: 7831000122`). `type` limits the search to one category; leave it at `any` for tax and registration numbers, which have none
 - Matches are exact once spacing, case, and punctuation are set aside, and never approximate. A branch's SWIFT/BIC code finds its institution. A number a list prints only in its remarks, or in a note on another identifier, is not found
-- Returns every matching designation, unpaged, with the identifiers that matched as the list publishes them, including any mark that a document is fraudulent, expired, or revoked (`validity`) and the list's own `note` on it
+- Returns every matching designation, unpaged, with the identifiers that matched as the list publishes them, including published document dates (`issueDate`, `validFrom`, and `expirationDate` on OFAC, EU, and UN, with `issueDateCirca`/`expirationDateCirca` on approximate OFAC dates), any mark that a document is fraudulent, expired, or revoked (`validity`, never inferred from `expirationDate`), and the list's own `note` on it
 - With `values`, each hit names the values it matched in `matchedValues`. `unmatchedValues` lists those no listed designation matched and `unsearchableValues` those with nothing to compare. A miss is not a clearance
 - Entries OFAC has removed that published the identifier come back in `ofacRemovals`, apart from the hits
 
@@ -105,17 +105,18 @@ All three are also reachable through the tools, for clients that don't surface r
 ### `sanctions_get_designation` <sub>tool</sub>
 
 - `source` plus `entryId`, which takes the entry ID from a hit, the list's own reference number (UN `QDe.004`, EU `EU.27.28`, UK `14196`), or, on `uk` and `eu`, the UN reference number the entry implements. An unknown ID fails as `designation_not_found`, with `data.removal` for an entry OFAC has removed, and a reference two entries share as `reference_ambiguous`. On every list but `ofac_*`, `eu`, `uk`, `un`, and `ca_terror`, an entry ID can change when the record is edited
-- Returns aliases, identifiers and the list's notes on them, addresses, birth details, nationalities, program, legal basis, dates, remarks (on OFAC, its comment on the party), and what only some lists publish, such as a vessel's flag, a UK or UN title, a UK position or entity type, or the UK statement of reasons. The server does not read every published field, so a missing one does not show the list left it out
+- Returns aliases, identifiers (with published document dates on OFAC, EU, and UN and the list's notes on them), addresses, birth details, nationalities, program, legal basis, dates, remarks (on OFAC, its comment on the party), and what only some lists publish, such as a vessel's flag, a UK or UN title, a UK position or entity type, or the UK statement of reasons. The server does not read every published field, so a missing one does not show the list left it out
 - OFAC entries add `relationships`, their links to other OFAC parties, up to 100 per page
 
 ---
 
 ### `sanctions_list_designations` <sub>tool</sub>
 
-- Optional filters: `sources`, `program`, `identifierType`, and `designatedFrom` / `designatedTo`. Up to 100 designations per page
-- `program` takes one whole published program, such as `RUSSIA-EO14024`. Part of a name matches nothing, but the `notice` then lists the programs that contain it. Where the text is one list's whole program, only that list's entries match, and the `notice` lists the longer ones: `Russia` is Canada's program, `RUSSIA-EO14024` OFAC's. Five of the six BIS and State lists publish no program. What `program` holds differs by list: on `fincen_sm` it is the stage of the rulemaking, not whether the measure is in effect
+- Optional filters: `sources`, `program`, `address`, `identifierType`, and `designatedFrom` / `designatedTo`. Up to 100 designations per page
+- `program` takes one whole published program, such as `RUSSIA-EO14024`, ignoring case, accents, spacing, and punctuation (`South Sudan`/`SouthSudan`, `DPRK3`/`DPRK-3`). Part of a name matches nothing, but the `notice` then lists the programs that contain it. Where the text is one list's whole program, only that list's entries match, and the `notice` lists the longer ones: `Russia` is Canada's program, `RUSSIA-EO14024` OFAC's. Five of the six BIS and State lists publish no program. What `program` holds differs by list: on `fincen_sm` it is the stage of the rulemaking, not whether the measure is in effect
+- `address` matches entries with a published address (including country) holding every query word in any order, returning the matched addresses in `matchingAddresses` and counting lists with entries that publish no address in `notice`. Pass a building name or street number and name rather than a full address: seven street-word equivalences are folded (`Road`/`Rd`, `Street`/`St`, `Avenue`/`Ave`, `Building`/`Bldg`, `Room`/`Rm`, `Centre`/`Center`/`Ctr`, `Boulevard`/`Blvd`), words written split or joined differently (`Wan Chai`/`Wanchai`, `Fa Yuen`/`Fayuen`) still miss, and `St` overlaps with `St.` in place names (`St. Petersburg`). An address match never establishes identity, and an empty result never clears an address
 - The date filters use the designation date, which can be earlier than the day the list published the entry. Undated entries are left out and counted in the `notice`
-- `includeIdentifiers`, with `identifierType`, returns each entry's identifiers in that category, all of them. One entry can hold over 100 wallet addresses, so a lower `limit` gives smaller pages
+- `includeIdentifiers`, with `identifierType`, returns each entry's identifiers in that category, all of them, including published document dates, `validity`, and `note`. One entry can hold over 100 wallet addresses, so a lower `limit` gives smaller pages
 
 ---
 

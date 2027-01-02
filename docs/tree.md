@@ -1,6 +1,6 @@
 # sanctions-screening-mcp-server - Directory Structure
 
-Generated on: 2026-12-31 09:15:14
+Generated on: 2027-01-02 01:32:40
 
 ```text
 sanctions-screening-mcp-server/
@@ -180,6 +180,7 @@ sanctions-screening-mcp-server/
 │   │   └── server-instructions.ts
 │   ├── services/
 │   │   └── screening/
+│   │       ├── address-index.ts
 │   │       ├── ca-ingest.ts
 │   │       ├── ca-terror-ingest.ts
 │   │       ├── candidate-pool.ts
@@ -321,6 +322,7 @@ sanctions-screening-mcp-server/
 │       ├── harvest-notices.test.ts
 │       ├── identifier-validity.test.ts
 │       ├── lei-checksum.test.ts
+│       ├── list-designations-addresses.test.ts
 │       ├── list-designations-dates.test.ts
 │       ├── list-designations-programs.test.ts
 │       ├── list-designations.test.ts

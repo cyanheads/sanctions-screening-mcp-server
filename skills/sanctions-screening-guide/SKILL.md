@@ -4,7 +4,7 @@ description: Gates and identifier chains for the sanctions_* tools over OFAC, EU
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.8"
+  version: "1.9"
 ---
 
 ## Scope
@@ -32,12 +32,12 @@ Entry IDs can change when a record is edited, on every list but `ofac_*`, `eu`, 
 ### Before calling a match the same party
 
 - Compare the hit with what you know. For a person, that means birth date, nationality, address country, and document numbers; for a company, its registration number and address; for a vessel, its IMO number. Open the full record for anything the hit leaves out. If nothing beyond the name can be compared, say so.
-- Read `matchType` as a statement about names. A `strong` hit holds every word of the query. A search for Muammar Gaddafi can also match his son Hannibal Muammar Gaddafi that way. In a company record or a trace, a `strong` hit can also be the company's name without its legal form (`Sovcomflot` for `PAO Sovcomflot`), listed in the company's own country.
+- Read `matchType` as a statement about names. A `strong` hit holds every word of the query (and may hold more) or matches the same letters with different spacing (`Ansar Allah` and `Ansarallah`, `Gazpromneft` and `Gazprom Neft`). A search for Muammar Gaddafi can also match his son Hannibal Muammar Gaddafi that way. In a company record or a trace, a `strong` hit can also be the company's name without its legal form (`Sovcomflot` for `PAO Sovcomflot`), listed in the company's own country.
 - Keep approximate hits in the order returned. The `score` measures spelling similarity for the closest word pair or, when higher, the whole names. One shared word can give a score of 1. Check `matchedName` and `queryTokenCoverage` to see which name matched and how much of the query it accounts for. On a company, a low coverage such as 1/4 can be the same party under a shorter name (`PKK`) or another company that shares the word (`RED` for `RED BOX ENERGY SERVICES PTE LTD`). About half of those a strict screen adds are the party or its group, so compare the record.
 - Ask for the full given name when you have only an initial. `V. Putin` also returns other people named Putin and Putina.
 - Treat a different legal form as a difference to explain. `Ltd` and `Limited` are one form, while `Ltd` and `LLC` point to two companies until a registration number says otherwise.
 - In a company cross-reference, read `matchedOn` before the hit itself. An LEI or registration number is strong evidence. A short trading name is weak: "Rosneft" alone matches Rosneft Trading S.A. and Rosneft Marine (UK) Limited.
-- Keep a match on a document marked fraudulent, expired, or revoked, since the listed party may still present it, and report the mark. Read `note` as well as `validity`: the UK and the UN can say only in a note that a document is cancelled, revoked, or expired. A document with neither has not been shown to be genuine or current: only OFAC and the EU publish marks, and expiry dates are not read.
+- Keep a match on a document marked fraudulent, expired, or revoked, or carrying a past `expirationDate`, since the listed party may still present it, and report the mark or date. Read `issueDate`, `validFrom`, `expirationDate` (with `issueDateCirca`/`expirationDateCirca` on approximate OFAC dates), `validity`, and `note` together: OFAC, the EU, and the UN publish structured document dates (`validFrom` on the EU only), while only OFAC and the EU publish `validity` marks, and `validity` is never inferred from `expirationDate`. UK document dates appear only in `note`, and dates or status terms printed only in `note` (such as cancelled, revoked, or expired on the UK or UN lists) are never extracted into `validity` or the date fields. A document with none of these has not been shown to be genuine or current.
 - Keep a birth date at the precision the list gives (`1942`, `1955/1957`, `circa`). Do not join a date to a birthplace the record lists separately.
 
 ### Before describing what a match means
@@ -110,6 +110,14 @@ A company record returns up to 25 hits and a trace node up to 10. When either sa
 ### Browse by program or date
 
 - For every listed wallet address, IMO number, or other number of one category, call `sanctions_list_designations` with `identifierType` and `includeIdentifiers`, and follow `nextOffset` to the last page. Each row carries `matchingIdentifiers`. An IMO number can carry its `IMO` prefix, and a number can be one its list marks fraudulent.
-- Guess a program name and read the `notice`. When nothing matches exactly, it lists the published names that contain your text. When one list has that name, only its entries come back, and the `notice` lists the longer names: `Russia` returns Canada's entries and names `RUSSIA-EO14024`, among others. Browse each one you need. The BIS lists and State's debarred list publish no program. On other lists `program` holds an annex, country, section, rulemaking stage, or bank.
+- Guess a program name and read the `notice`. Whole programs ignore case, accents, spacing, and punctuation (`South Sudan` and `SouthSudan`, `DPRK3` and `DPRK-3`), while part of a name never matches. When nothing matches, the `notice` lists the published names that contain your text. When one list has that name, only its entries come back, and the `notice` lists the longer names: `Russia` returns Canada's entries and names `RUSSIA-EO14024`, among others. Browse each one you need. The BIS lists and State's debarred list publish no program. On other lists `program` holds an annex, country, section, rulemaking stage, or bank.
 - A date window covers designation dates, so it is not a full record of what a list added. Report the entries the `notice` counts as undated.
 - `publishedAt` dates the publisher's file. It does not show that the list changed that day, since the UN file is regenerated daily.
+
+### Screen a consignee or street address
+
+- Call `sanctions_list_designations` with `address` to find entries publishing a street address, building, or freight-forwarder location (such as BIS Entity List `Address 01`–`Address 18` records). Matching rows include `matchingAddresses`, and you can combine `address` with `sources`, `program`, `identifierType`, or date bounds.
+- Pass a building name, or a street number and street name, rather than a full address. Every query word must appear in the same published address (including country), in any order.
+- Seven street-word equivalences are folded (`Road`/`Rd`, `Street`/`St`, `Avenue`/`Ave`, `Building`/`Bldg`, `Room`/`Rm`, `Centre`/`Center`/`Ctr`, `Boulevard`/`Blvd`). Words written split or joined differently (`Wan Chai`/`Wanchai`, `Fa Yuen`/`Fayuen`) still miss, so try both forms when an initial search misses. Because `St` folds to `Street`, queries containing `St` also match `St.` in place names such as `St. Petersburg`.
+- Read the `notice` for lists left out for publishing no addresses: `state_dtc`, `state_acn`, `ca`, `ca_terror`, `dhs_uflpa`, `dod_1260h`, `fincen_sm`, and `mdb_debarred` publish none, and some entries on other lists omit addresses.
+- Treat an address match as a lead to investigate, never proof of identity (many unrelated firms share a commercial building, registered agent, or freight forwarder), and never treat an empty result as clearing an address.

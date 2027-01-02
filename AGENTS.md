@@ -6,6 +6,11 @@
 **Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (via the framework)
 **Zod:** ^4.6.7
+**Visibility:** public
+**GitHub Issues:** yes — run `gh issue list` before starting; file what you don't fix
+**Releases:** yes — version bump, dated changelog, annotated tag, GitHub Release
+**Gate:** `bun run devcheck`
+**Ships to:** npm, the MCP Registry, and GHCR, on release
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -32,7 +37,7 @@ Specific to this server:
 - **A result says which of its lists are not current** (`harvestNotices` and `earlierParserNotices` in `source-harvest.ts`), and a miss never reads as a delisting.
 - **Dates mean what their field says.** `sanctionsAsOf` is the last local refresh in which every list harvested, `lastHarvestedAt` one list's own last harvest (or the saved file's modification time, clamped at read time, when harvested from a local `file:` copy and flagged by `fromLocalCopy`), and `publishedAt` the publisher's date on that document, not when the list changed. Absent means unknown, not stale.
 - **Ownership pages hold exactly `limit` records** (nodes, then edges, then boundaries), except the last. A cursor is bound to its query and topology, and one with a key the server did not write is invalid. `complete` covers only the loaded GLEIF Level 2 links the trace was asked to follow. `includeFundLinks` is written to the output, a boundary, and a cursor only when it is `false`.
-- **Bump the version that makes stored data rebuild.** A parser change that fills a field left empty before appends to `PARSER_ADDITIONS` (`source-harvest.ts`). A change to the identifier table, classification, or key rules bumps `IDENTIFIER_STAMP_VERSION` (`identifier-index.ts`); one to the name index bumps `NAME_STAMP_VERSION` (`screening-service.ts`).
+- **Bump the version that makes stored data rebuild.** A parser change that fills a field left empty before appends to `PARSER_ADDITIONS` (`source-harvest.ts`). A change to the identifier table, classification, or key rules bumps `IDENTIFIER_STAMP_VERSION` (`identifier-index.ts`); one to the name index bumps `NAME_STAMP_VERSION` (`screening-service.ts`); one to the address index or its word equivalences bumps `ADDRESS_STAMP_VERSION` (`address-index.ts`).
 - **A change to how OFAC change files are read** (`ofac-change-files.ts`) sets every `read_at` in `ofac_change_file` to NULL, so that the next refresh reads them all again.
 - **Removed entries never go in `designation` or `name`** (`ofac-removal-store.ts`): every release reads those as current listings. Say that OFAC removed an entry, never that a party was cleared.
 - **The seven small documents are read whole** (`document-ingest.ts`): a reader fails the list, before it yields, on a layout it does not know. `ca_terror` publishes an entry ID that lasts; the other six publish none, so `entryKey` makes one, and a change to it renames every entry.
@@ -152,6 +157,7 @@ src/
     country-codes.ts                # Country names → ISO codes, and whether a listing is of a country
 
     # Reading designations
+    address-index.ts                # The published-address index, word equivalences, and stamp version
     designation-listing.ts          # The query behind sanctions_list_designations
     designation-parties.ts          # Sort order, and OFAC's two lists folded into one row
     program-values.ts               # How published program text divides and compares
