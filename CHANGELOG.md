@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.7](changelog/0.9.x/0.9.7.md) — 2027-01-01
+
+Adds published-address filtering and document dates, tightens name and program matching, and validates cited EU 833 annex titles.
+
 ## [0.9.6](changelog/0.9.x/0.9.6.md) — 2026-12-31
 
 Screens the terrorist entities Canada lists, looks up as many as 500 identifiers in one call, and returns the notes and titles that OFAC, the UK, and the UN publish.
