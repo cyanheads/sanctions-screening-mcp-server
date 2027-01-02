@@ -1271,6 +1271,30 @@ describe('distinctive-majority ranking above short company names (#184)', () => 
     }
   });
 
+  it('preserves spelledPairs ranking when a dotted acronym or repeated word pushes spelledPairs above queryWords', () => {
+    const common = ['trading', 'group'];
+    // Dotted entity acronym `B.P.` pairs with `BP` (`spelledPairs = 4 > queryWords = 3`).
+    // Both GLEIF (no screening) and sanctions with one distinctive word must keep the 4-pair match first.
+    for (const screening of [undefined, 'company'] as const) {
+      expect(
+        rank(
+          'B.P. Rosneft Trading Group',
+          ['BP Rosneft Trading Group Holdings', 'Rosneft Trading Group Holdings'],
+          { common, ...(screening ? { screening } : {}) },
+        ),
+      ).toEqual(['BP Rosneft Trading Group Holdings', 'Rosneft Trading Group Holdings']);
+    }
+
+    // Repeated query word (`spelledPairs = 4 > queryWords = 3`) stays ordered ahead of a 3-pair match on GLEIF.
+    expect(
+      rank(
+        'Alrosa Alrosa Trading Group',
+        ['Alrosa Alrosa Trading Group Holdings', 'Alrosa Trading Group Holdings'],
+        { common },
+      ),
+    ).toEqual(['Alrosa Alrosa Trading Group Holdings', 'Alrosa Trading Group Holdings']);
+  });
+
   it('maintains strict weak ordering across all spelledRank bands without cycles', () => {
     const options = {
       common: ['trading', 'group', 'services', 'industrial'],

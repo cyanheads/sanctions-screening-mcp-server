@@ -597,7 +597,9 @@ const fullNameRank = ({ fullNameWords, wholeCompanyNameAlone }: NameMatch): numb
 /**
  * The words a name spells, mapped to a single scalar per match so {@link compareNameMatch}
  * stays a strict weak ordering:
- * - Every distinct own word spelled (`spelledPairs === queryWords`, >= 3): `queryWords * 2`.
+ * - At least as many spelled pairs as distinct own words (`spelledPairs >= queryWords`, >= 3):
+ *   `queryWords + spelledPairs` (`2 * queryWords` when every distinct own word pairs once,
+ *   preserving higher counts when a dotted entity acronym or repeated query word also pairs).
  * - On sanctions, more than half the query's words spelled (at least one exact) with at
  *   least two exact or near distinctive words (`distinctiveMajority > 0`): `queryWords + distinctiveMajority`.
  * - A name only the company rule admits (`wholeCompanyNameAlone && fullNameWords > 0`): `queryWords - 0.5`.
@@ -605,8 +607,8 @@ const fullNameRank = ({ fullNameWords, wholeCompanyNameAlone }: NameMatch): numb
  */
 const spelledRank = (match: NameMatch): number => {
   if (match.wholeCompanyNameAlone && match.fullNameWords > 0) return match.queryWords - 0.5;
-  if (match.spelledPairs > 0 && match.spelledPairs === match.queryWords) {
-    return match.queryWords * 2;
+  if (match.spelledPairs > 0 && match.spelledPairs >= match.queryWords) {
+    return match.queryWords + match.spelledPairs;
   }
   if (match.distinctiveMajority > 0) return match.queryWords + match.distinctiveMajority;
   return match.spelledPairs;
